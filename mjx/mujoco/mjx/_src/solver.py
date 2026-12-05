@@ -589,83 +589,85 @@ def _refine_smoothed_root(
   return jp.where(accepted, qacc, qacc_hard), accepted
 
 
+# The solver softnesses smooth with softjax's 'c1' relu at unit softness
+# (``sj.relu(x, softness=1.0, mode='c1', gated=False)``, here ``_soft_relu``):
+# a piecewise quartic over ``|x| < _C1_HALF_WIDTH`` (5, softjax's match to the
+# 'smooth' kernel's transition width), exactly 0 below and ``x`` above. Its
+# derivative ``_soft_step`` is the cubic smoothstep, so the smoothed costs are
+# C2 in the rows (forces C1, Hessians continuous) and the smoothing has compact
+# support. The contact cost is built on the kernel's integral
+# ``F(z) = int_{-inf}^z soft_relu`` (``F' = soft_relu``, ``F'' = soft_step``);
+# the solver only needs its closed-form derivative terms (``_tau_term``,
+# ``_tau_term_slope``), and the tests check the forces against ``F`` itself.
+_C1_HALF_WIDTH = 5.0  # softjax's piecewise-mode scaling (softrelu: u = x / 5)
+_SOFT_RELU_AT_0 = 0.9375  # _soft_relu(0) = 5 * 3/16
+
+
+def _c1_unit(x: jax.Array) -> jax.Array:
+  """``x / 5`` clipped to ``[-1, 1]``: the closed forms' polynomial pieces stay
+  finite for huge ``|x|`` (a vanishing band), and the clipped tails have zero
+  slope."""
+  return jp.clip(x / _C1_HALF_WIDTH, -1.0, 1.0)
+
+
 def _relu_per_row(x: jax.Array, tau: jax.Array) -> jax.Array:
-  """``sj.relu(x, tau)`` (smooth, non-gated) with a per-row ``tau``.
-
-  softjax computes ``softness * f(x / softness)``, so this equals
-  ``sj.relu(x, softness=tau)``; it passes a scalar softness because
-  ``sj.relu`` rejects an array softness outside of tracing.
-  """
-  return tau * sj.relu(x / tau, softness=1.0, mode='smooth', gated=False)
+  """``tau * _soft_relu(x / tau)``, the c1 relu with a per-row softness ``tau``
+  (``sj.relu(x, softness=tau, mode='c1', gated=False)`` for scalar ``tau``)."""
+  return tau * _soft_relu(x / tau)
 
 
-def _softplus(x: jax.Array) -> jax.Array:
-  """``softplus(x)`` as softjax's smooth, non-gated ``relu`` at unit softness.
-
-  The contact cost's closed forms (``_softplus_integral``, ``_tau_term``) are
-  derived for this kernel, so it is fixed to ``mode='smooth'``.
-  """
-  return sj.relu(x, softness=1.0, mode='smooth', gated=False)
-
-
-def _li2_terms(dtype) -> int:
-  """Series terms for ``Li2(w)``, ``0 <= w <= 1/2``: the truncation error is
-  below ``w**(K+1) / ((K+1)**2 (1 - w)) <= 2**-K / (K+1)**2``, under the
-  dtype's rounding for ``K = 40`` (float64) and ``K = 20`` (float32 and
-  narrower, ``2e-9`` against ``F(0) = pi**2/12``)."""
-  return 40 if jp.finfo(dtype).bits > 32 else 20
+def _soft_relu(x: jax.Array) -> jax.Array:
+  """softjax's c1 relu at unit softness (``5 P(x / 5)`` on ``|x| < 5``, 0 below,
+  ``x`` above). softjax evaluates its polynomial at the raw argument, which
+  overflows for huge ``|x|`` and turns the unselected branch's gradient into
+  NaN; it is called on ``x`` clipped to the window instead, and the linear
+  tail beyond it is added back (the pieces meet with matching value and slope
+  at ``x = 5``)."""
+  w = _C1_HALF_WIDTH
+  inside = sj.relu(jp.clip(x, -w, w), softness=1.0, mode='c1', gated=False)
+  return inside + jp.where(x > w, x - w, 0.0)
 
 
-def _li2_half(w: jax.Array) -> jax.Array:
-  """Dilogarithm ``Li2(w) = sum_k w**k / k**2`` for ``0 <= w <= 1/2``, by
-  Horner's rule (one multiply-add per term, no powers), with
-  ``_li2_terms(w.dtype)`` terms."""
-  k_max = _li2_terms(w.dtype)
-  acc = jp.full_like(w, 1.0 / (k_max * k_max))
-  for k in range(k_max - 1, 0, -1):
-    acc = 1.0 / (k * k) + w * acc
-  return w * acc
+def _soft_step(x: jax.Array) -> jax.Array:
+  """``_soft_relu'``: softjax's c1 sigmoidal (the cubic smoothstep) at unit
+  softness, on ``x`` clipped to the window (exactly 0 below, 1 above)."""
+  w = _C1_HALF_WIDTH
+  return sj.sigmoidal(jp.clip(x, -w, w), softness=1.0, mode='c1')
 
 
-@jax.custom_jvp
-def _softplus_integral(z: jax.Array) -> jax.Array:
-  """``F(z) = integral of softplus from -inf to z = -Li2(-e^z)``.
-
-  ``F' = softplus`` and ``F'' = sigmoid``. For ``z <= 0`` Landen's identity
-  gives ``F(z) = Li2(sigmoid(z)) + softplus(z)**2 / 2`` (series argument at
-  most 1/2); for ``z > 0`` the inversion ``F(z) = pi**2/6 + z**2/2 - F(-z)``
-  reduces to that case.
-  """
-  # where, not minimum/maximum: those split the gradient at 0.
-  neg = jp.where(z <= 0, z, 0.0)
-  pos = jp.where(z > 0, z, 0.0)
-  f_neg = _li2_half(jax.nn.sigmoid(neg)) + 0.5 * _softplus(neg) ** 2
-  f_mpos = _li2_half(jax.nn.sigmoid(-pos)) + 0.5 * _softplus(-pos) ** 2
-  return jp.where(z <= 0, f_neg, jp.pi**2 / 6 + 0.5 * pos * pos - f_mpos)
+def _elementwise_derivative(fn):
+  """The derivative of an elementwise function, by forward-mode autodiff."""
+  return lambda x: jax.jvp(fn, (x,), (jp.ones_like(x),))[1]
 
 
-@_softplus_integral.defjvp
-def _softplus_integral_jvp(primals, tangents):
-  (z,), (dz,) = primals, tangents
-  return _softplus_integral(z), _softplus(z) * dz
+def _soft_step_derivs(x: jax.Array):
+  """First three derivatives of ``_soft_step`` at ``x`` (all 0 for ``|x| > 5``;
+  the second is discontinuous at ``|x| = 5``)."""
+  d1 = _elementwise_derivative(_soft_step)
+  d2 = _elementwise_derivative(d1)
+  d3 = _elementwise_derivative(d2)
+  return d1(x), d2(x), d3(x)
 
 
 def _tau_term(u: jax.Array) -> jax.Array:
-  """``G(u) = 2 F(u) - u softplus(u) >= 0``, the ``tau``-derivative factor.
+  """``G(u) = 2 F(u) - u soft_relu(u) >= 0``, the ``tau``-derivative factor.
 
-  For ``u > 0`` both terms grow like ``u**2`` and cancel to about
-  ``pi**2/3``; the inversion of ``F`` gives the cancellation-free
-  ``G(u) = pi**2/3 - 2 F(-u) - u softplus(-u)``.
+  For the c1 kernel it factors exactly as
+  ``G = (v + 1)**3 (15/16 v**2 - 45/16 v + 5/2)``, ``v = u / 5`` clipped to
+  ``[-1, 1]`` (the quadratic has no real roots): 0 for ``u <= -5``,
+  ``4 F(0) = 5`` for ``u >= 5``, and computed without the cancellation of
+  ``2 F - u soft_relu`` (both terms of order 1e-7 near ``u = -5``).
   """
-  neg = jp.where(u <= 0, u, 0.0)
-  pos = jp.where(u > 0, u, 0.0)
-  g_neg = 2.0 * _softplus_integral(neg) - neg * _softplus(neg)
-  g_pos = (
-      jp.pi**2 / 3
-      - 2.0 * _softplus_integral(-pos)
-      - pos * _softplus(-pos)
-  )
-  return jp.where(u <= 0, g_neg, g_pos)
+  v = _c1_unit(u)
+  return (v + 1.0) ** 3 * ((0.9375 * v - 2.8125) * v + 2.5)
+
+
+def _tau_term_slope(u: jax.Array) -> jax.Array:
+  """``G'(u) = soft_relu(u) - u soft_step(u) = 15/16 (1 - v**2)**2 >= 0``,
+  ``v = u / 5`` clipped to ``[-1, 1]`` (peak ``soft_relu(0) = 15/16``)."""
+  v = _c1_unit(u)
+  w = 1.0 - v * v
+  return 0.9375 * w * w
 
 
 def _contact_edge_groups(m: Model) -> list[tuple[int, int, int]]:
@@ -709,8 +711,8 @@ def _contact_band_terms(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
   """Per-contact band ``tau(n)`` and its first two derivatives in ``n``.
 
-  With ``liftoff_softness > 0``, ``tau(n) = l0 * (1 + softplus(slip * (-n) / l0))``
-  and ``l0 = liftoff_softness * scale / (1 + log 2)``, ``scale = k*imp*width``:
+  With ``liftoff_softness > 0``, ``tau(n) = l0 * (1 + soft_relu(slip * (-n) / l0))``
+  and ``l0 = liftoff_softness * scale / (1 + soft_relu(0))``, ``scale = k*imp*width``:
 
   - at the liftoff switch (``n = 0``) ``tau = liftoff_softness * scale``,
     ``liftoff_softness`` solimp widths;
@@ -725,11 +727,12 @@ def _contact_band_terms(
   derivative of the ``l0 -> 0`` kink is left out).
   """
   if liftoff_softness > 0:
-    l0 = liftoff_softness * scale / (1.0 + jp.log(2.0))
+    l0 = liftoff_softness * scale / (1.0 + _SOFT_RELU_AT_0)
     z = slip_softness * -n / l0
-    sz = jax.nn.sigmoid(z)
-    tau = l0 * (1.0 + _softplus(z))
-    return tau, -slip_softness * sz, slip_softness**2 / l0 * sz * (1.0 - sz)
+    sz = _soft_step(z)
+    tau = l0 * (1.0 + _soft_relu(z))
+    sz1 = _soft_step_derivs(z)[0]
+    return tau, -slip_softness * sz, slip_softness**2 / l0 * sz1
   loaded = n < 0
   tau = slip_softness * jp.where(loaded, -n, 0.0)
   return tau, -slip_softness * loaded.astype(n.dtype), jp.zeros_like(n)
@@ -759,9 +762,9 @@ def _contact_cost_force(
 
     ``C(y) = sum_e D_e * h(y_e, tau(n))``,  ``h(y, tau) = tau**2 F(-y / tau)``
 
-  with ``F' = softplus`` and the band ``tau(n)`` of ``_contact_band`` (``l``
+  with ``F' = soft_relu`` and the band ``tau(n)`` of ``_contact_band`` (``l``
   from ``efc_softness_scale``, held constant). With ``tau`` fixed each term is
-  the per-row force ``D_e * tau * softplus(-y_e / tau)``, and ``tau -> 0``
+  the per-row force ``D_e * tau * soft_relu(-y_e / tau)``, and ``tau -> 0``
   gives the hard ``1/2 D relu(-y)**2``. Stick/slip is smoothed over a fraction
   ``slip_softness`` of friction utilization and liftoff over
   ``liftoff_softness`` solimp widths; the two merge for contacts lighter than
@@ -770,17 +773,17 @@ def _contact_cost_force(
   once the contact unloads, where the force is the hard ``D max(0, -y)``),
   ``slip_softness = 0`` gives a constant band.
 
-  Convexity (``u = -y / tau``, ``F'' = sigmoid``):
+  Convexity (``u = -y / tau``, ``F'' = soft_step``):
 
   - ``h`` is jointly convex for ``tau > 0``: its Hessian in ``(y, tau)`` is
     ``[[F'', u F'' - F'], [u F'' - F', 2F - 2u F' + u**2 F'']]`` with
-    determinant ``Q = 2 F F'' - F'**2``; ``Q' = 2 F sigmoid' > 0`` and
-    ``Q(-inf) = 0``, so ``Q > 0``.
+    determinant ``Q = 2 F F'' - F'**2``; ``Q' = 2 F soft_step' >= 0`` and
+    ``Q(-inf) = 0``, so ``Q >= 0``.
   - ``h`` is increasing in ``tau``: ``dh/dtau = tau G``, ``G = 2F - u F'``;
-    ``G' = softplus(u) - u sigmoid(u) > 0`` (it rises from 0 for ``u < 0``,
-    peaks at ``log 2`` and falls to ``0+`` for ``u > 0``) and ``G(-inf) = 0``,
-    so ``G > 0``.
-  - ``tau`` is non-negative and convex in ``y`` (softplus, or ``max(0, .)``,
+    ``G' = soft_relu(u) - u soft_step(u) >= 0`` (it rises from 0 for ``u < 0``,
+    peaks at ``soft_relu(0) = 15/16`` and falls back to 0 by ``u = 5``) and
+    ``G(-inf) = 0``, so ``G >= 0``.
+  - ``tau`` is non-negative and convex in ``y`` (soft_relu, or ``max(0, .)``,
     of an affine function); ``h`` extends continuously to ``tau = 0`` as the
     hard cost, which keeps both properties.
 
@@ -823,8 +826,8 @@ _MIN_BAND = mujoco.mjMINVAL
 
 def _contact_group_terms(y, efc_d, ell, slip_softness, liftoff_softness):
   """Force of one block of contacts (``y``: ``(ncon, rows)``) and the terms
-  its tangent rule reuses. ``F`` is evaluated once, at ``-|u|``; ``F(u)`` and
-  ``G(u) = 2 F(u) - u softplus(u)`` follow by inversion, cancellation-free.
+  its tangent rule reuses: the kernel and its slope at ``u = -y / tau``, and
+  ``G(u) = 2 F(u) - u soft_relu(u)`` in its factored form (``_tau_term``).
   Contacts with a zero band (``liftoff_softness = 0``, unloaded) get the hard
   force."""
   rows = y.shape[1]
@@ -834,16 +837,13 @@ def _contact_group_terms(y, efc_d, ell, slip_softness, liftoff_softness):
   tau = jp.where(on, tau, 1.0)  # finite u; the off contacts are replaced below
   tau_c = tau[:, None]
   u = -y / tau_c
-  pos = u > 0
-  sp, sg = _softplus(u), jax.nn.sigmoid(u)
-  sp_m, sg_m = _softplus(-u), jax.nn.sigmoid(-u)
-  f_m = _softplus_integral(-jp.abs(u))
-  g = jp.where(pos, jp.pi**2 / 3 - 2.0 * f_m - u * sp_m, 2.0 * f_m - u * sp)
+  sp, sg = _soft_relu(u), _soft_step(u)
+  g = _tau_term(u)
   force = efc_d * tau_c * sp + (
       -dtau / rows * jp.sum(efc_d * tau_c * g, axis=1)
   )[:, None]
   force = jp.where(on[:, None], force, efc_d * jp.where(y < 0, -y, 0.0))
-  return force, (u, pos, sp, sg, sp_m, sg_m, f_m, g, tau, dtau, d2tau, on)
+  return force, (u, sp, sg, g, tau, dtau, d2tau, on)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(3, 4))
@@ -856,7 +856,7 @@ def _contact_group_force(y, efc_d, ell, slip_softness, liftoff_softness):
 def _contact_group_force_jvp(slip_softness, liftoff_softness, primals, tangents):
   """``df = -(hess C) dy + f(y; dD)``.
 
-  Per contact, ``hess C`` is the per-row mask ``diag(D sigmoid(u))`` plus a
+  Per contact, ``hess C`` is the per-row mask ``diag(D soft_step(u))`` plus a
   symmetric update along the normal mode ``1`` (``n = mean y``):
   ``(tau'/N) (a 1^T + 1 a^T) + c 1 1^T`` with ``a_e = D_e d2h/dy dtau =
   -D_e G'(u_e)``, ``c = (tau'/N)^2 sum D d2h/dtau2 + tau''/N^2 sum D tau G``;
@@ -867,7 +867,7 @@ def _contact_group_force_jvp(slip_softness, liftoff_softness, primals, tangents)
   """
   y, efc_d, ell = primals
   dy, d_efc_d, _ = tangents
-  force, (u, pos, sp, sg, sp_m, sg_m, f_m, g, tau, dtau, d2tau, on) = (
+  force, (u, sp, sg, g, tau, dtau, d2tau, on) = (
       _contact_group_terms(y, efc_d, ell, slip_softness, liftoff_softness)
   )
   rows = y.shape[1]
@@ -883,12 +883,8 @@ def _contact_group_force_jvp(slip_softness, liftoff_softness, primals, tangents)
     )
   if _is_zero(dy):
     return force, d_force
-  g1 = jp.where(pos, sp_m + u * sg_m, sp - u * sg)             # G'(u)
-  h_tt = jp.where(                                             # d2h / dtau2
-      pos,  # u * (u * s): u * u overflows for a vanishing band
-      jp.pi**2 / 3 - 2.0 * f_m - 2.0 * u * sp_m - u * (u * sg_m),
-      2.0 * f_m - 2.0 * u * sp + u * (u * sg),
-  )
+  g1 = _tau_term_slope(u)  # G'(u), 0 for |u| >= 5
+  h_tt = g - u * g1  # d2h / dtau2 = 2F - 2u sp + u**2 sg = G - u G'
   a = -efc_d * g1
   one_dy = jp.sum(dy, axis=1)
   a_dy = jp.sum(a * dy, axis=1)
@@ -905,27 +901,22 @@ def _contact_group_force_jvp(slip_softness, liftoff_softness, primals, tangents)
 
 
 def _kink_terms(u: jax.Array) -> dict[str, jax.Array]:
-  """Per-kink terms of ``h(k, tau) = tau**2 F(-k / tau)`` at ``u = -k / tau``,
-  with ``F`` evaluated once (at ``-|u|``) and cancellation-free forms:
-  ``sp = softplus(u)``, ``sg = sigmoid(u)`` (and both at ``-u``),
+  """Per-kink terms of ``h(k, tau) = tau**2 F(-k / tau)`` at ``u = -k / tau``:
+  ``sp = soft_relu(u)``, ``sg = soft_step(u)`` (and both at ``-u``),
   ``g = G(u) = 2F - u sp`` (so ``dh/dtau = tau G``), ``g1 = G'(u) = sp - u sg``
-  (``d2h/dy dtau = -G'``) and ``htt = d2h/dtau2 = 2F - 2u sp + u**2 sg``."""
-  pos = u > 0
-  sp, sg = _softplus(u), jax.nn.sigmoid(u)
-  sp_m, sg_m = _softplus(-u), jax.nn.sigmoid(-u)
-  f_m = _softplus_integral(-jp.abs(u))
+  (``d2h/dy dtau = -G'``) and ``htt = d2h/dtau2 = 2F - 2u sp + u**2 sg
+  = G - u G'``, with ``G`` and ``G'`` in their factored, cancellation-free
+  forms (``_tau_term``, ``_tau_term_slope``)."""
+  sp, sg = _soft_relu(u), _soft_step(u)
+  g, g1 = _tau_term(u), _tau_term_slope(u)
   return dict(
       sp=sp,
       sg=sg,
-      sp_m=sp_m,
-      sg_m=sg_m,
-      g=jp.where(pos, jp.pi**2 / 3 - 2.0 * f_m - u * sp_m, 2.0 * f_m - u * sp),
-      g1=jp.where(pos, sp_m + u * sg_m, sp - u * sg),
-      htt=jp.where(  # u * (u * s): u * u overflows for a vanishing band
-          pos,
-          jp.pi**2 / 3 - 2.0 * f_m - 2.0 * u * sp_m - u * (u * sg_m),
-          2.0 * f_m - 2.0 * u * sp + u * (u * sg),
-      ),
+      sp_m=_soft_relu(-u),
+      sg_m=_soft_step(-u),
+      g=g,
+      g1=g1,
+      htt=g - u * g1,
   )
 
 
@@ -938,12 +929,6 @@ def _divided_difference(ga, gb, a, b, d1_mid, d3_mid):
   small = jp.abs(delta) < 1e-2
   far = (gb - ga) / jp.where(small, 1.0, delta)
   return jp.where(small, d1_mid + d3_mid * delta * delta / 24.0, far)
-
-
-def _sigmoid_derivs(s: jax.Array):
-  """First three derivatives of sigmoid where its value is ``s``."""
-  s1 = s * (1.0 - s)
-  return s1, s1 * (1.0 - 2.0 * s), s1 * (1.0 - 6.0 * s1)
 
 
 def _elliptic_group_terms(y, efc_d, ell, friction, mu, slip_softness, liftoff_softness):
@@ -966,12 +951,12 @@ def _elliptic_group_terms(y, efc_d, ell, friction, mu, slip_softness, liftoff_so
   u1 = (mu * rho - n) / tau
   u2 = -(n + rho / mu) / tau
   k1, k2 = _kink_terms(u1), _kink_terms(u2)
-  # S = mean slope of softplus over [u1, u2], cancellation-free: the values at
-  # -u when the midpoint is above 0 (softplus(x) = x + softplus(-x)).
+  # S = mean slope of soft_relu over [u1, u2], cancellation-free: the values at
+  # -u when the midpoint is above 0 (soft_relu(x) = x + soft_relu(-x)).
   m = 0.5 * (u1 + u2)
   flip = m > 0
-  s_mid = jax.nn.sigmoid(-jp.abs(m))  # sigmoid at the (flipped) midpoint, <= 1/2
-  s1, s2, s3 = _sigmoid_derivs(s_mid)
+  s_mid = _soft_step(-jp.abs(m))  # soft_step at the (flipped) midpoint, <= 1/2
+  s1, s2, s3 = _soft_step_derivs(-jp.abs(m))
   a_, b_ = jp.where(flip, -u1, u1), jp.where(flip, -u2, u2)
   slope = _divided_difference(
       jp.where(flip, k1['sp_m'], k1['sp']), jp.where(flip, k2['sp_m'], k2['sp']),
@@ -1054,7 +1039,7 @@ def _elliptic_group_force_jvp(slip_softness, liftoff_softness, primals, tangents
   with ``that = t / rho`` and, writing ``c = (1, mu**2)`` for the two kinks,
   ``Phi_nn = D_m sum_i c_i [sg_i - 2 tau' G'_i + tau'**2 htt_i + tau'' tau G_i]``,
   ``Phi_rhorho = D_m [mu**2 sg_1 + sg_2]`` and ``w_n = -D_m (1 + mu**2) / tau``
-  times the divided difference of ``sigmoid - tau' G'`` over ``[u1, u2]``;
+  times the divided difference of ``soft_step - tau' G'`` over ``[u1, u2]``;
   none divides by ``rho``, so it holds at ``t = 0``. The force is linear in
   ``D`` (its ``D`` tangent is the force at ``dD``); tangents in the friction
   coefficients and ``mu`` use autodiff, and only when present. ``ell`` is
@@ -1076,15 +1061,15 @@ def _elliptic_group_force_jvp(slip_softness, liftoff_softness, primals, tangents
         for c, k in ((1.0, k1), (mu2, k2))
     )
     phi_rr = dm * (mu2 * k1['sg'] + k2['sg'])
-    # Divided differences over [u1, u2]: sigmoid's is symmetric under u -> -u
+    # Divided differences over [u1, u2]: soft_step's is symmetric under u -> -u
     # (so it uses the flipped values, <= 1/2); G' uses the midpoint m.
     flip, m, s1, s2, s3 = a['flip'], a['m'], a['s1'], a['s2'], a['s3']
     dd_sg = _divided_difference(
         jp.where(flip, k1['sg_m'], k1['sg']), jp.where(flip, k2['sg_m'], k2['sg']),
         a['a_'], a['b_'], s1, s3,
     )
-    s2_m = jp.where(flip, -s2, s2)  # sigmoid'' is odd; s1, s3 are even
-    # (G')' = -u sigmoid', (G')''' = -2 sigmoid'' - u sigmoid''' (at m)
+    s2_m = jp.where(flip, -s2, s2)  # soft_step'' is odd; s1, s3 are even
+    # (G')' = -u soft_step', (G')''' = -2 soft_step'' - u soft_step''' (at m)
     dd_g1 = _divided_difference(k1['g1'], k2['g1'], u1, u2, -m * s1, -2.0 * s2_m - m * s3)
     w_n = -dm * (1.0 + mu2) / tau * (dd_sg - dtau * dd_g1)
     # Hard Hessian (MuJoCo's zones) for contacts with a zero band.
@@ -1169,8 +1154,8 @@ def _update_constraint(
       ``stickslip_softness`` of friction utilization at any load (pyramid
       edges: ``_contact_cost_force``; elliptic cone: ``_elliptic_group_force``).
       Used only by the IFT residual (``_root``), so the forward solve is
-      unchanged. Built on the non-gated softplus: the
-      gated ``x * sigmoid(x)`` has negative slopes, which can make the IFT
+      unchanged. Built on the non-gated soft_relu: the
+      gated ``x * soft_step(x)`` has negative slopes, which can make the IFT
       residual Jacobian indefinite.
     liftoff_softness: liftoff band of that cost, in solimp widths (0 keeps
       liftoff hard).

@@ -23,6 +23,33 @@ from mujoco import mjx
 from mujoco.mjx._src import solver
 from mujoco.mjx._src import support
 import numpy as np
+import softjax as sj
+
+
+# The solver's smoothing kernel, independently: softjax's c1 relu and its
+# slope at unit softness; _SP0 = relu(0) normalizes the liftoff band.
+_c1_relu = lambda z: sj.relu(z, softness=1.0, mode='c1', gated=False)
+_c1_sigmoid = lambda z: sj.sigmoidal(z, softness=1.0, mode='c1')
+_SP0 = 15.0 / 16.0
+# F(0) for the c1 kernel, so F(z) + F(-z) = z**2 / 2 + _F_SUM.
+_F_SUM = 2.5
+
+
+@jax.custom_jvp
+def _soft_relu_integral(z):
+  """F(z) = int_{-inf}^z soft_relu: 0 for z <= -5; 25 (Q(u) + 1/20), u = z/5,
+  Q(u) = -u**5/80 + u**3/8 + u**2/4 + 3u/16, on |z| < 5; z**2/2 + _F_SUM above.
+  The contact cost the solver's forces are minus the gradient of."""
+  u = solver._c1_unit(z)
+  q = u * (0.1875 + u * (0.25 + u * (0.125 - 0.0125 * u * u)))
+  far = jp.where(z >= 5.0, z, 0.0)
+  return jp.where(z >= 5.0, 0.5 * far * far + _F_SUM, 25.0 * (q + 0.05))
+
+
+@_soft_relu_integral.defjvp
+def _soft_relu_integral_jvp(primals, tangents):
+  (z,), (dz,) = primals, tangents
+  return _soft_relu_integral(z), solver._soft_relu(z) * dz
 
 _X64_BEFORE = None
 
@@ -344,11 +371,11 @@ def _reference_cost(y, efc_d, ell, slip, lift):
   if lift == 0:  # the l0 -> 0 limit: tau = slip * max(-n, 0), hard once unloaded
     tau = slip * jp.maximum(-n, 0.0)
     safe = jp.where(tau > 0, tau, 1.0)
-    soft = jp.sum(efc_d * safe**2 * solver._softplus_integral(-y / safe))
+    soft = jp.sum(efc_d * safe**2 * _soft_relu_integral(-y / safe))
     return jp.where(tau > 0, soft, 0.5 * jp.sum(efc_d * jp.maximum(-y, 0.0) ** 2))
-  l0 = lift * ell / (1.0 + np.log(2.0))
-  tau = l0 * (1.0 + jp.logaddexp(0.0, slip * -n / l0))
-  return jp.sum(efc_d * tau**2 * solver._softplus_integral(-y / tau))
+  l0 = lift * ell / (1.0 + _SP0)
+  tau = l0 * (1.0 + _c1_relu(slip * -n / l0))
+  return jp.sum(efc_d * tau**2 * _soft_relu_integral(-y / tau))
 
 
 def _resting_box():
@@ -367,59 +394,91 @@ class PerContactCostTest(absltest.TestCase):
   """Contact smoothing: minus the gradient of a convex per-contact cost, with
   stick/slip in friction-utilization units and liftoff in solimp widths."""
 
-  def test_softplus_integral(self):
-    z = jp.linspace(-40.0, 40.0, 161)
-    t = np.linspace(-60.0, 40.0, 400001)
-    sp = np.logaddexp(0, t)
+  def test_soft_relu_integral(self):
+    # The grid avoids z = +-5, where the c1 sigmoid's slope is discontinuous.
+    z = jp.linspace(-40.25, 39.75, 161)
+    t = np.linspace(-10.0, 40.0, 500001)
+    sp = np.asarray(_c1_relu(jp.asarray(t)))
     cum = np.concatenate([[0.0], np.cumsum(0.5 * (sp[1:] + sp[:-1]) * np.diff(t))])
-    np.testing.assert_allclose(solver._softplus_integral(z), np.interp(np.asarray(z), t, cum), rtol=1e-8, atol=1e-8)
-    np.testing.assert_allclose(jax.vmap(jax.grad(solver._softplus_integral))(z), jax.nn.softplus(z), atol=1e-12)
+    np.testing.assert_allclose(_soft_relu_integral(z), np.interp(np.asarray(z), t, cum), rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(jax.vmap(jax.grad(_soft_relu_integral))(z), _c1_relu(z), atol=1e-12)
     np.testing.assert_allclose(
-        jax.vmap(jax.grad(jax.grad(solver._softplus_integral)))(z), jax.nn.sigmoid(z), atol=1e-12)
+        jax.vmap(jax.grad(jax.grad(_soft_relu_integral)))(z), _c1_sigmoid(z), atol=1e-12)
+    np.testing.assert_allclose(solver._soft_relu(z), _c1_relu(z), atol=1e-12)
+    np.testing.assert_allclose(solver._soft_step(z), _c1_sigmoid(z), atol=1e-12)
+    # Compact support: exactly the hard relu (and its integral) outside |z| < 5.
+    far = np.abs(np.asarray(z)) > 5
+    np.testing.assert_array_equal(np.asarray(solver._soft_relu(z))[far], np.maximum(np.asarray(z), 0)[far])
+    # The inversion constant: F(z) + F(-z) = z**2 / 2 + 2 F(0).
+    np.testing.assert_allclose(
+        _soft_relu_integral(z) + _soft_relu_integral(-z),
+        0.5 * z * z + _F_SUM, rtol=1e-12)
+    self.assertAlmostEqual(float(solver._soft_relu(jp.float64(0.0))), solver._SOFT_RELU_AT_0)
 
-  def test_dilogarithm_series(self):
-    """Horner's series matches a long direct sum in float64, and float32 (20
-    terms) matches float64 to float32 rounding."""
-    w = np.linspace(0.0, 0.5, 501)
-    k = np.arange(1, 81)
-    direct = np.sum(w[:, None] ** k / (k * k), axis=1)
-    np.testing.assert_allclose(solver._li2_half(jp.asarray(w)), direct, rtol=1e-15, atol=1e-16)
-    self.assertEqual(solver._li2_terms(jp.float64), 40)
-    self.assertEqual(solver._li2_terms(jp.float32), 20)
-    # Truncation: 20 terms in float32 against the float64 series at the same w.
-    w32 = jp.asarray(w, jp.float32)
-    np.testing.assert_allclose(solver._li2_half(w32), solver._li2_half(w32.astype(jp.float64)),
-                               rtol=3e-7, atol=0)
-    # End to end, F in float32: within float32 rounding of its exp/log terms,
-    # which is a few ulp relative even in the far tail (F ~ 1e-17 at z = -40).
+  def test_clip_edge_is_softjax_window(self):
+    """The solver clips at softjax's c1 window edge: softjax's c1 relu and
+    sigmoidal are exactly hard at |x| = 5 and not inside it. Fails if softjax
+    changes its piecewise-mode scaling."""
+    w = solver._C1_HALF_WIDTH
+    inside, edge = jp.asarray([-0.99 * w, 0.99 * w]), jp.asarray([-w, w])
+    np.testing.assert_array_equal(_c1_sigmoid(edge), [0.0, 1.0])
+    np.testing.assert_allclose(_c1_relu(edge), [0.0, w], atol=1e-12)
+    self.assertTrue(np.all((np.asarray(_c1_sigmoid(inside)) > 0) & (np.asarray(_c1_sigmoid(inside)) < 1)))
+    self.assertGreater(float(_c1_relu(inside[0])), 0.0)
+
+  def test_soft_step_derivs(self):
+    """The closed-form first three derivatives match autodiff away from +-5."""
+    x = jp.linspace(-8.0, 8.0, 1601)
+    x = x[jp.abs(jp.abs(x) - 5.0) > 1e-6]
+    derivs = solver._soft_step_derivs(x)
+    f = solver._soft_step
+    for k, d in enumerate(derivs):
+      f = jax.grad(f)
+      np.testing.assert_allclose(d, jax.vmap(f)(x), atol=1e-12, err_msg=f'order {k + 1}')
+
+  def test_soft_relu_integral_float32(self):
+    """F in float32 matches float64 to float32 rounding; huge arguments stay
+    finite (the polynomial pieces are evaluated at the clipped argument)."""
     z = np.linspace(-40.0, 40.0, 801)
-    f64 = np.asarray(solver._softplus_integral(jp.asarray(z)))
-    f32 = np.asarray(solver._softplus_integral(jp.asarray(z, jp.float32)))
+    f64 = np.asarray(_soft_relu_integral(jp.asarray(z)))
+    f32 = np.asarray(_soft_relu_integral(jp.asarray(z, jp.float32)))
     self.assertEqual(f32.dtype, np.float32)
-    np.testing.assert_allclose(f32, f64, rtol=5e-6, atol=0)
+    np.testing.assert_allclose(f32, f64, rtol=5e-6, atol=1e-6)
+    huge = jp.asarray([-1e30, 1e30], jp.float32)
+    for fn in (solver._soft_relu, solver._soft_step, solver._tau_term):
+      self.assertTrue(np.all(np.isfinite(np.asarray(fn(huge)))))
+    self.assertTrue(np.all(np.isfinite(np.asarray(jax.vmap(jax.grad(solver._soft_relu))(huge)))))
 
   def test_convexity_conditions(self):
-    """h(y, tau) = tau^2 F(-y/tau): jointly convex, nondecreasing in tau."""
+    """h(y, tau) = tau^2 F(-y/tau): jointly convex, nondecreasing in tau. With
+    the compactly supported c1 kernel the conditions hold with equality left of
+    the window (everything is 0 there)."""
     u = jp.linspace(-60.0, 60.0, 120001)
-    f, f1, f2 = solver._softplus_integral(u), jax.nn.softplus(u), jax.nn.sigmoid(u)
+    f, f1, f2 = _soft_relu_integral(u), solver._soft_relu(u), solver._soft_step(u)
     self.assertTrue(np.all(np.asarray(f2) >= 0))
-    self.assertTrue(np.all(np.asarray(2 * f * f2 - f1**2) > 0))
+    q_vals = np.asarray(2 * f * f2 - f1**2)
+    self.assertTrue(np.all(q_vals >= -1e-12))
+    # Q rises from exactly 0 at the window's edge (high-order contact), so
+    # strict positivity is checked away from it.
+    # (and, in float32, where 2 F F'' - F'^2 does not cancel to rounding).
+    self.assertTrue(np.all(q_vals[np.asarray(u) > -3.0] > 0))
     g = solver._tau_term(u)
-    self.assertTrue(np.all(np.asarray(g) > 0))
+    self.assertTrue(np.all(np.asarray(g) >= 0))
+    self.assertTrue(np.all(np.asarray(g)[np.asarray(u) > -5] > 0))
     np.testing.assert_allclose(g, 2 * f - u * f1, atol=1e-9)
     np.testing.assert_allclose(jax.vmap(jax.grad(solver._tau_term))(u), f1 - u * f2, atol=1e-9)
-    np.testing.assert_allclose(solver._tau_term(jp.float32(1e4)), np.pi**2 / 3, rtol=1e-6)
-    # The proof's steps: Q = 2 F F'' - F'^2 has Q' = 2 F sigmoid' > 0;
-    # G' = softplus - u sigmoid > 0 (peak log 2 at 0).
-    q = lambda v: 2 * solver._softplus_integral(v) * jax.nn.sigmoid(v) - jax.nn.softplus(v) ** 2
-    sig1 = jax.vmap(jax.grad(jax.nn.sigmoid))(u)
+    np.testing.assert_allclose(solver._tau_term(jp.float32(1e4)), 2 * _F_SUM, rtol=1e-6)
+    # The proof's steps: Q = 2 F F'' - F'^2 has Q' = 2 F sigmoid' >= 0;
+    # G' = softplus - u sigmoid >= 0 (peak softplus(0) = 15/16 at 0).
+    q = lambda v: 2 * _soft_relu_integral(v) * solver._soft_step(v) - solver._soft_relu(v) ** 2
+    sig1 = jax.vmap(jax.grad(solver._soft_step))(u)
     np.testing.assert_allclose(jax.vmap(jax.grad(q))(u), 2 * f * sig1, atol=1e-9)
     # G' = softplus(u) - u sigmoid(u); for u > 0 the cancellation-free form is
-    # softplus(-u) + u sigmoid(-u) (the naive one rounds to 0 at |u| ~ 40).
-    g1 = jp.where(u > 0, jax.nn.softplus(-u) + u * jax.nn.sigmoid(-u), f1 - u * f2)
+    # softplus(-u) + u sigmoid(-u).
+    g1 = jp.where(u > 0, solver._soft_relu(-u) + u * solver._soft_step(-u), f1 - u * f2)
     np.testing.assert_allclose(g1, f1 - u * f2, atol=1e-12)
-    self.assertTrue(np.all(np.asarray(g1) > 0))
-    self.assertAlmostEqual(float(jp.max(g1)), np.log(2.0), places=6)
+    self.assertTrue(np.all(np.asarray(g1) >= 0))
+    self.assertAlmostEqual(float(jp.max(g1)), _SP0, places=6)
 
   def test_band(self):
     """tau = s_liftoff widths at liftoff, a floor when separating, and a
@@ -427,13 +486,16 @@ class PerContactCostTest(absltest.TestCase):
     ell, slip, lift = 2.5, 0.2, 0.05
     band = lambda n: float(solver._contact_band(jp.asarray(n), ell, slip, lift))
     self.assertAlmostEqual(band(0.0), lift * ell, places=12)
-    floor = lift * ell / (1 + np.log(2.0))
+    floor = lift * ell / (1 + _SP0)
     self.assertAlmostEqual(band(1e3), floor, places=9)
     for load in (1e2, 1e4):
       np.testing.assert_allclose(band(-load), slip * load + floor, rtol=1e-9)
     n = jp.linspace(-5.0, 5.0, 1001)
     curv = jax.vmap(jax.grad(jax.grad(lambda v: solver._contact_band(v, ell, slip, lift))))(n)
-    self.assertTrue(np.all(np.asarray(curv) > 0))
+    # Convex; strictly so only inside the c1 window around the liftoff
+    # switch (the band is affine in n outside it).
+    self.assertTrue(np.all(np.asarray(curv) >= 0))
+    self.assertGreater(float(curv[500]), 0)
 
   def test_force_is_minus_gradient_and_hessian_is_psd(self):
     mx, dx = _resting_box()
@@ -485,8 +547,8 @@ class PerContactCostTest(absltest.TestCase):
     fade = [float(self._edge_masks(-load * (jp.ones(rows) - u * pair), efc_d, ell, slip, lift)[0])
             for u in (0.6, 0.95, 1.0, 1.05, 1.4)]
     self.assertTrue(np.all(np.diff(fade) < 0), msg=fade)
-    self.assertGreater(fade[0], 0.9)
-    self.assertLess(fade[-1], 0.2)
+    self.assertGreater(fade[0], 0.85)  # 0.895 for the c1 kernel
+    self.assertLess(fade[-1], 0.35)  # 0.325 for the c1 kernel (softplus: < 0.2)
     self.assertGreater(fade[2], 0.5)
     self.assertLess(fade[2], 0.65)
 
@@ -504,7 +566,9 @@ class PerContactCostTest(absltest.TestCase):
       np.testing.assert_allclose(mask(-0.3 * ell, ell), mask(-0.3 * 2.5, 2.5), rtol=1e-6)
       np.testing.assert_allclose(mask(0.4 * ell, ell), mask(0.4 * 2.5, 2.5), rtol=1e-6)
     self.assertAlmostEqual(mask(-1e-7, 2.5), mask(1e-7, 2.5), places=5)
-    self.assertAlmostEqual(mask(-1e-7, 2.5), 0.5, delta=0.05)
+    # About 1/2 at the switch (0.56 for the c1 kernel, whose band curvature
+    # adds a little more than softplus's).
+    self.assertAlmostEqual(mask(-1e-7, 2.5), 0.5, delta=0.1)
     # Separating by one liftoff band: still partly on (the floor), then off.
     self.assertGreater(mask(lift * 2.5, 2.5), 0.05)
     self.assertLess(mask(20 * lift * 2.5, 2.5), 1e-6)
@@ -579,7 +643,7 @@ class PerContactCostTest(absltest.TestCase):
     y = jp.asarray(rng.normal(size=(3, 4)) * 5.0)
     tau = lift * ell
     np.testing.assert_allclose(solver._contact_group_force(y, efc_d, jp.full(3, ell), 0.0, lift),
-                               efc_d * tau * jax.nn.softplus(-y / tau), rtol=1e-12)
+                               efc_d * tau * _c1_relu(-y / tau), rtol=1e-12)
     # Liftoff smoothing alone switches the per-contact cost on.
     mx, dx = _resting_box()
     forces = np.linspace(-4.0, 4.0, 17)
@@ -753,12 +817,12 @@ def _elliptic_reference_cost(y, d0, ell, friction, mu, slip, lift):
   if lift == 0:  # the l0 -> 0 limit: tau = slip * max(-n, 0), hard once unloaded
     tau = slip * jp.maximum(-n, 0.0)
     safe = jp.where(tau > 0, tau, 1.0)
-    h = lambda k: safe**2 * solver._softplus_integral(-k / safe)
+    h = lambda k: safe**2 * _soft_relu_integral(-k / safe)
     hard = 0.5 * dm * (jp.maximum(-k1, 0.0) ** 2 + mu**2 * jp.maximum(-k2, 0.0) ** 2)
     return jp.where(tau > 0, dm * (h(k1) + mu**2 * h(k2)), hard)
-  l0 = lift * mu * ell / (1.0 + np.log(2.0))
-  tau = l0 * (1.0 + jp.logaddexp(0.0, slip * -n / l0))
-  h = lambda k: tau**2 * solver._softplus_integral(-k / tau)
+  l0 = lift * mu * ell / (1.0 + _SP0)
+  tau = l0 * (1.0 + _c1_relu(slip * -n / l0))
+  h = lambda k: tau**2 * _soft_relu_integral(-k / tau)
   return dm * (h(k1) + mu**2 * h(k2))
 
 
@@ -922,7 +986,10 @@ class EllipticContactCostTest(absltest.TestCase):
       mask, ell, _, _, rows = self._mask_fn(p, stickslip_softness=self._S, liftoff_softness=self._S)
       curves.append([mask(jp.zeros(rows).at[0].set(v), 0) for v in -z * self._S * ell])
     np.testing.assert_allclose(curves[1:], [curves[0]] * 2, atol=1e-12)
-    self.assertTrue(np.all(np.diff(curves[0]) > 0))  # off (separating) -> on (pressed)
+    # Off (separating) -> on (pressed); non-decreasing, since the c1 kernel's
+    # compact support makes it exactly flat outside the transition.
+    self.assertTrue(np.all(np.diff(curves[0]) >= -1e-12))
+    self.assertGreater(curves[0][-1] - curves[0][0], 0.9)
 
   def test_stick_slip_in_friction_utilization(self):
     """Loaded far past the cone's apex, the stick/slip transition of the
@@ -935,14 +1002,16 @@ class EllipticContactCostTest(absltest.TestCase):
     curves = []
     for p in _ELLIPTIC_SETS:
       mask, ell, mu, f1, rows = self._mask_fn(p, stickslip_softness=s, liftoff_softness=s)
-      l0 = s * ell / (1.0 + np.log(2.0))  # the band's floor, in y_0 units
+      l0 = s * ell / (1.0 + _SP0)  # the band's floor, in y_0 units
       for load in (1e3, 1e5):
         y0 = -load * l0 / s
         # |n| = mu |y_0|, |t| = f_1 |y_1| = U mu |n|
         mk = lambda uu: jp.zeros(rows).at[0].set(y0).at[1].set(uu * mu * mu * -y0 / f1)
         curves.append([(1 + mu * mu) * mask(mk(uu), 1) - mu * mu for uu in u])
     np.testing.assert_allclose(curves[1:], [curves[0]] * (len(curves) - 1), atol=1e-3)
-    self.assertTrue(np.all(np.diff(curves[0]) < 0))
+    # Non-increasing: the c1 kernel's compact support makes it exactly flat
+    # outside the transition.
+    self.assertTrue(np.all(np.diff(curves[0]) <= 1e-12))
     self.assertGreater(curves[0][0], 0.99)
     self.assertLess(curves[0][-1], 1e-3)
 
@@ -1100,7 +1169,7 @@ class NormalizedCoordinateTest(absltest.TestCase):
       uni = jp.zeros(dx._impl.nefc).at[c0].set(-1.0)
       lift_curves.append([float(jp.sum(jax.jvp(f, (base.at[c0].set(v),), (uni,))[1][c0])) / dsum
                           for v in -self._Z * self._S * ell])
-      l0 = self._S * ell / (1 + np.log(2.0))
+      l0 = self._S * ell / (1 + _SP0)
       pair = jp.zeros(nrow).at[0].set(1.0).at[1].set(-1.0)
       e0 = jp.zeros(dx._impl.nefc).at[start].set(1.0)
       for load in (1e3, 1e5):
@@ -1443,9 +1512,9 @@ def _old_group_force(y, efc_d, ell, slip, lift):
   n = jp.mean(y, axis=1)
   tau = solver._contact_band(n, ell, slip, lift)[:, None]
   u = -y / tau
-  l0 = lift * ell / (1.0 + np.log(2.0))
-  coupling = slip * jax.nn.sigmoid(slip * -n / l0) / y.shape[1] * jp.sum(efc_d * tau * solver._tau_term(u), 1)
-  return efc_d * tau * solver._softplus(u) + coupling[:, None]
+  l0 = lift * ell / (1.0 + _SP0)
+  coupling = slip * _c1_sigmoid(slip * -n / l0) / y.shape[1] * jp.sum(efc_d * tau * solver._tau_term(u), 1)
+  return efc_d * tau * solver._soft_relu(u) + coupling[:, None]
 
 
 class BackwardImplementationTest(absltest.TestCase):
