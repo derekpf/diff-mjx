@@ -17,6 +17,7 @@
 import jax
 from jax import numpy as jp
 import mujoco
+
 # pylint: disable=g-importing-member
 from mujoco.mjx._src import math
 from mujoco.mjx._src import ray
@@ -31,6 +32,7 @@ from mujoco.mjx._src.types import ModelJAX
 from mujoco.mjx._src.types import ObjType
 from mujoco.mjx._src.types import SensorType
 from mujoco.mjx._src.types import TrnType
+
 # pylint: enable=g-importing-member
 import numpy as np
 
@@ -62,6 +64,7 @@ def _apply_cutoff(
       return sensor
 
   return fn(sensor, cutoff)
+
 
 
 def _contact_values(hard, match, payload, gap, score, num, reduction,
@@ -98,6 +101,254 @@ def _contact_values(hard, match, payload, gap, score, num, reduction,
 _contact_values_st = sj.st(_contact_values)
 
 
+def _sensor_contact(
+    m: Model,
+    d: Data,
+    idx: np.ndarray,
+    contact_force: jax.Array | None = None,
+) -> tuple[list[jax.Array], list[np.ndarray]]:
+  """Compute contact sensors matching idx mask."""
+  sensors, adrs = [], []
+  objid = m.sensor_objid[idx]
+  adr = m.sensor_adr[idx]
+
+  # maximum number of contacts
+  ncon = d._impl.ncon  # pyrefly: ignore[missing-attribute]
+
+  # active contacts
+  dist = d._impl.contact.dist  # pyrefly: ignore[missing-attribute]
+  pos = dist - d._impl.contact.includemargin  # pyrefly: ignore[missing-attribute]
+  is_contact = pos < 0
+
+  contact_intprm = m.sensor_intprm[idx]
+  contact_maxforce = (contact_intprm[:, 1] == 2).any()
+
+  # reduction criteria
+  if contact_maxforce:
+    # compute force magnitude for each contact
+    force_mag = jax.vmap(
+        lambda forcetorque: jp.dot(forcetorque[:3], forcetorque[:3])
+    )(
+        contact_force
+    )  # pyrefly: ignore[unbound-name]
+
+  def _reduce(reduction, mask):
+    if reduction == 1:  # mindist
+      return jp.argsort(pos * mask, descending=False)
+    if reduction == 2:  # maxforce
+      return jp.argsort(force_mag * mask, descending=True)  # pyrefly: ignore[unbound-name]
+    return jp.arange(mask.size)
+
+  # number of data elements per slot
+  def nslotdata(dataspec):
+    size = 0
+    # found, force, torque, dist, pos, normal, tangent, linvel, angvel
+    # TODO(taylorhowell): get sizes from mjCONDATA_SIZE
+    for i, size_i in enumerate([1, 3, 3, 1, 3, 3, 3, 3, 3]):
+      if dataspec & (1 << i):
+        size += size_i
+    return size
+
+  dataspecs, reduces, _ = m.sensor_intprm[idx].T
+  dims = m.sensor_dim[idx]
+  objtypes = m.sensor_objtype[idx]
+  refid = m.sensor_refid[idx]
+  reftypes = m.sensor_reftype[idx]
+
+  for dataspec, reduce, objtype, reftype, dim in set(
+      zip(dataspecs, reduces, objtypes, reftypes, dims)
+  ):
+    idx_ds = (
+        (dataspec == dataspecs)
+        & (reduce == reduces)
+        & (objtype == objtypes)
+        & (reftype == reftypes)
+        & (dim == dims)
+    )
+
+    # TODO(taylorhowell): site filter
+
+    size = nslotdata(dataspec)
+    num = np.minimum(int(dim / size), ncon)
+    nsensor = idx_ds.sum()
+
+    if objtype == ObjType.UNKNOWN and reftype == ObjType.UNKNOWN:
+      # all contacts match
+      match = np.ones(ncon, dtype=np.bool)
+
+      # matched and reduced contact ids
+      sort = _reduce(reduce, match)
+      cid = sort[:num]
+
+      # number of contacts per sensor
+      nfound = sum(is_contact)
+
+      # if duplicate sensor
+      cid = jp.tile(cid, (nsensor,))
+      nfound = jp.tile(nfound, (nsensor,))
+      flip = jp.ones((cid.size, 3))
+    elif objtype == ObjType.GEOM or reftype == ObjType.GEOM:
+      sensorid1 = objid[idx_ds]
+      sensorid2 = refid[idx_ds]
+      geomid0 = d._impl.contact.geom[:, 0]  # pyrefly: ignore[missing-attribute]
+      geomid1 = d._impl.contact.geom[:, 1]  # pyrefly: ignore[missing-attribute]
+
+      # match sensor ids and contact geom ids
+      geom0id1 = geomid0 == sensorid1[:, None]
+      geom0id2 = geomid0 == sensorid2[:, None]
+      geom1id1 = geomid1 == sensorid1[:, None]
+      geom1id2 = geomid1 == sensorid2[:, None]
+
+      if objtype == ObjType.GEOM and reftype == ObjType.UNKNOWN:  # geom1
+        mask12 = geom0id1
+        mask21 = geom1id1
+      elif objtype == ObjType.UNKNOWN and reftype == ObjType.GEOM:  # geom2
+        mask12 = geom0id2
+        mask21 = geom1id2
+      else:  # geom1, geom2
+        mask12 = geom0id1 & geom1id2
+        mask21 = geom0id2 & geom1id1
+
+      match = mask12 | mask21
+
+      # matched and reduced contact ids
+      cid = jax.vmap(lambda x: _reduce(reduce, x))(match)[:, :num]
+      cid = cid.reshape(-1)
+
+      # flip direction for force, torque, normal, tangent
+      if reftype == ObjType.UNKNOWN:  # geom1
+        is_flip = (geomid1[cid] == np.repeat(sensorid1, num))[:, None]
+      elif objtype == ObjType.UNKNOWN:  # geom2
+        is_flip = (geomid0[cid] == np.repeat(sensorid2, num))[:, None]
+      else:  # geom1, geom2
+        is_flip = np.repeat(sensorid1 > sensorid2, num)[:, None]
+
+      flip = jp.where(
+          is_flip,
+          jp.array([[1, 1, -1]]),
+          jp.array([[1, 1, 1]]),
+      )
+
+      # number of contacts per sensor
+      nfound = (match * is_contact[None, :]).sum(axis=1)
+
+    # TODO(taylorhowell): matching criteria: body, subtree
+
+    else:
+      raise NotImplementedError(
+          f'Unsupported contact sensor semantics: {objtype} {reftype}.'
+      )
+
+    slot = []
+
+    if dataspec & (1 << 0):  # found
+      slot.append(jp.repeat(nfound, num)[:, None])
+
+    if dataspec & (1 << 1):  # force
+      slot.append(flip * contact_force[cid, :3])  # pyrefly: ignore[index-error, unsupported-operation]
+
+    if dataspec & (1 << 2):  # torque
+      slot.append(flip * contact_force[cid, 3:])  # pyrefly: ignore[index-error, unsupported-operation]
+
+    if dataspec & (1 << 3):  # dist
+      slot.append(dist[cid, None])
+
+    if dataspec & (1 << 4):  # pos
+      slot.append(d._impl.contact.pos[cid])  # pyrefly: ignore[missing-attribute]
+
+    if dataspec & (1 << 5):  # normal
+      slot.append(flip[:, 2, None] * d._impl.contact.frame[cid, 0])  # pyrefly: ignore[missing-attribute]
+
+    if dataspec & (1 << 6):  # tangent
+      slot.append(flip[:, 2, None] * d._impl.contact.frame[cid, 1])  # pyrefly: ignore[missing-attribute]
+
+    if dataspec & ((1 << 7) | (1 << 8)):  # linvel or angvel
+      con_pos = d._impl.contact.pos[cid]  # pyrefly: ignore[missing-attribute]
+      con_frame = d._impl.contact.frame[cid]  # pyrefly: ignore[missing-attribute]
+      con_geom = d._impl.contact.geom[cid]  # pyrefly: ignore[missing-attribute]
+      bid0 = jp.array(m.geom_bodyid)[con_geom[:, 0]]
+      bid1 = jp.array(m.geom_bodyid)[con_geom[:, 1]]
+      cvel0 = d.cvel[bid0]
+      cvel1 = d.cvel[bid1]
+
+      if dataspec & (1 << 7):  # linvel
+        root0 = jp.array(m.body_rootid)[bid0]
+        root1 = jp.array(m.body_rootid)[bid1]
+        v0 = cvel0[:, 3:] - jp.cross(con_pos - d.subtree_com[root0], cvel0[:, :3])
+        v1 = cvel1[:, 3:] - jp.cross(con_pos - d.subtree_com[root1], cvel1[:, :3])
+        linvel = jax.vmap(lambda f, v: f @ v)(con_frame, v1 - v0)
+        slot.append(flip * linvel)
+
+      if dataspec & (1 << 8):  # angvel
+        angvel = jax.vmap(lambda f, w: f @ w)(
+            con_frame, cvel1[:, :3] - cvel0[:, :3]
+        )
+        slot.append(flip * angvel)
+
+    found = jp.tile(jp.arange(num), nsensor) < jp.repeat(nfound, num)
+    values = (found[:, None] * jp.hstack(slot)).reshape(-1)
+    if m.opt.sensor_softness > 0 and num:
+      if dataspec & ((1 << 7) | (1 << 8)):
+        raise NotImplementedError(
+            'Soft contact sensors do not support linvel or angvel.'
+        )
+      matches = jp.broadcast_to(match, (nsensor, ncon))
+      if objtype == ObjType.UNKNOWN and reftype == ObjType.UNKNOWN:
+        candidate_flip = jp.ones((nsensor, ncon, 3))
+      else:
+        if reftype == ObjType.UNKNOWN:
+          is_flip = geomid1[None, :] == sensorid1[:, None]
+        elif objtype == ObjType.UNKNOWN:
+          is_flip = geomid0[None, :] == sensorid2[:, None]
+        else:
+          is_flip = jp.broadcast_to((sensorid1 > sensorid2)[:, None],
+                                    (nsensor, ncon))
+        candidate_flip = jp.where(is_flip[..., None],
+                                  jp.array([1., 1., -1.]), jp.ones(3))
+      has_force = contact_force is not None
+      payload = []
+      direct_payload = []
+      for bit, value in enumerate([
+          None,
+          contact_force[:, :3] if has_force else None,
+          contact_force[:, 3:] if has_force else None,
+          dist[:, None], d._impl.contact.pos,
+          d._impl.contact.frame[:, 0], d._impl.contact.frame[:, 1],
+      ]):
+        if not dataspec & (1 << bit):
+          continue
+        if bit == 0:
+          count = (matches * sj.less(pos, 0., softness=m.opt.sensor_softness,
+                     mode=m.opt.softjax_mode or 'smooth')).sum(axis=-1)
+          value = jp.broadcast_to(count[:, None, None], (nsensor, ncon, 1))
+        else:
+          value = jp.broadcast_to(value, (nsensor,) + value.shape)
+          if bit in (1, 2):
+            value = value * candidate_flip
+          elif bit in (5, 6):
+            value = value * candidate_flip[..., 2, None]
+        payload.append(value)
+        direct_payload.extend([
+            bit == 0 or (reduce == 1 and bit == 3)
+            or (reduce == 2 and bit == 1)
+        ] * value.shape[-1])
+      score = -pos if reduce == 1 else (
+          force_mag if reduce == 2 else jp.zeros_like(pos))  # pyrefly: ignore[unbound-name]
+      fn = _contact_values_st if m.opt.sensor_st_enable else _contact_values
+      values = fn(values, matches, jp.concatenate(payload, axis=-1), pos,
+                  score, num, reduce if dataspec != 1 else 0,
+                  m.opt.sensor_softness,
+                  mode=m.opt.softjax_mode or 'smooth',
+                  direct_payload=(jp.array(direct_payload)
+                                  if reduce != 0 and dataspec != 1 else None))
+    sensors.append(values)
+    adrs.append(
+        (adr[idx_ds][:, None] + np.arange(num * size)[None]).reshape(-1)
+    )
+
+  return sensors, adrs
+
+
 def sensor_pos(m: Model, d: Data) -> Data:
   """Compute position-dependent sensors values."""
   if not isinstance(m._impl, ModelJAX) or not isinstance(d._impl, DataJAX):
@@ -108,29 +359,29 @@ def sensor_pos(m: Model, d: Data) -> Data:
 
   # position and orientation by object type
   objtype_data = {
-      ObjType.UNKNOWN: (
+      int(ObjType.UNKNOWN): (
           np.zeros((1, 3)),
           np.expand_dims(np.eye(3), axis=0),
       ),  # world
-      ObjType.BODY: (d.xipos, d.ximat),
-      ObjType.XBODY: (d.xpos, d.xmat),
-      ObjType.GEOM: (d.geom_xpos, d.geom_xmat),
-      ObjType.SITE: (d.site_xpos, d.site_xmat),
-      ObjType.CAMERA: (d.cam_xpos, d.cam_xmat),
+      int(ObjType.BODY): (d.xipos, d.ximat),
+      int(ObjType.XBODY): (d.xpos, d.xmat),
+      int(ObjType.GEOM): (d.geom_xpos, d.geom_xmat),
+      int(ObjType.SITE): (d.site_xpos, d.site_xmat),
+      int(ObjType.CAMERA): (d.cam_xpos, d.cam_xmat),
   }
 
   # frame axis indexing
   frame_axis = {
-      SensorType.FRAMEXAXIS: 0,
-      SensorType.FRAMEYAXIS: 1,
-      SensorType.FRAMEZAXIS: 2,
+      int(SensorType.FRAMEXAXIS): 0,
+      int(SensorType.FRAMEYAXIS): 1,
+      int(SensorType.FRAMEZAXIS): 2,
   }
 
   stage_pos = m.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS
   sensors, adrs = [], []
 
   for sensor_type in set(m.sensor_type[stage_pos]):
-    idx = m.sensor_type == sensor_type
+    idx = (m.sensor_type == sensor_type) & stage_pos
     objid = m.sensor_objid[idx]
     objtype = m.sensor_objtype[idx]
     refid = m.sensor_refid[idx]
@@ -238,8 +489,8 @@ def sensor_pos(m: Model, d: Data) -> Data:
       for ot, rt in set(zip(objtype, reftype)):
         idxt = (objtype == ot) & (reftype == rt)
         refidt = refid[idxt]
-        xpos, _ = objtype_data[ot]
-        xpos_ref, xmat_ref = objtype_data[rt]
+        xpos, _ = objtype_data[int(ot)]
+        xpos_ref, xmat_ref = objtype_data[int(rt)]
         xpos = xpos[objid[idxt]]
         xpos_ref = xpos_ref[refidt]
         xmat_ref = xmat_ref[refidt]
@@ -260,8 +511,8 @@ def sensor_pos(m: Model, d: Data) -> Data:
       for ot, rt in set(zip(objtype, reftype)):
         idxt = (objtype == ot) & (reftype == rt)
         refidt = refid[idxt]
-        _, xmat = objtype_data[ot]
-        _, xmat_ref = objtype_data[rt]
+        _, xmat = objtype_data[int(ot)]
+        _, xmat_ref = objtype_data[int(rt)]
         xmat = xmat[objid[idxt]]
         xmat_ref = xmat_ref[refidt]
         cutofft = cutoff[idxt]
@@ -274,6 +525,7 @@ def sensor_pos(m: Model, d: Data) -> Data:
     elif sensor_type == SensorType.FRAMEQUAT:
 
       def _quat(otype, oid):
+        otype = int(otype)
         if otype == ObjType.XBODY:
           return d.xquat[oid]
         elif otype == ObjType.BODY:
@@ -318,6 +570,11 @@ def sensor_pos(m: Model, d: Data) -> Data:
       adr = (adr[:, None] + np.arange(3)[None]).reshape(-1)
     elif sensor_type == SensorType.CLOCK:
       sensor = jp.repeat(d.time, sum(idx))
+    elif sensor_type == SensorType.CONTACT:
+      s, a = _sensor_contact(m, d, idx)
+      sensors.extend(s)
+      adrs.extend(a)
+      continue
     else:
       # TODO(taylorhowell): raise error after adding sensor check to io.py
       continue  # unsupported sensor type
@@ -346,16 +603,16 @@ def sensor_vel(m: Model, d: Data) -> Data:
 
   # position and orientation by object type
   objtype_data = {
-      ObjType.UNKNOWN: (
+      int(ObjType.UNKNOWN): (
           np.zeros((1, 3)),
           np.expand_dims(np.eye(3), axis=0),
           np.arange(1),
       ),  # world
-      ObjType.BODY: (d.xipos, d.ximat, np.arange(m.nbody)),
-      ObjType.XBODY: (d.xpos, d.xmat, np.arange(m.nbody)),
-      ObjType.GEOM: (d.geom_xpos, d.geom_xmat, m.geom_bodyid),
-      ObjType.SITE: (d.site_xpos, d.site_xmat, m.site_bodyid),
-      ObjType.CAMERA: (d.cam_xpos, d.cam_xmat, m.cam_bodyid),
+      int(ObjType.BODY): (d.xipos, d.ximat, np.arange(m.nbody)),
+      int(ObjType.XBODY): (d.xpos, d.xmat, np.arange(m.nbody)),
+      int(ObjType.GEOM): (d.geom_xpos, d.geom_xmat, m.geom_bodyid),
+      int(ObjType.SITE): (d.site_xpos, d.site_xmat, m.site_bodyid),
+      int(ObjType.CAMERA): (d.cam_xpos, d.cam_xmat, m.cam_bodyid),
   }
 
   stage_vel = m.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL
@@ -366,7 +623,7 @@ def sensor_vel(m: Model, d: Data) -> Data:
 
   sensors, adrs = [], []
   for sensor_type in sensor_types:
-    idx = m.sensor_type == sensor_type
+    idx = (m.sensor_type == sensor_type) & stage_vel
     objid = m.sensor_objid[idx]
     adr = m.sensor_adr[idx]
     cutoff = m.sensor_cutoff[idx]
@@ -391,9 +648,9 @@ def sensor_vel(m: Model, d: Data) -> Data:
     elif sensor_type == SensorType.JOINTVEL:
       sensor = d.qvel[m.jnt_dofadr[objid]]
     elif sensor_type == SensorType.TENDONVEL:
-      sensor = d._impl.ten_velocity[objid]
+      sensor = d._impl.ten_velocity[objid]  # pyrefly: ignore[missing-attribute]
     elif sensor_type == SensorType.ACTUATORVEL:
-      sensor = d._impl.actuator_velocity[objid]
+      sensor = d._impl.actuator_velocity[objid]  # pyrefly: ignore[missing-attribute]
     elif sensor_type == SensorType.BALLANGVEL:
       jnt_dotadr = m.jnt_dofadr[objid, None] + np.arange(3)[None]
       sensor = d.qvel[jnt_dotadr]
@@ -410,14 +667,14 @@ def sensor_vel(m: Model, d: Data) -> Data:
         refidt = refid[idxt]
         cutofft = cutoff[idxt]
 
-        xpos, _, _ = objtype_data[ot]
-        xposref, xmatref, _ = objtype_data[rt]
+        xpos, _, _ = objtype_data[int(ot)]
+        xposref, xmatref, _ = objtype_data[int(rt)]
         xpos = xpos[objidt]
         xposref = xposref[refidt]
         xmatref = xmatref[refidt]
 
         def _cvel_offset(otype, oid):
-          pos, _, bodyid = objtype_data[otype]
+          pos, _, bodyid = objtype_data[int(otype)]
           pos = pos[oid]
           bodyid = bodyid[oid]
           return d.cvel[bodyid], pos - d.subtree_com[m.body_rootid[bodyid]]
@@ -456,11 +713,16 @@ def sensor_vel(m: Model, d: Data) -> Data:
         adrs.append(adrt.reshape(-1))
       continue  # avoid adding to sensors/adrs list a second time
     elif sensor_type == SensorType.SUBTREELINVEL:
-      sensor = d._impl.subtree_linvel[objid]
+      sensor = d._impl.subtree_linvel[objid]  # pyrefly: ignore[missing-attribute]
       adr = (adr[:, None] + np.arange(3)[None]).reshape(-1)
     elif sensor_type == SensorType.SUBTREEANGMOM:
-      sensor = d._impl.subtree_angmom[objid]
+      sensor = d._impl.subtree_angmom[objid]  # pyrefly: ignore[missing-attribute]
       adr = (adr[:, None] + np.arange(3)[None]).reshape(-1)
+    elif sensor_type == SensorType.CONTACT:
+      s, a = _sensor_contact(m, d, idx)
+      sensors.extend(s)
+      adrs.extend(a)
+      continue
     else:
       # TODO(taylorhowell): raise error after adding sensor check to io.py
       continue  # unsupported sensor type
@@ -489,38 +751,39 @@ def sensor_acc(m: Model, d: Data) -> Data:
 
   # position and bodyid by object type
   objtype_data = {
-      ObjType.UNKNOWN: (np.zeros((1, 3)), np.arange(1)),
-      ObjType.BODY: (d.xipos, np.arange(m.nbody)),
-      ObjType.XBODY: (d.xpos, np.arange(m.nbody)),
-      ObjType.GEOM: (d.geom_xpos, m.geom_bodyid),
-      ObjType.SITE: (d.site_xpos, m.site_bodyid),
-      ObjType.CAMERA: (d.cam_xpos, m.cam_bodyid),
+      int(ObjType.UNKNOWN): (np.zeros((1, 3)), np.arange(1)),
+      int(ObjType.BODY): (d.xipos, np.arange(m.nbody)),
+      int(ObjType.XBODY): (d.xpos, np.arange(m.nbody)),
+      int(ObjType.GEOM): (d.geom_xpos, m.geom_bodyid),
+      int(ObjType.SITE): (d.site_xpos, m.site_bodyid),
+      int(ObjType.CAMERA): (d.cam_xpos, m.cam_bodyid),
   }
 
   stage_acc = m.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC
-  sensor_types = set(m.sensor_type[stage_acc])
+  sensor_types = {int(st) for st in set(m.sensor_type[stage_acc])}
 
   if sensor_types & {
-      SensorType.ACCELEROMETER,
-      SensorType.FORCE,
-      SensorType.TORQUE,
-      SensorType.FRAMELINACC,
-      SensorType.FRAMEANGACC,
+      int(SensorType.ACCELEROMETER),
+      int(SensorType.FORCE),
+      int(SensorType.TORQUE),
+      int(SensorType.FRAMELINACC),
+      int(SensorType.FRAMEANGACC),
   }:
     d = smooth.rne_postconstraint(m, d)
 
-  contact_intprm = m.sensor_intprm[m.sensor_type == SensorType.CONTACT]
+  contact_acc = (m.sensor_type == SensorType.CONTACT) & stage_acc
+  contact_intprm = m.sensor_intprm[contact_acc]
   contact_maxforce = (contact_intprm[:, 1] == 2).any()
   contact_dataforce = (contact_intprm[:, 0] & (1 << 1)).any()
   contact_datatorque = (contact_intprm[:, 0] & (1 << 2)).any()
-  if (m.sensor_type[stage_acc] == SensorType.TOUCH).any() | (
-      (m.sensor_type[stage_acc] == SensorType.CONTACT).any()
+  if (m.sensor_type[stage_acc] == int(SensorType.TOUCH)).any() | (
+      contact_acc.any()
       and (contact_maxforce | contact_dataforce | contact_datatorque)
   ):
     # compute contact forces
     contact_force = []
     condim_ids = []
-    for dim in set(d._impl.contact.dim):
+    for dim in set(d._impl.contact.dim):  # pyrefly: ignore[missing-attribute]
       force, condim_id = support.contact_force_dim(m, d, dim)
       contact_force.append(force)
       condim_ids.append(condim_id)
@@ -531,7 +794,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
   sensors, adrs = [], []
 
   for sensor_type in sensor_types:
-    idx = m.sensor_type == sensor_type
+    idx = (m.sensor_type == sensor_type) & stage_acc
     objid = m.sensor_objid[idx]
     adr = m.sensor_adr[idx]
     cutoff = m.sensor_cutoff[idx]
@@ -539,7 +802,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
 
     if sensor_type == SensorType.TOUCH:
       # get bodies of contact geoms
-      conbody = jp.array(m.geom_bodyid)[d._impl.contact.geom]
+      conbody = jp.array(m.geom_bodyid)[d._impl.contact.geom]  # pyrefly: ignore[missing-attribute]
 
       # get site information
       site_bodyid = m.site_bodyid[objid]
@@ -549,22 +812,26 @@ def sensor_acc(m: Model, d: Data) -> Data:
       site_type = m.site_type[objid]
       conbody0 = site_bodyid[:, None] == conbody[:, 0]
       conbody1 = site_bodyid[:, None] == conbody[:, 1]
-      contacts = (d._impl.contact.efc_address >= 0)[None] & (
+      contacts = (d._impl.contact.efc_address >= 0)[None] & (  # pyrefly: ignore[missing-attribute]
           conbody0 | conbody1
       )
 
       # compute conray, flip if second body
       conray = jax.vmap(
           lambda frame, force: math.normalize(frame[0] * force[0])
-      )(d._impl.contact.frame, contact_force)
+      )(
+          d._impl.contact.frame, contact_force  # pyrefly: ignore[missing-attribute, unbound-name]
+      )
       conray = jp.where(conbody1[..., None], -conray, conray)
 
       # Compute ray eligibility without discarding miss gradients in soft mode.
       def _distance(site_size, site_xpos, site_xmat, site_type, conray,
                     softness, mode):
         def dist(size, xpos, xmat, vectors):
-          point = (d._impl.contact.pos - xpos) @ xmat
-          vectors = vectors @ xmat
+          # Avoid matmul here: its batching rule can reorder nested vmap axes.
+          point = jp.sum((d._impl.contact.pos - xpos)[..., :, None] * xmat,  # pyrefly: ignore[missing-attribute]
+                         axis=-2)
+          vectors = jp.sum(vectors[..., :, None] * xmat, axis=-2)
           if softness > 0:
             fn = lambda p, v: ray.ray_geom_hit(
                 size, p, v, site_type, softness, mode=mode)
@@ -585,12 +852,12 @@ def sensor_acc(m: Model, d: Data) -> Data:
           ids.append(site_ids)
         distances = jp.vstack(distances)[np.argsort(np.concatenate(ids))]
         if mode == 'hard':
-          return jp.dot((distances > 0) & contacts, contact_force[:, 0])
+          return jp.dot((distances > 0) & contacts, contact_force[:, 0])  # pyrefly: ignore[index-error]
         eligibility = sj.less(
-            d._impl.contact.dist - d._impl.contact.includemargin, 0.,
+            d._impl.contact.dist - d._impl.contact.includemargin, 0.,  # pyrefly: ignore[missing-attribute]
             softness=softness, mode=mode)
         return jp.dot(distances * (conbody0 | conbody1) * eligibility,
-                      contact_force[:, 0])
+                      contact_force[:, 0])  # pyrefly: ignore[index-error]
 
       if m.opt.sensor_softness > 0:
         # ST on the complete sum preserves nominal values while allowing
@@ -600,207 +867,10 @@ def sensor_acc(m: Model, d: Data) -> Data:
       else:
         sensor = touch_values(mode='hard')
     elif sensor_type == SensorType.CONTACT:
-      # maximum number of contacts
-      ncon = d._impl.ncon
-
-      # active contacts
-      dist = d._impl.contact.dist
-      pos = dist - d._impl.contact.includemargin
-      is_contact = pos < 0
-
-      # reduction criteria
-      if contact_maxforce:
-        # compute force magnitude for each contact
-        force_mag = jax.vmap(
-            lambda forcetorque: jp.dot(forcetorque[:3], forcetorque[:3])
-        )(contact_force)
-
-      def _reduce(reduction, mask):
-        if reduction == 1:  # mindist
-          return jp.argsort(pos * mask, descending=False)
-        if reduction == 2:  # maxforce
-          return jp.argsort(force_mag * mask, descending=True)
-        return jp.arange(mask.size)
-
-      # number of data elements per slot
-      def nslotdata(dataspec):
-        size = 0
-        # found, force, torque, dist, pos, normal, tangent
-        # TODO(taylorhowell): get sizes from mjCONDATA_SIZE
-        for i, size_i in enumerate([1, 3, 3, 1, 3, 3, 3]):
-          if dataspec & (1 << i):
-            size += size_i
-        return size
-
-      dataspecs, reduces, _ = m.sensor_intprm[idx].T
-      dims = m.sensor_dim[idx]
-      objtypes = m.sensor_objtype[idx]
-      refid = m.sensor_refid[idx]
-      reftypes = m.sensor_reftype[idx]
-
-      for dataspec, reduce, objtype, reftype, dim in set(
-          zip(dataspecs, reduces, objtypes, reftypes, dims)
-      ):
-        idx_ds = (
-            (dataspec == dataspecs)
-            & (reduce == reduces)
-            & (objtype == objtypes)
-            & (reftype == reftypes)
-            & (dim == dims)
-        )
-
-        # TODO(taylorhowell): site filter
-
-        size = nslotdata(dataspec)
-        num = np.minimum(int(dim / size), ncon)
-        nsensor = idx_ds.sum()
-
-        if objtype == ObjType.UNKNOWN and reftype == ObjType.UNKNOWN:
-          # all contacts match
-          match = np.ones(ncon, dtype=np.bool)
-
-          # matched and reduced contact ids
-          sort = _reduce(reduce, match)
-          cid = sort[:num]
-
-          # number of contacts per sensor
-          nfound = sum(is_contact)
-
-          # if duplicate sensor
-          cid = jp.tile(cid, (nsensor,))
-          nfound = jp.tile(nfound, (nsensor,))
-          flip = jp.ones((cid.size, 3))
-        elif objtype == ObjType.GEOM or reftype == ObjType.GEOM:
-          sensorid1 = objid[idx_ds]
-          sensorid2 = refid[idx_ds]
-          geomid0 = d._impl.contact.geom[:, 0]
-          geomid1 = d._impl.contact.geom[:, 1]
-
-          # match sensor ids and contact geom ids
-          geom0id1 = geomid0 == sensorid1[:, None]
-          geom0id2 = geomid0 == sensorid2[:, None]
-          geom1id1 = geomid1 == sensorid1[:, None]
-          geom1id2 = geomid1 == sensorid2[:, None]
-
-          if objtype == ObjType.GEOM and reftype == ObjType.UNKNOWN:  # geom1
-            mask12 = geom0id1
-            mask21 = geom1id1
-          elif objtype == ObjType.UNKNOWN and reftype == ObjType.GEOM:  # geom2
-            mask12 = geom0id2
-            mask21 = geom1id2
-          else:  # geom1, geom2
-            mask12 = geom0id1 & geom1id2
-            mask21 = geom0id2 & geom1id1
-
-          match = mask12 | mask21
-
-          # matched and reduced contact ids
-          cid = jax.vmap(lambda x: _reduce(reduce, x))(match)[:, :num]
-          cid = cid.reshape(-1)
-
-          # flip direction for force, torque, normal, tangent
-          if reftype == ObjType.UNKNOWN:  # geom1
-            is_flip = (geomid1[cid] == np.repeat(sensorid1, num))[:, None]
-          elif objtype == ObjType.UNKNOWN:  # geom2
-            is_flip = (geomid0[cid] == np.repeat(sensorid2, num))[:, None]
-          else:  # geom1, geom2
-            is_flip = np.repeat(sensorid1 > sensorid2, num)[:, None]
-
-          flip = jp.where(
-              is_flip,
-              jp.array([[1, 1, -1]]),
-              jp.array([[1, 1, 1]]),
-          )
-
-          # number of contacts per sensor
-          nfound = (match * is_contact[None, :]).sum(axis=1)
-
-        # TODO(taylorhowell): matching criteria: body, subtree
-
-        else:
-          raise NotImplementedError(
-              f'Unsupported contact sensor semantics: {objtype} {reftype}.'
-          )
-
-        slot = []
-
-        if dataspec & (1 << 0):  # found
-          slot.append(jp.repeat(nfound, num)[:, None])
-
-        if dataspec & (1 << 1):  # force
-          slot.append(flip * contact_force[cid, :3])
-
-        if dataspec & (1 << 2):  # torque
-          slot.append(flip * contact_force[cid, 3:])
-
-        if dataspec & (1 << 3):  # dist
-          slot.append(dist[cid, None])
-
-        if dataspec & (1 << 4):  # pos
-          slot.append(d._impl.contact.pos[cid])
-
-        if dataspec & (1 << 5):  # normal
-          slot.append(flip[:, 2, None] * d._impl.contact.frame[cid, 0])
-
-        if dataspec & (1 << 6):  # tangent
-          slot.append(flip[:, 2, None] * d._impl.contact.frame[cid, 1])
-
-        found = jp.tile(jp.arange(num), nsensor) < jp.repeat(nfound, num)
-        values = (found[:, None] * jp.hstack(slot)).reshape(-1)
-        if m.opt.sensor_softness > 0 and num:
-          matches = jp.broadcast_to(match, (nsensor, ncon))
-          if objtype == ObjType.UNKNOWN and reftype == ObjType.UNKNOWN:
-            candidate_flip = jp.ones((nsensor, ncon, 3))
-          else:
-            if reftype == ObjType.UNKNOWN:
-              is_flip = geomid1[None, :] == sensorid1[:, None]
-            elif objtype == ObjType.UNKNOWN:
-              is_flip = geomid0[None, :] == sensorid2[:, None]
-            else:
-              is_flip = jp.broadcast_to((sensorid1 > sensorid2)[:, None],
-                                        (nsensor, ncon))
-            candidate_flip = jp.where(is_flip[..., None],
-                                      jp.array([1., 1., -1.]), jp.ones(3))
-          payload = []
-          direct_payload = []
-          for bit, value in enumerate([
-              None,
-              contact_force[:, :3] if contact_dataforce else None,
-              contact_force[:, 3:] if contact_datatorque else None,
-              dist[:, None], d._impl.contact.pos,
-              d._impl.contact.frame[:, 0], d._impl.contact.frame[:, 1],
-          ]):
-            if not dataspec & (1 << bit):
-              continue
-            if bit == 0:
-              count = (matches * sj.less(pos, 0., softness=m.opt.sensor_softness,
-                         mode=m.opt.softjax_mode or 'smooth')).sum(axis=-1)
-              value = jp.broadcast_to(count[:, None, None], (nsensor, ncon, 1))
-            else:
-              value = jp.broadcast_to(value, (nsensor,) + value.shape)
-              if bit in (1, 2):
-                value = value * candidate_flip
-              elif bit in (5, 6):
-                value = value * candidate_flip[..., 2, None]
-            payload.append(value)
-            direct_payload.extend([
-                bit == 0 or (reduce == 1 and bit == 3)
-                or (reduce == 2 and bit == 1)
-            ] * value.shape[-1])
-          score = -pos if reduce == 1 else (
-              force_mag if reduce == 2 else jp.zeros_like(pos))
-          fn = _contact_values_st if m.opt.sensor_st_enable else _contact_values
-          values = fn(values, matches, jp.concatenate(payload, axis=-1), pos,
-                      score, num, reduce if dataspec != 1 else 0,
-                      m.opt.sensor_softness,
-                      mode=m.opt.softjax_mode or 'smooth',
-                      direct_payload=(jp.array(direct_payload)
-                                      if reduce != 0 and dataspec != 1 else None))
-        sensors.append(values)
-        adrs.append(
-            (adr[idx_ds][:, None] + np.arange(num * size)[None]).reshape(-1)
-        )
-      continue  # avoid adding to sensors/adrs list a second time
+      s, a = _sensor_contact(m, d, idx, contact_force)  # pyrefly: ignore[unbound-name]
+      sensors.extend(s)
+      adrs.extend(a)
+      continue
 
     elif sensor_type == SensorType.ACCELEROMETER:
 
@@ -815,14 +885,14 @@ def sensor_acc(m: Model, d: Data) -> Data:
       bodyid = m.site_bodyid[objid]
       rot = d.site_xmat[objid]
       cvel = d.cvel[bodyid]
-      cacc = d._impl.cacc[bodyid]
+      cacc = d._impl.cacc[bodyid]  # pyrefly: ignore[missing-attribute]
       dif = d.site_xpos[objid] - d.subtree_com[m.body_rootid[bodyid]]
 
       sensor = _accelerometer(cvel, cacc, dif, rot)
       adr = (adr[:, None] + np.arange(3)[None]).reshape(-1)
     elif sensor_type == SensorType.FORCE:
       bodyid = m.site_bodyid[objid]
-      cfrc_int = d._impl.cfrc_int[bodyid]
+      cfrc_int = d._impl.cfrc_int[bodyid]  # pyrefly: ignore[missing-attribute]
       site_xmat = d.site_xmat[objid]
       sensor = jax.vmap(lambda mat, vec: mat.T @ vec)(
           site_xmat, cfrc_int[:, 3:]
@@ -831,7 +901,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
     elif sensor_type == SensorType.TORQUE:
       bodyid = m.site_bodyid[objid]
       rootid = m.body_rootid[bodyid]
-      cfrc_int = d._impl.cfrc_int[bodyid]
+      cfrc_int = d._impl.cfrc_int[bodyid]  # pyrefly: ignore[missing-attribute]
       site_xmat = d.site_xmat[objid]
       dif = d.site_xpos[objid] - d.subtree_com[rootid]
       sensor = jax.vmap(
@@ -857,10 +927,10 @@ def sensor_acc(m: Model, d: Data) -> Data:
       for ot in set(objtype):
         idxt = objtype == ot
         objidt = objid[idxt]
-        pos, bodyid = objtype_data[ot]
+        pos, bodyid = objtype_data[int(ot)]
         pos = pos[objidt]
         bodyid = bodyid[objidt]
-        cacc = d._impl.cacc[bodyid]
+        cacc = d._impl.cacc[bodyid]  # pyrefly: ignore[missing-attribute]
 
         if sensor_type == SensorType.FRAMELINACC:
 
@@ -875,15 +945,17 @@ def sensor_acc(m: Model, d: Data) -> Data:
           cvel = d.cvel[bodyid]
           offset = pos - d.subtree_com[m.body_rootid[bodyid]]
 
-          sensor = _framelinacc(cvel, cacc, offset).reshape(-1)
+          sensor = _framelinacc(cvel, cacc, offset)
         elif sensor_type == SensorType.FRAMEANGACC:
-          sensor = cacc[:, :3].reshape(-1)
+          sensor = cacc[:, :3]
         else:
           raise ValueError(f'Unknown sensor type: {sensor_type}')
 
         adrt = adr[idxt, None] + np.arange(3)[None]
+        cutofft = cutoff[idxt]
 
-        sensors.append(sensor.reshape(-1))
+        sensors.append(_apply_cutoff(sensor, cutofft, data_type[0], m.opt.sensor_softness,
+                                    m.opt.sensor_st_enable, m.opt.softjax_mode or "smooth").reshape(-1))
         adrs.append(adrt.reshape(-1))
       continue  # avoid adding to sensors/adrs list a second time
     else:
@@ -891,7 +963,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
       continue  # unsupported sensor type
 
     sensors.append(_apply_cutoff(sensor, cutoff, data_type[0], m.opt.sensor_softness,
-                                    m.opt.sensor_st_enable, m.opt.softjax_mode or "smooth").reshape(-1))
+                                    m.opt.sensor_st_enable, m.opt.softjax_mode or "smooth").reshape(-1))  # pyrefly: ignore[bad-argument-type]
     adrs.append(adr)
 
   if not adrs:

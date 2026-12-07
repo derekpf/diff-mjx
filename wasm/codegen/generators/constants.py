@@ -52,22 +52,25 @@ _SKIPPED_PLUGIN_FUNCTIONS: tuple[str, ...] = (
     "mjc_distance",
     "mjc_getSDF",
     "mjc_gradient",
+    "mjp_archiveProviderCount",
     "mjp_defaultDecoder",
     "mjp_defaultEncoder",
     "mjp_defaultPlugin",
-    "mjp_defaultResourceProvider",
+    "mjp_defaultProvider",
+    "mjp_findArchiveProvider",
     "mjp_findDecoder",
     "mjp_findEncoder",
+    "mjp_findProvider",
     "mjp_getPlugin",
     "mjp_getPluginAtSlot",
-    "mjp_getResourceProvider",
-    "mjp_getResourceProviderAtSlot",
+    "mjp_getProviderAtSlot",
     "mjp_pluginCount",
+    "mjp_providerCount",
+    "mjp_registerArchiveProvider",
     "mjp_registerDecoder",
     "mjp_registerEncoder",
     "mjp_registerPlugin",
-    "mjp_registerResourceProvider",
-    "mjp_resourceProviderCount",
+    "mjp_registerProvider",
     # go/keep-sorted end
 )
 
@@ -144,6 +147,7 @@ _SKIPPED_MEMORY_FUNCTIONS: tuple[str, ...] = (
     "mj_freeLastXML",
     "mj_freeStack",
     "mj_loadModelBuffer",
+    "mj_loadTexture",  # returns an mju_malloc'ed buffer through mjtByte**
     "mj_markStack",
     "mj_stackAllocByte",
     "mj_stackAllocInt",
@@ -167,6 +171,7 @@ _SKIPPED_GETTERS_AND_SETTERS: tuple[str, ...] = (
     "mjs_appendIntVec",
     "mjs_appendString",
     "mjs_getDouble",
+    "mjs_getInStringVec",
     "mjs_getPluginAttributes",
     "mjs_getString",
     "mjs_getTimer",
@@ -185,7 +190,9 @@ _SKIPPED_GETTERS_AND_SETTERS: tuple[str, ...] = (
 
 _SKIPPED_UTILITY_FUNCTIONS: tuple[str, ...] = (
     # go/keep-sorted start
+    "mj_readCtrl",
     "mj_readSensor",
+    "mju_QP",  # array sizes depend on two dimensions and are not yet checked
     "mju_closeResource",
     "mju_decodeResource",
     "mju_getResourceDir",
@@ -193,6 +200,7 @@ _SKIPPED_UTILITY_FUNCTIONS: tuple[str, ...] = (
     "mju_isModifiedResource",
     "mju_openResource",
     "mju_readResource",
+    "mju_writeResource",
     # go/keep-sorted end
 )
 
@@ -217,6 +225,7 @@ SKIPPED_STRUCTS: tuple[str, ...] = (
     "mjUI",
     "mjVFS",
     "mjrContext",
+    "mjrRendererInfo",
     "mjrRect",
     "mjrVertexAttribute",
     "mjuiDef",
@@ -233,6 +242,7 @@ SKIPPED_STRUCTS: tuple[str, ...] = (
 MANUAL_WRAPPER_FUNCTIONS: tuple[str, ...] = (
     # go/keep-sorted start
     "mj_compile",
+    "mj_embedAssets",
     "mj_saveLastXML",
     "mj_saveModel",
     "mj_setLengthRange",
@@ -337,6 +347,13 @@ MJDATA_SIZES: tuple[str, ...] = (
     "efc_state",
     "efc_type",
     "efc_vel",
+    "efm_K_colind",
+    "efm_K_val",
+    "efm_con_ind",
+    "efm_con_val",
+    "efm_conK",
+    "efm_dofid",
+    "efm_L",
     "iLDiagInv",
     "iM_rowadr",
     "iM_rownnz",
@@ -660,7 +677,7 @@ FUNCTION_BOUNDS_CHECKS: Dict[str, str] = {
   CHECK_SIZE(DsDq, m.nv() * m.nsensordata());
   CHECK_SIZE(DsDv, m.nv() * m.nsensordata());
   CHECK_SIZE(DsDa, m.nv() * m.nsensordata());
-  CHECK_SIZE(DmDq, m.nv() * m.nM());
+  CHECK_SIZE(DmDq, m.nv() * m.nC());
     """.strip(),
     "mjd_subQuat": """
   CHECK_SIZE(qa, 4);

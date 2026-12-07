@@ -19,7 +19,7 @@ import dataclasses
 import math
 from typing import Tuple, Union, cast
 
-from mujoco.codegen import code_builder
+from codegen import code_builder
 from introspect import ast_nodes
 from introspect import functions as introspect_functions
 from introspect import structs as introspect_structs
@@ -80,7 +80,7 @@ def _generate_field_data(
     # Note: Manually handled MjModel fields are special cased so that a
     # by-reference embind return value policy is used.
     return WrappedFieldData(
-        typename=_get_field_struct_type(f, s),
+        typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
         declaration=f"// {f.name} field is handled manually in template file struct declaration",  # pylint: disable=line-too-long
         binding=_get_property_binding(f, w, reference=(w == "MjModel")),
     )
@@ -115,15 +115,15 @@ def _generate_field_data(
 
     return WrappedFieldData(
         declaration=builder.to_string(),
-        typename=_get_field_struct_type(f, s),
-        binding=_get_property_binding(f, w, setter=True, reference=True),
+        typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
+        binding=_get_property_binding(f, w, setter=True),
         is_primitive_or_fixed_size=True,
     )
 
   elif isinstance(f.type, ast_nodes.ValueType) and f.type.name.startswith("mj"):
     return WrappedFieldData(
         declaration=f"{common.capitalize(f.type.name)} {f.name};",
-        typename=_get_field_struct_type(f, s),
+        typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
         binding=_get_property_binding(f, w, setter=False, reference=True),
         ptr_initialization=f"{f.name}(&ptr_->{f.name})",
         ptr_copy_reset=f"{f.name}.set(&ptr_->{f.name});",
@@ -134,9 +134,9 @@ def _generate_field_data(
     anonymous_struct_name = _get_field_struct_type(f, s)
     return WrappedFieldData(
         binding=_get_property_binding(f, w, setter=False, reference=True),
-        typename=anonymous_struct_name,
+        typename=anonymous_struct_name,  # pyrefly: ignore[bad-argument-type]
         declaration=(
-            f"{common.wrapped_struct_name(anonymous_struct_name)} {f.name};"
+            f"{common.wrapped_struct_name(anonymous_struct_name)} {f.name};"  # pyrefly: ignore[bad-argument-type]
         ),
         ptr_initialization=f"{f.name}(&ptr_->{f.name})",
         ptr_copy_reset=f"{f.name}.set(&ptr_->{f.name});",
@@ -157,23 +157,30 @@ def _generate_field_data(
         and inner_type.name in constants.PRIMITIVE_TYPES
     ):
       ptr_expr = f"ptr_->{f.name}"
-      if len(f.type.extents) > 1:
+      if inner_type.name == "mjtBool":
+        # Embind has no memory_view<bool>, so expose mjtBool as Uint8Array.
+        ptr_expr = f"reinterpret_cast<uint8_t*>({ptr_expr})"
+      elif len(f.type.extents) > 1:
         # for multi-dimensional arrays, we need to cast the field
         # to a pointer, so embind can correctly interpret the memory
         # view
         ptr_expr = f"reinterpret_cast<{inner_type.name}*>({ptr_expr})"
 
       builder = code_builder.CodeBuilder()
-      with builder.function(f"emscripten::val {f.name}() const"):
-        builder.line(
-            "return"
-            f" emscripten::val(emscripten::typed_memory_view({str(size)},"
-            f" {ptr_expr}));"
-        )
+      if inner_type.name == "mjtSize":
+        with builder.function(f"emscripten::val {f.name}() const"):
+          builder.line(f"return ToInt32Array({ptr_expr}, {str(size)});")
+      else:
+        with builder.function(f"emscripten::val {f.name}() const"):
+          builder.line(
+              "return"
+              f" emscripten::val(emscripten::typed_memory_view({str(size)},"
+              f" {ptr_expr}));"
+          )
 
       return WrappedFieldData(
           declaration=builder.to_string(),
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w),
           is_primitive_or_fixed_size=True,
       )
@@ -183,7 +190,7 @@ def _generate_field_data(
               f"std::vector<{common.capitalize(inner_type_name)}> {f.name};"
           ),
           ptr_initialization=f"{f.name}(&ptr_->{f.name})",
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w, reference=True),
       )
 
@@ -207,7 +214,7 @@ def _generate_field_data(
           builder.line(f"*(ptr_->{f.name}) = value;")
       return WrappedFieldData(
           declaration=builder.to_string(),
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w, setter=True, reference=True),
       )
 
@@ -225,7 +232,7 @@ def _generate_field_data(
         builder.line(f"return {ptr_field_expr_vec};")
       return WrappedFieldData(
           declaration=builder.to_string(),
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w, setter=False, reference=True),
       )
 
@@ -235,7 +242,7 @@ def _generate_field_data(
         and not is_dynamically_sized
     ):
       builder = code_builder.CodeBuilder()
-      if f.type.inner_type.is_const:
+      if f.type.inner_type.is_const:  # pyrefly: ignore[missing-attribute]
         with builder.function(f"std::string {f.name}() const"):
           builder.line(
               f'return ptr_->{f.name} ? std::string(ptr_->{f.name}) : "";'
@@ -253,7 +260,7 @@ def _generate_field_data(
             )
       return WrappedFieldData(
           declaration=builder.to_string(),
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(
               f, w, setter=not f.type.inner_type.is_const, reference=True
           ),
@@ -273,7 +280,7 @@ def _generate_field_data(
       )
       return WrappedFieldData(
           declaration=f"{wrapper_field_name} {f.name};",
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w, setter=False, reference=True),
           ptr_initialization=f"{f.name}(ptr_->{f.name})",
       )
@@ -282,9 +289,12 @@ def _generate_field_data(
     # exposed as emscripten::typed_memory_view.
     else:
       ptr_field_expr = f"ptr_->{f.name}"
+      if inner_type_name == "mjtBool":
+        # Embind has no memory_view<bool>, so expose mjtBool as Uint8Array.
+        ptr_field_expr = f"reinterpret_cast<uint8_t*>({ptr_field_expr})"
       array_size_str = ""
       if is_dynamically_sized:
-        array_size_str = parse_array_extent(f.array_extent, w, f.name)
+        array_size_str = parse_array_extent(f.array_extent, w, f.name)  # pyrefly: ignore[bad-argument-type]
       elif f.name in constants.BYTE_FIELDS.keys():
         # For byte fields, we need to cast the pointer to uint8_t*
         # so embind can correctly interpret the memory view
@@ -295,15 +305,25 @@ def _generate_field_data(
         array_size_str = parse_array_extent(extent, w, f.name)
 
       builder = code_builder.CodeBuilder()
-      with builder.function(f"emscripten::val {f.name}() const"):
-        builder.line(
-            "return"
-            f" emscripten::val(emscripten::typed_memory_view({array_size_str},"
-            f" {ptr_field_expr}));"
-        )
+      if inner_type_name == "mjtSize":
+        # A typed_memory_view over `mjtSize` (int64_t / size_t) would surface as
+        # a BigInt64Array in JS, whose elements cannot be mixed with JS numbers.
+        # The WASM heap is 32-bit addressed so values always fit an int; return an
+        # Int32Array copy, consistent with scalar mjtSize field handling above.
+        with builder.function(f"emscripten::val {f.name}() const"):
+          builder.line(
+              f"return ToInt32Array({ptr_field_expr}, {array_size_str});"
+          )
+      else:
+        with builder.function(f"emscripten::val {f.name}() const"):
+          builder.line(
+              "return"
+              f" emscripten::val(emscripten::typed_memory_view({array_size_str},"
+              f" {ptr_field_expr}));"
+          )
       return WrappedFieldData(
           declaration=builder.to_string(),
-          typename=_get_field_struct_type(f, s),
+          typename=_get_field_struct_type(f, s),  # pyrefly: ignore[bad-argument-type]
           binding=_get_property_binding(f, w),
       )
 
@@ -711,7 +731,7 @@ def _get_anonymous_struct_field(
       ),
       None,
   )
-  return target_field
+  return target_field  # pyrefly: ignore[bad-return]
 
 
 def _get_field_struct_type(

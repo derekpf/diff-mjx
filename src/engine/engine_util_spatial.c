@@ -16,8 +16,10 @@
 
 #include <math.h>
 
-#include <mujoco/mjmodel.h>
+#include "engine/engine_crossplatform.h"
+#include <mujoco/mjtype.h>
 #include "engine/engine_inline.h"
+#include "engine/engine_simd.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 
@@ -31,64 +33,66 @@ void mju_rotVecQuat(mjtNum res[3], const mjtNum vec[3], const mjtNum quat[4]) {
     mju_zero3(res);
   }
 
-  // null quat: copy vec
-  else if (quat[0] == 1 && quat[1] == 0 && quat[2] == 0 && quat[3] == 0) {
-    mji_copy3(res, vec);
-  }
-
   // regular processing
   else {
+    mjtNum v0 = vec[0], v1 = vec[1], v2 = vec[2];
+    mjtNum q0 = quat[0], q1 = quat[1], q2 = quat[2], q3 = quat[3];
+
     // tmp = q_w * v + cross(q_xyz, v)
     mjtNum tmp[3] = {
-      quat[0]*vec[0] + quat[2]*vec[2] - quat[3]*vec[1],
-      quat[0]*vec[1] + quat[3]*vec[0] - quat[1]*vec[2],
-      quat[0]*vec[2] + quat[1]*vec[1] - quat[2]*vec[0]
+      q0*v0 + q2*v2 - q3*v1,
+      q0*v1 + q3*v0 - q1*v2,
+      q0*v2 + q1*v1 - q2*v0
     };
 
     // res = v + 2 * cross(q_xyz, t)
-    res[0] = vec[0] + 2 * (quat[2]*tmp[2] - quat[3]*tmp[1]);
-    res[1] = vec[1] + 2 * (quat[3]*tmp[0] - quat[1]*tmp[2]);
-    res[2] = vec[2] + 2 * (quat[1]*tmp[1] - quat[2]*tmp[0]);
+    res[0] = v0 + 2 * (q2*tmp[2] - q3*tmp[1]);
+    res[1] = v1 + 2 * (q3*tmp[0] - q1*tmp[2]);
+    res[2] = v2 + 2 * (q1*tmp[1] - q2*tmp[0]);
   }
 }
 
 
 // negate quaternion
 void mju_negQuat(mjtNum res[4], const mjtNum quat[4]) {
-  res[0] = quat[0];
-  res[1] = -quat[1];
-  res[2] = -quat[2];
-  res[3] = -quat[3];
+  v4_store(res, v4_xorsign(v4_load(quat), 0, 1, 1, 1));
 }
 
 
 // multiply quaternions
 void mju_mulQuat(mjtNum res[4], const mjtNum qa[4], const mjtNum qb[4]) {
-  mjtNum tmp[4] = {
-    qa[0]*qb[0] - qa[1]*qb[1] - qa[2]*qb[2] - qa[3]*qb[3],
-    qa[0]*qb[1] + qa[1]*qb[0] + qa[2]*qb[3] - qa[3]*qb[2],
-    qa[0]*qb[2] - qa[1]*qb[3] + qa[2]*qb[0] + qa[3]*qb[1],
-    qa[0]*qb[3] + qa[1]*qb[2] - qa[2]*qb[1] + qa[3]*qb[0]
-  };
-  res[0] = tmp[0];
-  res[1] = tmp[1];
-  res[2] = tmp[2];
-  res[3] = tmp[3];
+  mjtNum4 vb = v4_load(qb);
+  mjtNum4 va0 = v4_splat(qa[0]);
+  mjtNum4 va1 = v4_splat(qa[1]);
+  mjtNum4 va2 = v4_splat(qa[2]);
+  mjtNum4 va3 = v4_splat(qa[3]);
+
+  mjtNum4 vb1 = v4_shuffle(vb, 1, 0, 3, 2);
+  mjtNum4 vb2 = v4_shuffle(vb, 2, 3, 0, 1);
+  mjtNum4 vb3 = v4_shuffle(vb, 3, 2, 1, 0);
+
+  mjtNum4 t0 = v4_mul(va0, vb);
+  mjtNum4 t1 = v4_mul(v4_xorsign(va1, 1, 0, 1, 0), vb1);
+  mjtNum4 t2 = v4_mul(v4_xorsign(va2, 1, 0, 0, 1), vb2);
+  mjtNum4 t3 = v4_mul(v4_xorsign(va3, 1, 1, 0, 0), vb3);
+
+  v4_store(res, v4_add(v4_add(t0, t1), v4_add(t2, t3)));
 }
 
 
 // multiply quaternion and axis
 void mju_mulQuatAxis(mjtNum res[4], const mjtNum quat[4], const mjtNum axis[3]) {
-  mjtNum tmp[4] = {
-    -quat[1]*axis[0] - quat[2]*axis[1] - quat[3]*axis[2],
-    quat[0]*axis[0] + quat[2]*axis[2] - quat[3]*axis[1],
-    quat[0]*axis[1] + quat[3]*axis[0] - quat[1]*axis[2],
-    quat[0]*axis[2] + quat[1]*axis[1] - quat[2]*axis[0]
-  };
-  res[0] = tmp[0];
-  res[1] = tmp[1];
-  res[2] = tmp[2];
-  res[3] = tmp[3];
+  mjtNum4 vq = v4_load(quat);
+  mjtNum4 vx0 = v4_splat(axis[0]);
+  mjtNum4 vx1 = v4_splat(axis[1]);
+  mjtNum4 vx2 = v4_splat(axis[2]);
+
+  mjtNum4 c0 = v4_xorsign(v4_shuffle(vq, 1, 0, 3, 2), 1, 0, 0, 1);
+  mjtNum4 c1 = v4_xorsign(v4_shuffle(vq, 2, 3, 0, 1), 1, 1, 0, 0);
+  mjtNum4 c2 = v4_xorsign(v4_shuffle(vq, 3, 2, 1, 0), 1, 0, 1, 0);
+
+  mjtNum4 s01 = v4_add(v4_mul(c0, vx0), v4_mul(c1, vx1));
+  v4_store(res, v4_add(s01, v4_mul(c2, vx2)));
 }
 
 
@@ -143,42 +147,12 @@ void mju_subQuat(mjtNum res[3], const mjtNum qa[4], const mjtNum qb[4]) {
 
 // convert quaternion to 3D rotation matrix
 void mju_quat2Mat(mjtNum res[9], const mjtNum quat[4]) {
-  // null quat: identity
-  if (quat[0] == 1 && quat[1] == 0 && quat[2] == 0 && quat[3] == 0) {
-    res[0] = 1;
-    res[1] = 0;
-    res[2] = 0;
-    res[3] = 0;
-    res[4] = 1;
-    res[5] = 0;
-    res[6] = 0;
-    res[7] = 0;
-    res[8] = 1;
-  }
-
-  // regular processing
-  else {
-    mjtNum q00 = quat[0]*quat[0];
-    mjtNum q01 = quat[0]*quat[1];
-    mjtNum q02 = quat[0]*quat[2];
-    mjtNum q03 = quat[0]*quat[3];
-    mjtNum q11 = quat[1]*quat[1];
-    mjtNum q12 = quat[1]*quat[2];
-    mjtNum q13 = quat[1]*quat[3];
-    mjtNum q22 = quat[2]*quat[2];
-    mjtNum q23 = quat[2]*quat[3];
-    mjtNum q33 = quat[3]*quat[3];
-
-    res[0] = q00 + q11 - q22 - q33;
-    res[4] = q00 - q11 + q22 - q33;
-    res[8] = q00 - q11 - q22 + q33;
-
-    res[1] = 2*(q12 - q03);
-    res[2] = 2*(q13 + q02);
-    res[3] = 2*(q12 + q03);
-    res[5] = 2*(q23 - q01);
-    res[6] = 2*(q13 - q02);
-    res[7] = 2*(q23 + q01);
+  if (res == quat) {
+    mjtNum tmp[4];
+    mji_copy4(tmp, quat);
+    mji_quat2Mat(res, tmp);
+  } else {
+    mji_quat2Mat(res, quat);
   }
 }
 
@@ -230,6 +204,70 @@ void mju_derivQuat(mjtNum res[4], const mjtNum quat[4], const mjtNum vel[3]) {
 }
 
 
+// coefficient of expmap x (expmap x vel) in the Bortz rotation vector equation, given xx = x^2:
+//  (1 - (x/2) cot(x/2)) / x^2; below |x| = 1.75 the closed form loses accuracy to cancellation,
+//  so a minimax polynomial in xx is used there, with coefficients for the floating-point type of
+//  mjtNum; together with the closed form above, the error is below 6 ulp on [-pi, pi];
+//  singular at x = 2*pi*n, n != 0
+static mjtNum bortzCoef(mjtNum xx) {
+#ifdef mjUSESINGLE
+  static const mjtNum k[9] = {
+    0.0833333358f, 0.00138884981f, 3.32480922e-05f, 4.57548566e-07f, 4.23758962e-07f,
+    -2.48791736e-07f, 8.78585737e-08f, -1.64186869e-08f, 1.26339661e-09f
+  };
+#else
+  static const mjtNum k[9] = {
+    0.083333333333333384, 0.0013888888888859755, 3.3068783094433201e-05,
+    8.2671949071520734e-07, 2.0876900642039142e-08, 5.2828494303844588e-10,
+    1.3455485951057888e-11, 3.1615515500778219e-13, 1.230313397310169e-14
+  };
+#endif
+
+  // minimax polynomial (Horner form)
+  if (xx < 1.75*1.75) {
+    mjtNum res = k[8];
+    for (int i=7; i >= 0; i--) {
+      res = k[i] + xx*res;
+    }
+    return res;
+  }
+
+  // closed form
+  mjtNum x = mju_sqrt(xx);
+  return (1 - 0.5*x / mju_tan(0.5*x)) / xx;
+}
+
+
+// time-derivative of expmap in quat = quat0 * exp(expmap), given 3D rotational velocity in the
+//  rotated frame: res = vel + 1/2 expmap x vel + bortzCoef(|expmap|^2) expmap x (expmap x vel),
+//  i.e. dexp^{-1}_{-expmap}(vel); expmap is first replaced with the equivalent rotation vector of
+//  angle in (-pi, pi], since the coefficient is singular at multiples of 2*pi;
+//  res and vel can alias
+void mju_derivExpmap(mjtNum res[3], const mjtNum expmap[3], const mjtNum vel[3]) {
+  mjtNum r[3] = {expmap[0], expmap[1], expmap[2]};
+  mjtNum xx = mju_dot3(r, r);
+
+  // reduce the angle to (-pi, pi], like the SO3 setpoint re-anchoring in mj_advance
+  if (xx > mjPI*mjPI) {
+    mjtNum x = mju_sqrt(xx);
+    mjtNum scale = (x - 2*mjPI*mju_floor(x/(2*mjPI) + 0.5)) / x;
+    for (int k=0; k < 3; k++) {
+      r[k] *= scale;
+    }
+    xx = mju_dot3(r, r);
+  }
+
+  mjtNum c = bortzCoef(xx);
+
+  mjtNum rxv[3], rxrxv[3];
+  mji_cross(rxv, r, vel);
+  mji_cross(rxrxv, r, rxv);
+  for (int k=0; k < 3; k++) {
+    res[k] = vel[k] + 0.5*rxv[k] + c*rxrxv[k];
+  }
+}
+
+
 // integrate quaternion given 3D angular velocity
 void mju_quatIntegrate(mjtNum quat[4], const mjtNum vel[3], mjtNum scale) {
   mjtNum angle, tmp[4], qrot[4];
@@ -277,15 +315,137 @@ void mju_quatZ2Vec(mjtNum quat[4], const mjtNum vec[3]) {
 }
 
 
+// off-diagonal tolerance and eigenvalue swap threshold, relative to max element
+#ifdef mjUSESINGLE
+static const mjtNum eigTOL = 2e-6f;
+static const mjtNum eigEPS = 1e-5f;
+#else
+static const mjtNum eigTOL = 4e-15;
+static const mjtNum eigEPS = 1e-12;
+#endif
+
+
+// eigenvalue decomposition of symmetric 3x3 matrix, using eigTOL; returns number of iterations
+int mju_eig3(mjtNum eigval[3], mjtNum eigvec[9], mjtNum quat[4], const mjtNum mat[9]) {
+  return mju_eig3Tol(eigval, eigvec, quat, mat, eigTOL);
+}
+
+
+// same as mju_eig3, stop when off-diagonal elements are below reltol times the largest element
+int mju_eig3Tol(mjtNum eigval[3], mjtNum eigvec[9], mjtNum quat[4], const mjtNum mat[9],
+                mjtNum reltol) {
+  mjtNum D[9], tmp[9];
+  mjtNum tau, t;
+  int iter, rk, ck, rotk;
+
+  // off-diagonal tolerance: no smaller than the roundoff level of D, about 16 epsilons
+  mjtNum scale = 0;
+  for (int i=0; i < 9; i++) {
+    mjtNum abs_elem = mju_abs(mat[i]);
+    if (abs_elem > scale) {
+      scale = abs_elem;
+    }
+  }
+  mjtNum eff_reltol = reltol > eigTOL ? reltol : eigTOL;
+  mjtNum tol = scale * eff_reltol;
+
+  // initialize with unit quaternion
+  quat[0] = 1;
+  quat[1] = quat[2] = quat[3] = 0;
+
+  // Jacobi iteration
+  for (iter=0; iter < 500; iter++) {
+    // make quaternion matrix eigvec, compute D = eigvec'*mat*eigvec
+    mju_quat2Mat(eigvec, quat);
+    mji_mulMatTMat3(tmp, eigvec, mat);
+    mji_mulMatMat3(D, tmp, eigvec);
+
+    // assign eigenvalues
+    eigval[0] = D[0];
+    eigval[1] = D[4];
+    eigval[2] = D[8];
+
+    // find max off-diagonal element, set indices
+    if (mju_abs(D[1]) > mju_abs(D[2]) && mju_abs(D[1]) > mju_abs(D[5])) {
+      rk = 0;     // row
+      ck = 1;     // column
+      rotk = 2;   // rotation axis
+    } else if (mju_abs(D[2]) > mju_abs(D[5])) {
+      rk = 0;
+      ck = 2;
+      rotk = 1;
+    } else {
+      rk = 1;
+      ck = 2;
+      rotk = 0;
+    }
+
+    // terminate if max off-diagonal element too small
+    if (mju_abs(D[3*rk+ck]) <= tol) {
+      break;
+    }
+
+    // 2x2 symmetric Schur decomposition: t = tan(angle)
+    tau = (D[4*ck]-D[4*rk])/(2*D[3*rk+ck]);
+    if (tau >= 0) {
+      t = 1.0/(tau + mju_sqrt(1 + tau*tau));
+    } else {
+      t = -1.0/(-tau + mju_sqrt(1 + tau*tau));
+    }
+
+    // express rotation as quaternion, using h = tan(angle/2): accurate for small angles
+    mjtNum h = t/(1 + mju_sqrt(1 + t*t));
+    tmp[0] = 1/mju_sqrt(1 + h*h);
+    tmp[1] = tmp[2] = tmp[3] = 0;
+    tmp[rotk+1] = (rotk == 1 ? h : -h) * tmp[0];
+
+    // accumulate quaternion rotation
+    mju_mulQuat(quat, quat, tmp);
+    mju_normalize4(quat);
+  }
+
+  // sort eigenvalues in decreasing order (bubble sort: 0, 1, 0)
+  mjtNum eps = scale * eigEPS;
+  for (int j=0; j < 3; j++) {
+    int j1 = j%2;       // lead index
+
+    // only swap if the eigenvalues are different
+    if (eigval[j1]+eps < eigval[j1+1]) {
+      // swap eigenvalues
+      t = eigval[j1];
+      eigval[j1] = eigval[j1+1];
+      eigval[j1+1] = t;
+
+      // rotate quaternion
+      tmp[0] = 0.707106781186548;  // = cos(pi/4) = sin(pi/4)
+      tmp[1] = tmp[2] = tmp[3] = 0;
+      tmp[(j1+2)%3+1] = tmp[0];
+      mju_mulQuat(quat, quat, tmp);
+      mju_normalize4(quat);
+    }
+  }
+
+  // recompute eigvec
+  mju_quat2Mat(eigvec, quat);
+
+  return iter;
+}
+
+
 // extract 3D rotation from an arbitrary 3x3 matrix
+#ifdef mjUSESINGLE
+static const mjtNum rotEPS = 1e-6f;
+#else
 static const mjtNum rotEPS = 1e-9;
+#endif
 int mju_mat2Rot(mjtNum quat[4], const mjtNum mat[9]) {
-  // Müller, Matthias, Jan Bender, Nuttapong Chentanez, and Miles Macklin. "A
-  // robust method to extract the rotational part of deformations." In
-  // Proceedings of the 9th International Conference on Motion in Games, pp.
-  // 55-60. 2016.
+  // Müller, Matthias, Jan Bender, Nuttapong Chentanez, and Miles Macklin.
+  // "A robust method to extract the rotational part of deformations."
+  // In Proceedings of the 9th International Conference on Motion in Games,
+  // pp. 55-60. 2016.
 
   int iter;
+  mju_normalize4(quat);
   mjtNum col1_mat[3] = {mat[0], mat[3], mat[6]};
   mjtNum col2_mat[3] = {mat[1], mat[4], mat[7]};
   mjtNum col3_mat[3] = {mat[2], mat[5], mat[8]};
@@ -301,12 +461,50 @@ int mju_mat2Rot(mjtNum quat[4], const mjtNum mat[9]) {
     mji_cross(vec3, col3_rot, col3_mat);
     mji_add3(omega, vec1, vec2);
     mji_addTo3(omega, vec3);
-    mju_scl3(omega, omega, 1.0 / (mju_abs(mju_dot3(col1_rot, col1_mat) +
-                                          mju_dot3(col2_rot, col2_mat) +
-                                          mju_dot3(col3_rot, col3_mat)) + mjMINVAL));
+    mjtNum dot[3] = {mju_dot3(col1_rot, col1_mat),
+                     mju_dot3(col2_rot, col2_mat),
+                     mju_dot3(col3_rot, col3_mat)};
+    mjtNum trace = dot[0] + dot[1] + dot[2];
+    mju_scl3(omega, omega, 1.0 / (mju_abs(trace) + mjMINVAL));
     mjtNum w = mju_normalize3(omega);
     if (w < rotEPS) {
-      break;
+      mjtNum A[9], sym[9];
+      mji_mulMatTMat3(A, rot, mat);
+      sym[0] = A[0];
+      sym[1] = 0.5 * (A[1] + A[3]);
+      sym[2] = 0.5 * (A[2] + A[6]);
+      sym[3] = sym[1];
+      sym[4] = A[4];
+      sym[5] = 0.5 * (A[5] + A[7]);
+      sym[6] = sym[2];
+      sym[7] = sym[5];
+      sym[8] = A[8];
+
+      // fast path: T = tr(S)*I - S is strictly positive definite iff rotation maximizes tr(R'*M)
+      mjtNum T00 = sym[4] + sym[8], T11 = sym[0] + sym[8], T22 = sym[0] + sym[4];
+      mjtNum detT = T00 * (T11 * T22 - sym[5] * sym[5]) - sym[1] * sym[1] * T22 -
+                    sym[2] * sym[2] * T11 - 2 * sym[1] * sym[2] * sym[5];
+      mjtNum scale = mju_abs(sym[0]) + mju_abs(sym[4]) + mju_abs(sym[8]) + mjMINVAL;
+      mjtNum tol = rotEPS * scale, tol2 = tol * scale, tol3 = tol2 * scale;
+      if (T00 > tol && (T00 * T11 - sym[1] * sym[1]) > tol2 && detT > tol3) {
+        break;
+      }
+
+      mjtNum eigval[3], eigvec[9], qtmp[4];
+      mju_eig3(eigval, eigvec, qtmp, sym);
+      if (eigval[0] <= trace + rotEPS * (mju_abs(eigval[0]) + mju_abs(trace) + mjMINVAL)) {
+        break;
+      }
+
+      // stationary point (minimum or saddle): flip 180 degrees about rot * top eigenvector, which
+      // strictly increases the trace
+      mjtNum v_max[3] = {eigvec[0], eigvec[3], eigvec[6]};
+      mjtNum axis[3];
+      mji_mulMatVec3(axis, rot, v_max);
+      mjtNum qflip[4] = {0, axis[0], axis[1], axis[2]};
+      mju_mulQuat(quat, qflip, quat);
+      mju_normalize4(quat);
+      continue;
     }
     mjtNum qrot[4];
     mji_axisAngle2Quat(qrot, omega, w);
@@ -323,32 +521,44 @@ int mju_mat2Rot(mjtNum quat[4], const mjtNum mat[9]) {
 void mju_mulPose(mjtNum posres[3], mjtNum quatres[4],
                  const mjtNum pos1[3], const mjtNum quat1[4],
                  const mjtNum pos2[3], const mjtNum quat2[4]) {
-  // quatres = quat1*quat2
-  mji_mulQuat(quatres, quat1, quat2);
-  mju_normalize4(quatres);
+  mjtNum ptmp[3], qtmp[4];
 
-  // posres = quat1*pos2 + pos1
-  mji_rotVecQuat(posres, pos2, quat1);
-  mji_addTo3(posres, pos1);
+  // ptmp = quat1*pos2 + pos1
+  mji_rotVecQuat(ptmp, pos2, quat1);
+  mji_addTo3(ptmp, pos1);
+
+  // qtmp = quat1*quat2
+  mji_mulQuat(qtmp, quat1, quat2);
+  mju_normalize4(qtmp);
+
+  mji_copy3(posres, ptmp);
+  mji_copy4(quatres, qtmp);
 }
 
 
 // negate pose
 void mju_negPose(mjtNum posres[3], mjtNum quatres[4], const mjtNum pos[3], const mjtNum quat[4]) {
-  // qres = neg(quat)
-  mji_negQuat(quatres, quat);
+  mjtNum ptmp[3], qtmp[4];
 
-  // pres = -neg(quat)*pos
-  mji_rotVecQuat(posres, pos, quatres);
-  mju_scl3(posres, posres, -1);
+  // qtmp = neg(quat)
+  mji_negQuat(qtmp, quat);
+
+  // posres = -neg(quat)*pos
+  mji_rotVecQuat(ptmp, pos, qtmp);
+  mji_scl3(posres, ptmp, -1);
+
+  mji_copy4(quatres, qtmp);
 }
 
 
 // transform vector by pose
 void mju_trnVecPose(mjtNum res[3], const mjtNum pos[3], const mjtNum quat[4], const mjtNum vec[3]) {
+  mjtNum tmp[3];
+
   // res = quat*vec + pos
-  mji_rotVecQuat(res, vec, quat);
-  mji_addTo3(res, pos);
+  mji_rotVecQuat(tmp, vec, quat);
+  mji_addTo3(tmp, pos);
+  mji_copy3(res, tmp);
 }
 
 
@@ -504,18 +714,24 @@ void mju_transformSpatial(mjtNum res[6], const mjtNum vec[6], int flg_force,
 }
 
 
+// outline error buffer so mju_makeFrame stays small enough to inline under LTO
+static mjNOINLINE void makeFrameError(void) {
+  mjERROR("xaxis of contact frame undefined");
+}
+
+
 // make 3D frame given x-axis (normal) and possibly y-axis (tangent 1)
 void mju_makeFrame(mjtNum frame[9]) {
   mjtNum tmp[3];
 
   // normalize xaxis
   if (mju_normalize3(frame) < 0.5) {
-    mjERROR("xaxis of contact frame undefined");
+    makeFrameError();
   }
 
   // if yaxis undefined, set yaxis to (0,1,0) if possible, otherwise (0,0,1)
   if (mju_dot3(frame+3, frame+3) < 0.25) {
-    mju_zero3(frame+3);
+    mji_zero3(frame+3);
 
     if (frame[1] < 0.5 && frame[1] > -0.5) {
       frame[4] = 1;
@@ -524,13 +740,40 @@ void mju_makeFrame(mjtNum frame[9]) {
     }
   }
 
-  // make yaxis orthogonal to xaxis
-  mji_scl3(tmp, frame, mju_dot3(frame, frame+3));
-  mji_subFrom3(frame+3, tmp);
-  mju_normalize3(frame+3);
-
-  // zaxis = cross(xaxis, yaxis)
-  mji_cross(frame+6, frame, frame+3);
+  // make yaxis orthogonal to xaxis; double cross product avoids cancellation along xaxis
+#ifdef mjUSESINGLE
+  const mjtNum eps_sqr = 1e-12f;
+#else
+  const mjtNum eps_sqr = mjMINVAL*mjMINVAL;
+#endif
+  mji_cross(tmp, frame, frame+3);
+  if (mju_dot3(tmp, tmp) < eps_sqr) {
+    // fallback: zaxis = xaxis x (1,0,0), or xaxis x (0,1,0) if xaxis is parallel to (1,0,0)
+    mjtNum norm2 = frame[1]*frame[1] + frame[2]*frame[2];
+    if (norm2 >= eps_sqr) {
+      frame[6] = 0;
+      frame[7] = frame[2];
+      frame[8] = -frame[1];
+    } else {
+      frame[6] = -frame[2];
+      frame[7] = 0;
+      frame[8] = frame[0];
+      norm2 = frame[0]*frame[0] + frame[2]*frame[2];
+    }
+    mjtNum inv = 1 / mju_sqrt(norm2);
+    frame[6] *= inv;
+    frame[7] *= inv;
+    frame[8] *= inv;
+    mji_cross(frame+3, frame+6, frame);
+  } else {
+    // second cross product annihilates parallel rounding error in tmp before normalizing yaxis
+    mji_cross(frame+3, tmp, frame);
+    mjtNum inv = 1 / mju_sqrt(mju_dot3(frame+3, frame+3));
+    frame[3] *= inv;
+    frame[4] *= inv;
+    frame[5] *= inv;
+    mji_cross(frame+6, frame, frame+3);
+  }
 }
 
 

@@ -14,13 +14,10 @@
 
 #include "render/filament/core/mesh.h"
 
-#include <algorithm>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
-#include <mutex>
 #include <utility>
 
 #include <backend/BufferDescriptor.h>
@@ -28,17 +25,44 @@
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
 #include <filament/VertexBuffer.h>
+#include <filament/MaterialEnums.h>
 #include <math/TVecHelpers.h>
 #include <math/vec3.h>
 #include <math/vec4.h>
 #include <mujoco/mjrfilament.h>
 #include <mujoco/mujoco.h>
+#include "render/filament/core/releaser.h"
 #include "render/filament/support/filament_util.h"
 
 namespace mujoco {
 
 using filament::math::float3;
 using filament::math::float4;
+
+static bool IsValidUsage(int usage) {
+  switch (usage) {
+    case mjVERTEX_ATTRIBUTE_USAGE_POSITION:
+    case mjVERTEX_ATTRIBUTE_USAGE_NORMAL:
+    case mjVERTEX_ATTRIBUTE_USAGE_TANGENTS:
+    case mjVERTEX_ATTRIBUTE_USAGE_UV:
+    case mjVERTEX_ATTRIBUTE_USAGE_COLOR:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool IsValidAttributeType(int type) {
+  switch (type) {
+    case mjVERTEX_ATTRIBUTE_TYPE_FLOAT2:
+    case mjVERTEX_ATTRIBUTE_TYPE_FLOAT3:
+    case mjVERTEX_ATTRIBUTE_TYPE_FLOAT4:
+    case mjVERTEX_ATTRIBUTE_TYPE_UBYTE4:
+      return true;
+    default:
+      return false;
+  }
+}
 
 static filament::VertexAttribute GetUsage(const mjrVertexAttribute& attrib) {
   switch (attrib.usage) {
@@ -53,7 +77,7 @@ static filament::VertexAttribute GetUsage(const mjrVertexAttribute& attrib) {
     case mjVERTEX_ATTRIBUTE_USAGE_COLOR:
       return filament::VertexAttribute::COLOR;
     default:
-      mju_error("Unsupported vertex attribute usage: %d", attrib.usage);
+      mju_warning("Unsupported vertex attribute usage: %d", attrib.usage);
       return filament::VertexAttribute::POSITION;
   }
 }
@@ -70,7 +94,7 @@ static filament::VertexBuffer::AttributeType GetType(
     case mjVERTEX_ATTRIBUTE_TYPE_UBYTE4:
       return filament::VertexBuffer::AttributeType::UBYTE4;
     default:
-      mju_error("Unsupported vertex attribute type: %d", attrib.type);
+      mju_warning("Unsupported vertex attribute type: %d", attrib.type);
       return filament::VertexBuffer::AttributeType::FLOAT3;
   }
 }
@@ -86,7 +110,7 @@ int VertexAttributeTypeSize(const mjrVertexAttribute& attrib) {
     case mjVERTEX_ATTRIBUTE_TYPE_UBYTE4:
       return sizeof(uint8_t) * 4;
     default:
-      mju_error("Unsupported vertex attribute type: %d", attrib.type);
+      mju_warning("Unsupported vertex attribute type: %d", attrib.type);
       return 0;
   }
 }
@@ -102,106 +126,156 @@ int FillSequence(std::byte* buffer, std::size_t num_bytes) {
   return num;
 }
 
-Mesh::Mesh(filament::Engine* engine, const mjrfMeshData& data)
-    : engine_(engine), shared_state_(std::make_shared<SharedState>()) {
-  type_ = data.primitive_type == mjMESH_PRIMITIVE_TYPE_TRIANGLES
-              ? filament::RenderableManager::PrimitiveType::TRIANGLES
-              : filament::RenderableManager::PrimitiveType::LINES;
-
-  // If the user has provided a release callback, then we need to ensure we
-  // call is when filament is done with the mesh data.
-  if (data.release) {
-    shared_state_->callbacks.push_back([=]() { data.release(data.user_data); });
+bool Mesh::ValidateConfig(const mjrfMeshConfig& config) {
+  if (config.max_vertices <= 0) {
+    mju_warning("Mesh has no vertices.");
+    return false;
+  }
+  if (config.max_indices < 0) {
+    mju_warning("Invalid max_indices: %lld",
+                static_cast<long long>(config.max_indices));
+    return false;
+  }
+  if (config.num_attributes <= 0) {
+    mju_warning("Mesh has no positions.");
+    return false;
+  }
+  if (config.num_attributes > mjMAX_VERTEX_ATTRIBUTES) {
+    mju_warning("Invalid num_attributes: %d", config.num_attributes);
+    return false;
+  }
+  if (config.index_type != mjINDEX_TYPE_U16 &&
+      config.index_type != mjINDEX_TYPE_U32) {
+    mju_warning("Unsupported index type: %d", config.index_type);
+    return false;
+  }
+  if (config.primitive_type != mjMESH_PRIMITIVE_TYPE_TRIANGLES &&
+      config.primitive_type != mjMESH_PRIMITIVE_TYPE_LINES) {
+    mju_warning("Unsupported primitive type: %d", config.primitive_type);
+    return false;
   }
 
-  BuildVertexBuffer(data);
-  BuildIndexBuffer(data);
-  UpdateBounds(data);
+  const mjrVertexAttribute* positions = nullptr;
+  const mjrVertexAttribute* normals = nullptr;
+  const mjrVertexAttribute* tangents = nullptr;
+  uint32_t seen_usages = 0;
+  for (int i = 0; i < config.num_attributes; ++i) {
+    const mjrVertexAttribute& attrib = config.attributes[i];
+    if (!IsValidUsage(attrib.usage)) {
+      mju_warning("Unsupported vertex attribute usage: %d", attrib.usage);
+      return false;
+    }
+    if (!IsValidAttributeType(attrib.type)) {
+      mju_warning("Unsupported vertex attribute type: %d", attrib.type);
+      return false;
+    }
+    const uint32_t bit = 1u << attrib.usage;
+    if (seen_usages & bit) {
+      mju_warning("Duplicate vertex attribute usage: %d", attrib.usage);
+      return false;
+    }
+    seen_usages |= bit;
+
+    if (attrib.usage == mjVERTEX_ATTRIBUTE_USAGE_POSITION) {
+      positions = &attrib;
+    } else if (attrib.usage == mjVERTEX_ATTRIBUTE_USAGE_NORMAL) {
+      if (attrib.type != mjVERTEX_ATTRIBUTE_TYPE_FLOAT3) {
+        mju_warning("Normals must have type FLOAT3.");
+        return false;
+      }
+      normals = &attrib;
+    } else if (attrib.usage == mjVERTEX_ATTRIBUTE_USAGE_TANGENTS) {
+      tangents = &attrib;
+    }
+  }
+  if (!positions) {
+    mju_warning("Mesh has no positions.");
+    return false;
+  }
+  if (config.attributes[0].usage != mjVERTEX_ATTRIBUTE_USAGE_POSITION) {
+    mju_warning("Positions must be the first attribute.");
+    return false;
+  }
+  if (normals && tangents) {
+    mju_warning("Mesh has both normals and tangents.");
+    return false;
+  }
+  if (normals && config.interleaved) {
+    // We need to build orientations from normals and so we require each
+    // attribute to be in a separate buffer.
+    mju_warning("Cannot support normals with interleaved vertex attributes.");
+    return false;
+  }
+  return true;
+}
+
+Mesh::Mesh(filament::Engine* engine, const mjrfMeshConfig& config)
+    : engine_(engine),
+      config_(config) {
+  InitVertexBuffer();
+  InitIndexBuffer();
 }
 
 Mesh::~Mesh() {
-  ReleaseResources();
   if (index_buffer_) {
     engine_->destroy(index_buffer_);
+  }
+  if (wireframe_index_buffer_) {
+    engine_->destroy(wireframe_index_buffer_);
   }
   if (vertex_buffer_) {
     engine_->destroy(vertex_buffer_);
   }
 }
 
-void Mesh::BuildVertexBuffer(const mjrfMeshData& data) {
-  if (data.num_vertices == 0) {
-    mju_error("mjrfMeshData has no vertices.");
+void Mesh::Upload(const mjrfMeshData& data) {
+  Releaser releaser;
+  releaser.Add(data.release, data.user_data);
+
+  if (!vertex_buffer_) {
+    return;
   }
-
-  // The filament BufferDescriptor callback for releasing the memory.
-  // We pass a heap-allocated shared_ptr to the shared state as the user data.
-  auto callback = +[](void* buffer, size_t size, void* user) {
-    auto* state_ptr = static_cast<std::shared_ptr<SharedState>*>(user);
-    auto state = *state_ptr;
-    delete state_ptr;
-
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (!state->called) {
-      for (const auto& cb : state->callbacks) {
-        cb();
-      }
-      state->callbacks.clear();
-      state->called = true;
-    }
-  };
-
-  // Pointers to specific attributes in the mesh data, used for additional
-  // validation and processing.
-  const mjrVertexAttribute* positions = nullptr;
-  const mjrVertexAttribute* normals = nullptr;
-  const mjrVertexAttribute* tangents = nullptr;
-  for (int i = 0; i < data.num_attributes; ++i) {
-    if (data.attributes[i].usage == mjVERTEX_ATTRIBUTE_USAGE_POSITION) {
-      positions = &data.attributes[i];
-    } else if (data.attributes[i].usage == mjVERTEX_ATTRIBUTE_USAGE_NORMAL) {
-      normals = &data.attributes[i];
-    } else if (data.attributes[i].usage == mjVERTEX_ATTRIBUTE_USAGE_TANGENTS) {
-      tangents = &data.attributes[i];
+  if (config_.max_vertices != data.num_vertices) {
+    mju_warning("Vertex count does not match config.");
+    return;
+  }
+  if (data.num_indices != 0 && data.num_indices != config_.max_indices) {
+    mju_warning("Index count does not match config.");
+    return;
+  }
+  const int num_buffers = config_.interleaved ? 1 : config_.num_attributes;
+  for (int i = 0; i < num_buffers; ++i) {
+    if (data.vertices[i] == nullptr) {
+      mju_warning("Invalid (null) vertex data.");
+      return;
     }
   }
-  if (!positions) {
-    mju_error("mjrfMeshData has no positions.");
-  }
-  if (data.attributes[0].usage != mjVERTEX_ATTRIBUTE_USAGE_POSITION) {
-    mju_error("Positions must be the first attribute.");
-  }
-  if (normals && tangents) {
-    mju_error("mjrfMeshData has both normals and tangents.");
-  }
-  if (normals && data.interleaved) {
-    // We need to build orientations from normals and so we require each
-    // attribute to be in a separate buffer.
-    mju_error("Cannot support normals with interleaved vertex attributes.");
-  }
 
-  // Build the vertex buffer.
+  UpdateVertexBuffer(data, releaser);
+  UpdateIndexBuffer(data, releaser);
+  UpdateBounds(data);
+}
+
+void Mesh::InitVertexBuffer() {
   filament::VertexBuffer::Builder vb_builder;
-  vb_builder.vertexCount(data.num_vertices);
+  vb_builder.vertexCount(config_.max_vertices);
 
-  if (data.interleaved) {
+  if (config_.interleaved) {
     // For an interleaved vertex buffer, we will create a single buffer which
     // contains the data in the order specified by the attributes array,
     // starting from the first attribute's payload.
     vb_builder.bufferCount(1);
     int total_vertex_size = 0;
-    for (int i = 0; i < data.num_attributes; ++i) {
-      total_vertex_size += VertexAttributeTypeSize(data.attributes[i]);
+    for (int i = 0; i < config_.num_attributes; ++i) {
+      total_vertex_size += VertexAttributeTypeSize(config_.attributes[i]);
     }
-    const void* bytes = data.attributes[0].bytes;
-    const size_t nbytes = data.num_vertices * total_vertex_size;
 
     // We assume the buffer is tightly packed with no padding between
     // attributes. As such, the stride is equal to the total vertex size and
     // each offset is the sum of the sizes of the preceding attributes.
     int offset = 0;
-    for (int i = 0; i < data.num_attributes; ++i) {
-      const mjrVertexAttribute& attrib = data.attributes[i];
+    for (int i = 0; i < config_.num_attributes; ++i) {
+      const mjrVertexAttribute& attrib = config_.attributes[i];
       const filament::VertexAttribute usage = GetUsage(attrib);
       filament::VertexBuffer::AttributeType type = GetType(attrib);
       vb_builder.attribute(usage, 0, type, offset, total_vertex_size);
@@ -209,18 +283,14 @@ void Mesh::BuildVertexBuffer(const mjrfMeshData& data) {
         vb_builder.normalized(usage);
       }
       offset += VertexAttributeTypeSize(attrib);
-      attributes_[i] = usage;
     }
     vertex_buffer_ = vb_builder.build(*engine_);
-    auto* user_data = new std::shared_ptr<SharedState>(shared_state_);
-    vertex_buffer_->setBufferAt(*engine_, 0,
-                                {bytes, nbytes, callback, user_data});
   } else {
     // For a non-interleaved vertex buffer, we assign a separate buffer to each
     // attribute.
-    vb_builder.bufferCount(data.num_attributes);
-    for (int i = 0; i < data.num_attributes; ++i) {
-      const mjrVertexAttribute& attrib = data.attributes[i];
+    vb_builder.bufferCount(config_.num_attributes);
+    for (int i = 0; i < config_.num_attributes; ++i) {
+      const mjrVertexAttribute& attrib = config_.attributes[i];
       const filament::VertexAttribute usage = GetUsage(attrib);
       filament::VertexBuffer::AttributeType type = GetType(attrib);
       if (attrib.usage == mjVERTEX_ATTRIBUTE_USAGE_NORMAL) {
@@ -231,74 +301,141 @@ void Mesh::BuildVertexBuffer(const mjrfMeshData& data) {
       if (usage == filament::VertexAttribute::COLOR) {
         vb_builder.normalized(usage);
       }
-      attributes_[i] = usage;
     }
-    num_attributes_ = data.num_attributes;
     vertex_buffer_ = vb_builder.build(*engine_);
+  }
+}
 
+void Mesh::InitIndexBuffer() {
+  if (config_.max_indices == 0) {
+    return;
+  }
+
+  filament::IndexBuffer::Builder ib_builder;
+  ib_builder.indexCount(config_.max_indices);
+  ib_builder.bufferType(config_.index_type == mjINDEX_TYPE_U16
+                            ? filament::IndexBuffer::IndexType::USHORT
+                            : filament::IndexBuffer::IndexType::UINT);
+  index_buffer_ = ib_builder.build(*engine_);
+}
+
+void Mesh::UpdateVertexBuffer(const mjrfMeshData& data, Releaser& releaser) {
+  if (config_.max_vertices != data.num_vertices) {
+    mju_warning("Vertex count does not match config.");
+    return;
+  }
+
+  if (config_.interleaved) {
+    int total_vertex_size = 0;
+    for (int i = 0; i < config_.num_attributes; ++i) {
+      total_vertex_size += VertexAttributeTypeSize(config_.attributes[i]);
+    }
+
+    const void* bytes = data.vertices[0];
+    const size_t nbytes = data.num_vertices * total_vertex_size;
+
+    filament::backend::BufferDescriptor desc{bytes, nbytes, &Releaser::Release,
+                                             releaser.Acquire()};
+    vertex_buffer_->setBufferAt(*engine_, 0, std::move(desc));
+  } else {
     // Assign the individual data buffers.
-    for (int i = 0; i < data.num_attributes; ++i) {
-      const mjrVertexAttribute& attrib = data.attributes[i];
-      const void* bytes = attrib.bytes;
+    for (int i = 0; i < config_.num_attributes; ++i) {
+      const mjrVertexAttribute& attrib = config_.attributes[i];
+      const void* bytes = data.vertices[i];
       size_t nbytes = data.num_vertices * VertexAttributeTypeSize(attrib);
       if (attrib.usage == mjVERTEX_ATTRIBUTE_USAGE_NORMAL) {
         // Replace normals with orientations.
         nbytes = data.num_vertices * sizeof(float4);
-        bytes = BuildOrientationsFromNormals(data.num_vertices, attrib);
+        bytes = BuildOrientationsFromNormals(data.num_vertices, bytes, releaser);
       }
-      auto* user_data = new std::shared_ptr<SharedState>(shared_state_);
-      vertex_buffer_->setBufferAt(*engine_, i,
-                                  {bytes, nbytes, callback, user_data});
+
+      filament::backend::BufferDescriptor desc{
+          bytes, nbytes, &Releaser::Release, releaser.Acquire()};
+      vertex_buffer_->setBufferAt(*engine_, i, std::move(desc));
     }
   }
 }
 
-void Mesh::BuildIndexBuffer(const mjrfMeshData& data) {
+void Mesh::UpdateIndexBuffer(const mjrfMeshData& data, Releaser& releaser) {
   if (data.num_indices == 0) {
+    return;
+  }
+  if (data.num_indices != config_.max_indices) {
+    mju_warning("Index count does not match config.");
     return;
   }
 
   const int element_size =
-      data.index_type == mjINDEX_TYPE_U16 ? sizeof(uint16_t) : sizeof(uint32_t);
-  const int num_bytes = data.num_indices * element_size;
+      config_.index_type == mjINDEX_TYPE_U16 ? sizeof(uint16_t) : sizeof(uint32_t);
+  const int num_bytes = config_.max_indices * element_size;
 
   // If indices == 0 and num_indices > 0, then the user is specifying that the
   // vertices are provided "in order", i.e. the indices are 0, 1, 2, 3, ...
   // In this case, we need to create the sequence of indices explicitly.
   const void* indices = data.indices;
   if (indices == nullptr) {
-    std::byte* sequence = new std::byte[num_bytes];
-    shared_state_->callbacks.push_back([=]() { delete[] sequence; });
-
-    if (data.index_type == mjINDEX_TYPE_U16) {
+    std::byte* sequence = releaser.Alloc(num_bytes);
+    if (config_.index_type == mjINDEX_TYPE_U16) {
       FillSequence<uint16_t>(sequence, num_bytes);
     } else {
       FillSequence<uint32_t>(sequence, num_bytes);
     }
     indices = sequence;
   }
-
-  filament::IndexBuffer::Builder ib_builder;
-  ib_builder.indexCount(data.num_indices);
-  ib_builder.bufferType(data.index_type == mjINDEX_TYPE_U16
-                            ? filament::IndexBuffer::IndexType::USHORT
-                            : filament::IndexBuffer::IndexType::UINT);
-  index_buffer_ = ib_builder.build(*engine_);
-  // We don't worry about setting a release callback here because the release
-  // callback for the vertex buffer will call release_callbacks_.
-  filament::backend::BufferDescriptor desc(indices, num_bytes);
+  filament::backend::BufferDescriptor desc(
+      indices, num_bytes, &Releaser::Release, releaser.Acquire());
   index_buffer_->setBuffer(*engine_, std::move(desc));
+
+  UpdateWireframeIndexBuffer(indices, releaser);
 }
 
-float4* Mesh::BuildOrientationsFromNormals(int num_vertices,
-                                           const mjrVertexAttribute& normals) {
-  float4* orientations = new float4[num_vertices];
-  shared_state_->callbacks.push_back([=]() { delete[] orientations; });
-  const float* normals_ptr = reinterpret_cast<const float*>(normals.bytes);
-  for (int i = 0; i < num_vertices; ++i) {
-    orientations[i] = CalculateOrientation(ReadFloat3(normals_ptr, i));
+template <typename T>
+static void FillWireframeIndices(const void* src, int num_indices, T* out) {
+  const T* in = static_cast<const T*>(src);
+  for (int i = 0; i < num_indices - 2; i += 3) {
+    *out++ = in[i + 0];
+    *out++ = in[i + 1];
+    *out++ = in[i + 1];
+    *out++ = in[i + 2];
+    *out++ = in[i + 2];
+    *out++ = in[i + 0];
   }
-  return orientations;
+}
+
+void Mesh::UpdateWireframeIndexBuffer(const void* src_indices,
+                                      Releaser& releaser) {
+  // Line meshes are their own wireframe. Interior edges shared between two
+  // triangles are deliberately not deduplicated so that triangle index ranges
+  // map to line index ranges by doubling; see GetWireframeIndexBuffer().
+  if (config_.primitive_type != mjMESH_PRIMITIVE_TYPE_TRIANGLES) {
+    return;
+  }
+  const int num_line_indices = 2 * config_.max_indices;
+  if (wireframe_index_buffer_ == nullptr) {
+    filament::IndexBuffer::Builder ib_builder;
+    ib_builder.indexCount(num_line_indices);
+    ib_builder.bufferType(config_.index_type == mjINDEX_TYPE_U16
+                              ? filament::IndexBuffer::IndexType::USHORT
+                              : filament::IndexBuffer::IndexType::UINT);
+    wireframe_index_buffer_ = ib_builder.build(*engine_);
+  }
+
+  const int element_size = config_.index_type == mjINDEX_TYPE_U16
+                               ? sizeof(uint16_t)
+                               : sizeof(uint32_t);
+  const int num_bytes = num_line_indices * element_size;
+  std::byte* lines = releaser.Alloc(num_bytes);
+
+  if (config_.index_type == mjINDEX_TYPE_U16) {
+    FillWireframeIndices(src_indices, config_.max_indices,
+                         reinterpret_cast<uint16_t*>(lines));
+  } else {
+    FillWireframeIndices(src_indices, config_.max_indices,
+                         reinterpret_cast<uint32_t*>(lines));
+  }
+  filament::backend::BufferDescriptor desc(lines, num_bytes, &Releaser::Release,
+                                           releaser.Acquire());
+  wireframe_index_buffer_->setBuffer(*engine_, std::move(desc));
 }
 
 void Mesh::UpdateBounds(const mjrfMeshData& data) {
@@ -310,11 +447,13 @@ void Mesh::UpdateBounds(const mjrfMeshData& data) {
     bounds_min = float3(FLT_MAX, FLT_MAX, FLT_MAX);
     bounds_max = float3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
 
-    if (data.attributes[0].usage != mjVERTEX_ATTRIBUTE_USAGE_POSITION) {
-      mju_error("mjrfMeshData has no positions.");
+    if (config_.attributes[0].usage != mjVERTEX_ATTRIBUTE_USAGE_POSITION ||
+        data.vertices[0] == nullptr) {
+      mju_warning("mjrfMeshData has no positions.");
+      return;
     }
     const float* positions =
-        reinterpret_cast<const float*>(data.attributes[0].bytes);
+        reinterpret_cast<const float*>(data.vertices[0]);
 
     for (int i = 0; i < data.num_vertices; ++i) {
       const float3 position = ReadFloat3(positions, i);
@@ -325,19 +464,23 @@ void Mesh::UpdateBounds(const mjrfMeshData& data) {
   }
 }
 
-void Mesh::ReleaseResources() {
-  std::lock_guard<std::mutex> lock(shared_state_->mutex);
-  if (!shared_state_->called) {
-    for (const auto& callback : shared_state_->callbacks) {
-      callback();
-    }
-    shared_state_->callbacks.clear();
-    shared_state_->called = true;
+float4* Mesh::BuildOrientationsFromNormals(int num_vertices,
+                                           const void* normals,
+                                           Releaser& releaser) {
+  float4* orientations = releaser.Alloc<float4>(num_vertices);
+  const float* normals_ptr = reinterpret_cast<const float*>(normals);
+  for (int i = 0; i < num_vertices; ++i) {
+    orientations[i] = CalculateOrientation(ReadFloat3(normals_ptr, i));
   }
+  return orientations;
 }
 
 filament::IndexBuffer* Mesh::GetFilamentIndexBuffer() const {
   return index_buffer_;
+}
+
+filament::IndexBuffer* Mesh::GetWireframeIndexBuffer() const {
+  return wireframe_index_buffer_;
 }
 
 filament::VertexBuffer* Mesh::GetFilamentVertexBuffer() const {
@@ -345,13 +488,18 @@ filament::VertexBuffer* Mesh::GetFilamentVertexBuffer() const {
 }
 
 filament::RenderableManager::PrimitiveType Mesh::GetPrimitiveType() const {
-  return type_;
+  return config_.primitive_type == mjMESH_PRIMITIVE_TYPE_TRIANGLES
+             ? filament::RenderableManager::PrimitiveType::TRIANGLES
+             : filament::RenderableManager::PrimitiveType::LINES;
 }
 
 bool Mesh::HasVertexAttribute(mjrVertexAttributeUsage attrib) const {
-  auto fattrib = GetUsage(mjrVertexAttribute{.usage = attrib});
-  auto it = std::find(attributes_.begin(), attributes_.end(), fattrib);
-  return it != attributes_.end();
+  for (int i = 0; i < config_.num_attributes; ++i) {
+    if (config_.attributes[i].usage == attrib) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool Mesh::HasBounds() const { return bounds_.has_value(); }

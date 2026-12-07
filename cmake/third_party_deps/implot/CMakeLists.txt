@@ -20,7 +20,7 @@ target_include_directories(implot
 )
 
 target_sources(implot
-  PUBLIC
+  PRIVATE
     ${implot_SOURCE_DIR}/implot.h
     ${implot_SOURCE_DIR}/implot_internal.h
     ${implot_SOURCE_DIR}/implot.cpp
@@ -31,3 +31,5 @@ target_sources(implot
 target_link_libraries(implot
   dear_imgui
 )
+target_compile_options(implot PRIVATE ${MUJOCO_MACOS_COMPILE_OPTIONS})
+target_link_options(implot PRIVATE ${MUJOCO_MACOS_LINK_OPTIONS})

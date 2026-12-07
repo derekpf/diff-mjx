@@ -29,20 +29,19 @@ namespace {
 
 static const char* const kDefaultModel = "testdata/model.xml";
 
-using ::testing::Pointwise;
 using ::testing::NotNull;
+using ::testing::Pointwise;
 using PipelineTest = MujocoTest;
-
 
 // sparse and dense pipelines should produce the same results, for all solvers
 TEST_F(PipelineTest, SparseDenseEquivalent) {
   const std::string xml_path = GetTestDataFilePath(kDefaultModel);
   char error[1024];
   mjModel* model = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
-  ASSERT_THAT(model, NotNull())  << error;
+  ASSERT_THAT(model, NotNull()) << error;
   mjData* data = mj_makeData(model);
 
-  const mjtNum tol = MjTol(1e-11, 1e-4);
+  const mjtNum tol = MjTol(1e-11, 5e-4);
 
   const char* sname[4] = {"NEWTON", "PGS", "CG", "NOSLIP"};
   mjtSolver solver[4] = {mjSOL_NEWTON, mjSOL_PGS, mjSOL_CG, mjSOL_NEWTON};
@@ -50,6 +49,10 @@ TEST_F(PipelineTest, SparseDenseEquivalent) {
 #ifdef mjUSESINGLE
   // CG and NOSLIP sparse-dense equivalence breaks at float32 precision.
   int nsolvers = 2;
+
+  // the tolerance is below float32 precision, where sparse and dense can stop
+  // at different iterations: run all of them
+  model->opt.tolerance = 0;
 #else
   int nsolvers = 4;
 #endif
@@ -127,7 +130,6 @@ TEST_F(PipelineTest, DeterministicNoWarmstart) {
   mj_deleteData(data);
   mj_deleteModel(model);
 }
-
 
 }  // namespace
 }  // namespace mujoco

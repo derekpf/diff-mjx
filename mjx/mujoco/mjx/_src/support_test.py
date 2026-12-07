@@ -85,6 +85,29 @@ class SupportTest(parameterized.TestCase):
     np.testing.assert_almost_equal(jacp, jacp_expected.T, 6)
     np.testing.assert_almost_equal(jacr, jacr_expected.T, 6)
 
+  @parameterized.parameters('constraints.xml', 'pendula.xml')
+  def test_jac_dot(self, fname):
+    np.random.seed(0)
+
+    m = test_util.load_test_file(fname)
+    d = mujoco.MjData(m)
+    # give the system a little kick to ensure we have non-zero velocities
+    d.qvel = np.random.random(m.nv)
+    mujoco.mj_step(m, d, 10)  # let dynamics get state significantly non-zero
+    mujoco.mj_forward(m, d)
+    mx = mjx.put_model(m)
+    dx = mjx.put_data(m, d)
+    point = np.random.randn(3)
+    jac_dot = jax.jit(support.jac_dot)
+
+    for body in range(m.nbody):
+      jacp, jacr = jac_dot(mx, dx, point, body)
+
+      jacp_expected, jacr_expected = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+      mujoco.mj_jacDot(m, d, jacp_expected, jacr_expected, point, body)
+      np.testing.assert_allclose(jacp, jacp_expected.T, atol=5e-5, rtol=5e-5)
+      np.testing.assert_allclose(jacr, jacr_expected.T, atol=5e-5, rtol=5e-5)
+
   def test_xfrc_accumulate(self):
     """Tests that xfrc_accumulate ouput matches mj_xfrcAccumulate."""
     np.random.seed(0)
@@ -376,7 +399,7 @@ class SupportTest(parameterized.TestCase):
     self.assertEqual(
         str(e.exception),
         'mjSpec signature does not match mjx.Model signature:'
-        ' 15297169659434471387 != 2785811613804955188',
+        ' 0 != 2785811613804955188',
     )
 
     # what happens when we bind to an actuator that was removed?
@@ -737,11 +760,16 @@ class SupportTest(parameterized.TestCase):
     prm = jp.array([0.01, 0.04, 0.0])
 
     # exact equality if tau_smooth = 0
+    grad_millard = jax.jit(jax.grad(_muscle_dynamics_millard, argnums=(0, 1)))
+    grad_muscle = jax.jit(jax.grad(support.muscle_dynamics, argnums=(0, 1)))
     for ctrl in [-0.1, 0.0, 0.4, 0.5, 1.0, 1.0]:
       for act in [-0.1, 0.0, 0.4, 0.5, 1.0, 1.1]:
         actdot_old = _muscle_dynamics_millard(ctrl, act, prm)
         actdot_new = support.muscle_dynamics(ctrl, act, prm)
         np.testing.assert_allclose(actdot_old, actdot_new, rtol=1e-5, atol=1e-5)
+        grad_old = grad_millard(jp.float32(ctrl), jp.float32(act), prm)
+        grad_new = grad_muscle(jp.float32(ctrl), jp.float32(act), prm)
+        np.testing.assert_allclose(grad_old, grad_new, rtol=1e-5, atol=1e-5)
 
     # positive tau_smooth
     tau_smooth = 0.2
@@ -781,6 +809,92 @@ class SupportTest(parameterized.TestCase):
           rtol=1e-5,
           atol=1e-5,
       )
+
+  def test_wrap_chain_degenerate_grad(self):
+    """Tests finite gradients of _sweep and _chain_tangent at zero inputs."""
+    # _sweep with a point coinciding with the center (arctan2(0, 0))
+    c = jp.array([0.3, -0.2])
+    other = jp.array([1.1, 0.5])
+    for a, b in ((c, other), (other, c), (c, c)):
+      val = support._sweep(c, a, b)
+      self.assertEqual(float(val), 0.0)
+      for g in jax.grad(support._sweep, argnums=(0, 1, 2))(c, a, b):
+        self.assertTrue(np.all(np.isfinite(g)))
+
+    # _chain_tangent with concentric circles (dif == [0, 0]): pinched opposite
+    # sides, same side with unequal radii, and same side with equal radii
+    def _tan_loss(ci, ri, cj, rj, oi, oj):
+      ti, tj, u = support._chain_tangent(ci, ri, oi, cj, rj, oj)
+      return jp.sum(ti) + jp.sum(tj) + jp.sum(u)
+
+    for ri, rj, oi, oj in (
+        (0.2, 0.3, 1.0, -1.0),
+        (0.2, 0.3, 1.0, 1.0),
+        (0.2, 0.2, 1.0, 1.0),
+    ):
+      grads = jax.grad(_tan_loss, argnums=(0, 1, 2, 3))(
+          c,
+          jp.array(ri),
+          c,
+          jp.array(rj),
+          jp.array(oi),
+          jp.array(oj),
+      )
+      for g in grads:
+        self.assertTrue(np.all(np.isfinite(g)))
+
+    # end-to-end wrap_chain with concentric pinched circles and endpoint at
+    # a circle center
+    def _chain_len(end, center, radius, side):
+      return support.wrap_chain(end, center, radius, side)[0]
+
+    end = jp.array([0.0, 0.0, 1.0, 0.0])
+    center = jp.array([[0.0, 0.0], [0.0, 0.0]])
+    radius = jp.array([0.2, 0.3])
+    side = jp.array([[0.0, 1.0], [0.0, -1.0]])
+    for g in jax.grad(_chain_len, argnums=(0, 1, 2, 3))(
+        end, center, radius, side
+    ):
+      self.assertTrue(np.all(np.isfinite(g)))
+
+  def test_wrap_spool_degenerate_grad(self):
+    """Tests finite gradients of spool wrap helpers at degenerate inputs."""
+    # _winding_angle with a zero vector (arctan2(0, 0))
+    z = jp.zeros(2)
+    v = jp.array([0.04, 0.0])
+    for p, q in ((z, v), (v, z), (z, z)):
+      self.assertEqual(float(support._winding_angle(p, q)), 0.0)
+      for g in jax.grad(support._winding_angle, argnums=(0, 1))(p, q):
+        self.assertTrue(np.all(np.isfinite(g)))
+
+    # wrap_spool_circle with fairlead or anchor on axis, and rad == 0
+    def _wsc_loss(d, wind, rad):
+      wlen, pnt = support.wrap_spool_circle(d, wind, rad)
+      return wlen + jp.sum(pnt)
+
+    for d, rad in (
+        (jp.array([0.04, 0.0, 0.0, 0.0]), jp.array(0.04)),
+        (jp.array([0.0, 0.0, 0.2, 0.0]), jp.array(0.04)),
+        (jp.array([0.04, 0.0, 0.0, 0.0]), jp.array(0.0)),
+        (jp.array([0.0, 0.0, 0.2, 0.0]), jp.array(0.0)),
+    ):
+      for g in jax.grad(_wsc_loss, argnums=(0, 1, 2))(d, jp.array(6.0), rad):
+        self.assertTrue(np.all(np.isfinite(g)))
+
+    # wrap_spool with fairlead on cylinder axis, positive and zero radius
+    def _ws_loss(x0, x1, xpos, xmat, size, wind):
+      wlen, p0, p1 = support.wrap_spool(x0, x1, xpos, xmat, size, wind)
+      return wlen + jp.sum(p0) + jp.sum(p1)
+
+    xpos = jp.array([0.1, -0.2, 0.3])
+    xmat = jp.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    x0 = xpos + xmat @ jp.array([0.04, 0.0, 0.0])
+    x1 = xpos + xmat @ jp.array([0.0, 0.0, 0.5])
+    for size in (jp.array(0.04), jp.array(0.0)):
+      for g in jax.grad(_ws_loss, argnums=(0, 1, 2, 3, 4, 5))(
+          x0, x1, xpos, xmat, size, jp.array(6.0)
+      ):
+        self.assertTrue(np.all(np.isfinite(g)))
 
 
 if __name__ == '__main__':

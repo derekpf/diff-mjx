@@ -39,7 +39,7 @@ namespace mujoco::user {
 // operation within that path will be handled by the mjpResourceProvider.
 //
 // Mounting can be done explicitly (using mj_mountVFS) or implicitly (using
-// mjp_registerResourceProvider). If no provider is found for a given path,
+// mjp_registerProvider). If no provider is found for a given path,
 // then a "default" provider is used that uses normal C file operations to
 // open/read/close files.
 //
@@ -54,40 +54,45 @@ class VFS {
   explicit VFS(mjVFS* vfs);
   ~VFS();
 
-  VFS(const VFS&) = delete;
+  VFS(const VFS&)            = delete;
   VFS& operator=(const VFS&) = delete;
 
   // Status codes for VFS operations. Values are based on the mj_VFS APIs.
   enum Status {
-    kSuccess = 0,
-    kFailedToLoad = -1,
-    kFailedToRead = -1,
-    kNotFound = -1,
-    kRepeatedName = 2,
-    kInvalidVfs = -1,
+    kSuccess         = 0,
+    kFailedToLoad    = -1,
+    kFailedToRead    = -1,
+    kNotFound        = -1,
+    kRepeatedName    = 2,
+    kInvalidVfs      = -1,
     kInvalidResource = -1,
-    kInvalidResourceProvider = -1,
+    kInvalidProvider = -1,
   };
 
   // Opens a mjResource for the given path, or nullptr on error. If successful,
   // will invoke the 'open' callback for the mjpResourceProvider associated with
   // the path/dir.
-  mjResource* Open(const char* dir, const char* name);
+  mjResource* Open(const char* dir, const char* name, char* error = nullptr, size_t nerror = 0);
 
   // Sets `buffer` to the contents of the resource and returns the number of
   // bytes of the content. This is done by invoking the 'read' callback for the
   // mjpResourceProvider associated with the resource. Returns -1 on error.
   int Read(mjResource* resource, const void** buffer);
 
-  // Closes the resource by invoking the 'close' callback for the
-  // mjpResourceProvider associated with the resource.
+  // Writes the resource data. This is done by invoking the 'write' callback for
+  // the mjpResourceProvider associated with the resource.
+  // Returns bytes written, or -1 on error.
+  mjtSize Write(mjResource* resource, const void* buffer, mjtSize nbytes);
+
+  // Closes the resource by invoking the 'close' callback for
+  // the mjpResourceProvider associated with the resource.
   Status Close(mjResource* resource);
 
-  // Mounts a ResourceProvider at the given path. All subsequent operations
+  // Mounts a Provider at the given path. All subsequent operations
   // under `path` will be delegated to the `provider` until it is unmounted.
   Status Mount(const FilePath& path, const mjpResourceProvider* provider);
 
-  // Unmounts the ResourceProvider from the given path.
+  // Unmounts the Provider from the given path.
   Status Unmount(const FilePath& path);
 
   // Returns true if the VFS contains a buffer with the given name.
@@ -95,6 +100,10 @@ class VFS {
 
   // Returns true if the VFS contains a file with the given name.
   bool ContainsFile(const char* directory, const char* filename);
+
+  // Returns true if Open(dir, name) would be served from memory: by a mount of
+  // this VFS rather than by the file system or a registered resource provider.
+  bool InMemory(const char* dir, const char* name);
 
   // Sets a destructor to be called when the VFS has no more open resources.
   // Assumes that `destructor` will delete `this`.
@@ -105,31 +114,36 @@ class VFS {
   void SetToSelfDestruct(std::function<void()> destructor);
 
   // Converts the public C-API pointer to the internal C++ class.
-  static VFS* Upcast(mjVFS* vfs);
+  static VFS*       Upcast(mjVFS* vfs);
   static const VFS* Upcast(const mjVFS* vfs);
 
  private:
   using ResourcePtr = std::unique_ptr<mjResource, void (*)(mjResource*)>;
-  ResourcePtr CreateResource(std::string_view name,
-                             const mjpResourceProvider* provider);
+  ResourcePtr CreateResource(std::string_view name, const mjpResourceProvider* provider);
 
   // Returns a mounted mjResource* that matches the given path. If no explicitly
   // mounted mjResource* is found, returns a "default" mounting that uses the
   // C file system.
   mjResource* FindMount(const std::string& fullpath);
 
-  // Invokes the `destructor_, but only if it has been set previously. This
-  // should be only called when resources_ is empty and callers should assume
-  // that `this` will be invalidated after this call.
+  // Invokes `destructor_`, but only if it has been set previously and there are
+  // no open resources or in-flight Open() calls. Callers should assume that
+  // `this` will be invalidated after this call.
   void MaybeSelfDestruct();
 
   mjVFS wrapped_vfs_;
-  std::mutex mutex_;  // Protects open_resources_ and mounts_.
+  std::recursive_mutex
+      mutex_;  // Protects open_resources_, mounts_, archive_mounts_, and in_flight_open_.
   std::unordered_map<mjResource*, ResourcePtr> open_resources_;
   std::unordered_map<std::string, ResourcePtr> mounts_;
-  mjResource default_mount_;
-  mjpResourceProvider default_provider_;
-  std::function<void()> destructor_;
+  std::unordered_map<std::string, ResourcePtr> archive_mounts_;
+  mjResource                                   default_mount_;
+  mjpResourceProvider                          default_provider_;
+  std::function<void()>                        destructor_;
+  // Number of Open() calls currently in flight. Used to prevent premature
+  // self-destruction of VFS instances when nested resources are
+  // opened and closed during mount operations.
+  int in_flight_open_ = 0;
 };
 
 }  // namespace mujoco::user

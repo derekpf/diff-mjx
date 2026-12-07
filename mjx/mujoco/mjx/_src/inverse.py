@@ -72,13 +72,13 @@ def inv_constraint(m: Model, d: Data) -> Data:
   """Inverse constraint solver."""
 
   # no constraints
-  if d._impl.efc_J.size == 0:  # pytype: disable=attribute-error
+  if d._impl.efc_J.size == 0:  # pyrefly: ignore[missing-attribute]
     return d.replace(qfrc_constraint=jp.zeros(m.nv))
 
   # update
   ctx = solver.Context.create(m, d, grad=False)
 
-  return d.tree_replace({
+  return d.tree_replace({  # pyrefly: ignore[bad-return]
       'qfrc_constraint': ctx.qfrc_constraint,
       '_impl.efc_force': ctx.efc_force,
   })

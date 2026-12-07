@@ -16,6 +16,7 @@
 
 // NOLINTBEGIN(whitespace/line_length)
 // NOLINTBEGIN(whitespace/semicolon)
+// NOLINTBEGIN(misc-include-cleaner)
 
 #include "wasm/codegen/generated/bindings.h"
 
@@ -1085,7 +1086,7 @@ void MjsSensor::set(mjsSensor* ptr) {
   ptr_ = ptr;
 }
 
-MjsDefault::MjsDefault(mjsDefault *ptr) : ptr_(ptr), element(ptr_->element), joint(ptr_->joint), geom(ptr_->geom), site(ptr_->site), camera(ptr_->camera), light(ptr_->light), flex(ptr_->flex), mesh(ptr_->mesh), material(ptr_->material), pair(ptr_->pair), equality(ptr_->equality), tendon(ptr_->tendon), actuator(ptr_->actuator) {}
+MjsDefault::MjsDefault(mjsDefault *ptr) : ptr_(ptr), element(ptr_->element), joint(ptr_->joint), geom(ptr_->geom), site(ptr_->site), camera(ptr_->camera), light(ptr_->light), flex(ptr_->flex), mesh(ptr_->mesh), texture(ptr_->texture), material(ptr_->material), pair(ptr_->pair), equality(ptr_->equality), tendon(ptr_->tendon), actuator(ptr_->actuator) {}
 mjsDefault* MjsDefault::get() const {
   return ptr_;
 }
@@ -1297,7 +1298,7 @@ std::unique_ptr<MjModel> mj_loadXML_wrapper_2(std::string filename, const MjVFS&
 void mj_saveModel_wrapper(const MjModel& m, const StringOrNull& filename, const val& buffer) {
   UNPACK_NULLABLE_STRING(filename);
   UNPACK_NULLABLE_VALUE(uint8_t, buffer);
-  mj_saveModel(m.get(), filename_.data(), buffer_.data(), static_cast<int>(buffer_.size()));
+  mj_saveModel(m.get(), filename_.data(), buffer_.data(), static_cast<mjtSize>(buffer_.size()));
 }
 
 std::unique_ptr<MjModel> mj_loadModel_wrapper(std::string filename, const MjVFS& vfs) {
@@ -1423,6 +1424,15 @@ int mj_setLengthRange_wrapper(const MjModel& m, const MjData& d, int index, cons
   return result;
 }
 
+std::unique_ptr<MjModel> mj_embedAssets_wrapper(const MjModel& m) {
+  std::array<char, 1024> error;
+  mjModel* model = mj_embedAssets(m.get(), error.data(), error.size());
+  if (!model) {
+    mju_error("%s", error.data());
+  }
+  return std::unique_ptr<MjModel>(new MjModel(model));
+}
+
 void mju_info_wrapper(int topic, const String& msg) {
   CHECK_VAL(msg);
   mju_info(topic, "%s", msg.as<const std::string>().data());
@@ -1434,6 +1444,10 @@ void mj_Euler_wrapper(const MjModel& m, MjData& d) {
 
 void mj_RungeKutta_wrapper(const MjModel& m, MjData& d, int N) {
   mj_RungeKutta(m.get(), d.get(), N);
+}
+
+std::string mj_actuatorInputName_wrapper(const MjModel& m, int id, int input) {
+  return std::string(mj_actuatorInputName(m.get(), id, input));
 }
 
 int mj_addContact_wrapper(const MjModel& m, MjData& d, const MjContact& con) {
@@ -1502,12 +1516,12 @@ void mj_compareFwdInv_wrapper(const MjModel& m, MjData& d) {
   mj_compareFwdInv(m.get(), d.get());
 }
 
-void mj_constraintUpdate_wrapper(const MjModel& m, MjData& d, const NumberArray& jar, const val& cost, int flg_coneHessian) {
+void mj_constraintUpdate_wrapper(const MjModel& m, MjData& d, const NumberArray& jar, const val& cost) {
   UNPACK_ARRAY(mjtNum, jar);
   UNPACK_NULLABLE_VALUE(mjtNum, cost);
   CHECK_SIZE(cost, 1);
   CHECK_SIZE(jar, d.nefc());
-  mj_constraintUpdate(m.get(), d.get(), jar_.data(), cost_.data(), flg_coneHessian);
+  mj_constraintUpdate(m.get(), d.get(), jar_.data(), cost_.data());
 }
 
 void mj_contactForce_wrapper(const MjModel& m, const MjData& d, int id, const val& result) {
@@ -1649,6 +1663,11 @@ void mj_initSensorHistory_wrapper(const MjModel& m, MjData& d, int id, const Num
   UNPACK_NULLABLE_ARRAY(mjtNum, times);
   UNPACK_ARRAY(mjtNum, values);
   mj_initSensorHistory(m.get(), d.get(), id, times_.data(), values_.data(), phase);
+}
+
+int mj_insideSite_wrapper(const MjModel& m, const MjData& d, int siteid, const NumberArray& point) {
+  UNPACK_ARRAY(mjtNum, point);
+  return mj_insideSite(m.get(), d.get(), siteid, point_.data());
 }
 
 void mj_integratePos_wrapper(const MjModel& m, const val& qpos, const NumberArray& qvel, mjtNum dt) {
@@ -1927,12 +1946,12 @@ mjtNum mj_rayMesh_wrapper(const MjModel& m, const MjData& d, int geomid, const N
   return mj_rayMesh(m.get(), d.get(), geomid, pnt_.data(), vec_.data(), normal_.data());
 }
 
-mjtNum mj_readCtrl_wrapper(const MjModel& m, const MjData& d, int id, mjtNum time, int interp) {
-  return mj_readCtrl(m.get(), d.get(), id, time, interp);
-}
-
 void mj_referenceConstraint_wrapper(const MjModel& m, MjData& d) {
   mj_referenceConstraint(m.get(), d.get());
+}
+
+void mj_resetCtrl_wrapper(const MjModel& m, MjData& d) {
+  mj_resetCtrl(m.get(), d.get());
 }
 
 void mj_resetData_wrapper(const MjModel& m, MjData& d) {
@@ -2057,7 +2076,7 @@ void mjd_inverseFD_wrapper(const MjModel& m, MjData& d, mjtNum eps, mjtBool flg_
   CHECK_SIZE(DsDq, m.nv() * m.nsensordata());
   CHECK_SIZE(DsDv, m.nv() * m.nsensordata());
   CHECK_SIZE(DsDa, m.nv() * m.nsensordata());
-  CHECK_SIZE(DmDq, m.nv() * m.nM());
+  CHECK_SIZE(DmDq, m.nv() * m.nC());
   mjd_inverseFD(m.get(), d.get(), eps, flg_actuation, DfDq_.data(), DfDv_.data(), DfDa_.data(), DsDq_.data(), DsDv_.data(), DsDa_.data(), DmDq_.data());
 }
 
@@ -2291,8 +2310,8 @@ std::optional<MjsText> mjs_addText_wrapper(MjSpec& s) {
   return MjsText(result);
 }
 
-std::optional<MjsTexture> mjs_addTexture_wrapper(MjSpec& s) {
-  mjsTexture* result = mjs_addTexture(s.get());
+std::optional<MjsTexture> mjs_addTexture_wrapper(MjSpec& s, const MjsDefault& def) {
+  mjsTexture* result = mjs_addTexture(s.get(), def.get());
   if (result == nullptr) {
     return std::nullopt;
   }
@@ -2305,6 +2324,10 @@ std::optional<MjsTuple> mjs_addTuple_wrapper(MjSpec& s) {
     return std::nullopt;
   }
   return MjsTuple(result);
+}
+
+int mjs_adoptInertial_wrapper(MjsBody& body, const MjVFS& vfs) {
+  return mjs_adoptInertial(body.get(), vfs.get());
 }
 
 std::optional<MjsActuator> mjs_asActuator_wrapper(MjsElement& element) {
@@ -2509,6 +2532,10 @@ std::optional<MjsElement> mjs_attach_wrapper(MjsElement& parent, const MjsElemen
   return MjsElement(result);
 }
 
+int mjs_dedupAssets_wrapper(MjSpec& s) {
+  return mjs_dedupAssets(s.get());
+}
+
 void mjs_defaultActuator_wrapper(MjsActuator& actuator) {
   mjs_defaultActuator(actuator.get());
 }
@@ -2618,6 +2645,10 @@ void mjs_deleteUserValue_wrapper(MjsElement& element, const String& key) {
   mjs_deleteUserValue(element.get(), key.as<const std::string>().data());
 }
 
+int mjs_discardVisual_wrapper(MjSpec& s, const MjVFS& vfs) {
+  return mjs_discardVisual(s.get(), vfs.get());
+}
+
 std::optional<MjsBody> mjs_findBody_wrapper(const MjSpec& s, const String& name) {
   CHECK_VAL(name);
   mjsBody* result = mjs_findBody(s.get(), name.as<const std::string>().data());
@@ -2686,6 +2717,10 @@ std::optional<MjsElement> mjs_firstElement_wrapper(const MjSpec& s, mjtObj type)
     return std::nullopt;
   }
   return MjsElement(result);
+}
+
+int mjs_fuseStatic_wrapper(MjSpec& s, const MjVFS& vfs) {
+  return mjs_fuseStatic(s.get(), vfs.get());
 }
 
 std::optional<MjsCompiler> mjs_getCompiler_wrapper(const MjsElement& element) {
@@ -2876,7 +2911,7 @@ std::string mjs_setToCylinder_wrapper(MjsActuator& actuator, double timeconst, d
   return std::string(mjs_setToCylinder(actuator.get(), timeconst, bias, area, diameter));
 }
 
-std::string mjs_setToDCMotor_wrapper(MjsActuator& actuator, const val& motorconst, double resistance, const val& nominal, const val& saturation, const val& inductance, const val& cogging, const val& controller, const val& thermal, const val& lugre, int input_mode) {
+std::string mjs_setToDCMotor_wrapper(MjsActuator& actuator, const val& motorconst, double resistance, const val& nominal, const val& saturation, const val& inductance, const val& cogging, const val& controller, const val& thermal, const val& lugre, int ctrlspec) {
   UNPACK_NULLABLE_VALUE(double, motorconst);
   UNPACK_NULLABLE_VALUE(double, nominal);
   UNPACK_NULLABLE_VALUE(double, saturation);
@@ -2885,7 +2920,7 @@ std::string mjs_setToDCMotor_wrapper(MjsActuator& actuator, const val& motorcons
   UNPACK_NULLABLE_VALUE(double, controller);
   UNPACK_NULLABLE_VALUE(double, thermal);
   UNPACK_NULLABLE_VALUE(double, lugre);
-  return std::string(mjs_setToDCMotor(actuator.get(), motorconst_.data(), resistance, nominal_.data(), saturation_.data(), inductance_.data(), cogging_.data(), controller_.data(), thermal_.data(), lugre_.data(), input_mode));
+  return std::string(mjs_setToDCMotor(actuator.get(), motorconst_.data(), resistance, nominal_.data(), saturation_.data(), inductance_.data(), cogging_.data(), controller_.data(), thermal_.data(), lugre_.data(), ctrlspec));
 }
 
 std::string mjs_setToDamper_wrapper(MjsActuator& actuator, double kv) {
@@ -2907,6 +2942,21 @@ std::string mjs_setToMuscle_wrapper(MjsActuator& actuator, const val& timeconst,
   UNPACK_VALUE(double, timeconst);
   UNPACK_VALUE(double, range);
   return std::string(mjs_setToMuscle(actuator.get(), timeconst_.data(), tausmooth, range_.data(), force, scale, lmin, lmax, vmax, fpmax, fvmax));
+}
+
+std::string mjs_setToOrientation_wrapper(MjsActuator& actuator, double kp, const val& kv, const val& dampratio, int ctrlspec) {
+  UNPACK_VALUE(double, kv);
+  UNPACK_VALUE(double, dampratio);
+  return std::string(mjs_setToOrientation(actuator.get(), kp, kv_.data(), dampratio_.data(), ctrlspec));
+}
+
+std::string mjs_setToPID_wrapper(MjsActuator& actuator, double kp, const val& kv, const val& dampratio, const val& ki, const val& imax, const val& slewmax, double inheritrange, int ctrlspec) {
+  UNPACK_VALUE(double, kv);
+  UNPACK_VALUE(double, dampratio);
+  UNPACK_VALUE(double, ki);
+  UNPACK_VALUE(double, imax);
+  UNPACK_VALUE(double, slewmax);
+  return std::string(mjs_setToPID(actuator.get(), kp, kv_.data(), dampratio_.data(), ki_.data(), imax_.data(), slewmax_.data(), inheritrange, ctrlspec));
 }
 
 std::string mjs_setToPosition_wrapper(MjsActuator& actuator, double kp, const val& kv, const val& dampratio, const val& timeconst, double inheritrange) {
@@ -3718,6 +3768,12 @@ void mjv_applyPerturbPose_wrapper(const MjModel& m, MjData& d, const MjvPerturb&
   mjv_applyPerturbPose(m.get(), d.get(), pert.get(), flg_paused);
 }
 
+MjvGLCamera mjv_camera2GLCamera_wrapper(const MjModel& model, const MjData& data, const MjvCamera& mjv_camera) {
+  MjvGLCamera result;
+  *result.get() = mjv_camera2GLCamera(model.get(), data.get(), mjv_camera.get());
+  return result;
+}
+
 void mjv_cameraFrame_wrapper(const val& headpos, const val& forward, const val& up, const val& right, const MjData& d, const MjvCamera& cam) {
   UNPACK_NULLABLE_VALUE(mjtNum, headpos);
   UNPACK_NULLABLE_VALUE(mjtNum, forward);
@@ -3801,8 +3857,8 @@ void mjv_model2room_wrapper(const val& roompos, const val& roomquat, const Numbe
   mjv_model2room(roompos_.data(), roomquat_.data(), modelpos_.data(), modelquat_.data(), scn.get());
 }
 
-void mjv_moveCamera_wrapper(const MjModel& m, int action, mjtNum reldx, mjtNum reldy, const MjvScene& scn, MjvCamera& cam) {
-  mjv_moveCamera(m.get(), action, reldx, reldy, scn.get(), cam.get());
+void mjv_moveCamera_wrapper(const MjModel& m, int action, mjtNum reldx, mjtNum reldy, MjvCamera& cam) {
+  mjv_moveCamera(m.get(), action, reldx, reldy, cam.get());
 }
 
 void mjv_moveModel_wrapper(const MjModel& m, int action, mjtNum reldx, mjtNum reldy, const NumberArray& roomup, MjvScene& scn) {
@@ -3868,6 +3924,19 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjVERTEX_ATTRIBUTE_USAGE_TANGENTS", mjVERTEX_ATTRIBUTE_USAGE_TANGENTS)
     .value("mjVERTEX_ATTRIBUTE_USAGE_UV", mjVERTEX_ATTRIBUTE_USAGE_UV)
     .value("mjVERTEX_ATTRIBUTE_USAGE_COLOR", mjVERTEX_ATTRIBUTE_USAGE_COLOR);
+  enum_<mjtActuator>("mjtActuator")
+    .value("mjACTUATOR_GENERAL", mjACTUATOR_GENERAL)
+    .value("mjACTUATOR_MOTOR", mjACTUATOR_MOTOR)
+    .value("mjACTUATOR_POSITION", mjACTUATOR_POSITION)
+    .value("mjACTUATOR_VELOCITY", mjACTUATOR_VELOCITY)
+    .value("mjACTUATOR_INTVELOCITY", mjACTUATOR_INTVELOCITY)
+    .value("mjACTUATOR_DAMPER", mjACTUATOR_DAMPER)
+    .value("mjACTUATOR_CYLINDER", mjACTUATOR_CYLINDER)
+    .value("mjACTUATOR_MUSCLE", mjACTUATOR_MUSCLE)
+    .value("mjACTUATOR_ADHESION", mjACTUATOR_ADHESION)
+    .value("mjACTUATOR_PID", mjACTUATOR_PID)
+    .value("mjACTUATOR_ORIENTATION", mjACTUATOR_ORIENTATION)
+    .value("mjACTUATOR_DCMOTOR", mjACTUATOR_DCMOTOR);
   enum_<mjtAlignFree>("mjtAlignFree")
     .value("mjALIGNFREE_FALSE", mjALIGNFREE_FALSE)
     .value("mjALIGNFREE_TRUE", mjALIGNFREE_TRUE)
@@ -3877,6 +3946,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjBIAS_AFFINE", mjBIAS_AFFINE)
     .value("mjBIAS_MUSCLE", mjBIAS_MUSCLE)
     .value("mjBIAS_DCMOTOR", mjBIAS_DCMOTOR)
+    .value("mjBIAS_SO3", mjBIAS_SO3)
     .value("mjBIAS_USER", mjBIAS_USER);
   enum_<mjtBuiltin>("mjtBuiltin")
     .value("mjBUILTIN_NONE", mjBUILTIN_NONE)
@@ -3934,6 +4004,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjCONDATA_POS", mjCONDATA_POS)
     .value("mjCONDATA_NORMAL", mjCONDATA_NORMAL)
     .value("mjCONDATA_TANGENT", mjCONDATA_TANGENT)
+    .value("mjCONDATA_LINVEL", mjCONDATA_LINVEL)
+    .value("mjCONDATA_ANGVEL", mjCONDATA_ANGVEL)
     .value("mjNCONDATA", mjNCONDATA);
   enum_<mjtCone>("mjtCone")
     .value("mjCONE_PYRAMIDAL", mjCONE_PYRAMIDAL)
@@ -3957,6 +4029,16 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjCNSTRSTATE_LINEARNEG", mjCNSTRSTATE_LINEARNEG)
     .value("mjCNSTRSTATE_LINEARPOS", mjCNSTRSTATE_LINEARPOS)
     .value("mjCNSTRSTATE_CONE", mjCNSTRSTATE_CONE);
+  enum_<mjtCtrlChart>("mjtCtrlChart")
+    .value("mjCHART_EXPMAP", mjCHART_EXPMAP)
+    .value("mjCHART_QUAT", mjCHART_QUAT);
+  enum_<mjtCtrlInput>("mjtCtrlInput")
+    .value("mjINPUT_POS", mjINPUT_POS)
+    .value("mjINPUT_VEL", mjINPUT_VEL)
+    .value("mjINPUT_FF", mjINPUT_FF)
+    .value("mjINPUT_VOLTAGE", mjINPUT_VOLTAGE)
+    .value("mjINPUT_NONE", mjINPUT_NONE)
+    .value("mjINPUT_PRESSURE", mjINPUT_PRESSURE);
   enum_<mjtDataType>("mjtDataType")
     .value("mjDATATYPE_REAL", mjDATATYPE_REAL)
     .value("mjDATATYPE_POSITIVE", mjDATATYPE_POSITIVE)
@@ -3994,7 +4076,12 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjDYN_FILTEREXACT", mjDYN_FILTEREXACT)
     .value("mjDYN_MUSCLE", mjDYN_MUSCLE)
     .value("mjDYN_DCMOTOR", mjDYN_DCMOTOR)
+    .value("mjDYN_PID", mjDYN_PID)
     .value("mjDYN_USER", mjDYN_USER);
+  enum_<mjtEmbed>("mjtEmbed")
+    .value("mjEMBED_FALSE", mjEMBED_FALSE)
+    .value("mjEMBED_TRUE", mjEMBED_TRUE)
+    .value("mjEMBED_AUTO", mjEMBED_AUTO);
   enum_<mjtEnableBit>("mjtEnableBit")
     .value("mjENBL_OVERRIDE", mjENBL_OVERRIDE)
     .value("mjENBL_ENERGY", mjENBL_ENERGY)
@@ -4002,6 +4089,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjENBL_INVDISCRETE", mjENBL_INVDISCRETE)
     .value("mjENBL_SLEEP", mjENBL_SLEEP)
     .value("mjENBL_DIAGEXACT", mjENBL_DIAGEXACT)
+    .value("mjENBL_IPC", mjENBL_IPC)
+    .value("mjENBL_SPECULATIVE", mjENBL_SPECULATIVE)
     .value("mjNENABLE", mjNENABLE);
   enum_<mjtEq>("mjtEq")
     .value("mjEQ_CONNECT", mjEQ_CONNECT)
@@ -4022,6 +4111,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjEVENT_RESIZE", mjEVENT_RESIZE)
     .value("mjEVENT_REDRAW", mjEVENT_REDRAW)
     .value("mjEVENT_FILESDROP", mjEVENT_FILESDROP);
+  enum_<mjtFlexSection>("mjtFlexSection")
+    .value("mjFLEXSECTION_CIRCLE", mjFLEXSECTION_CIRCLE)
+    .value("mjFLEXSECTION_BOX", mjFLEXSECTION_BOX);
   enum_<mjtFlexSelf>("mjtFlexSelf")
     .value("mjFLEXSELF_NONE", mjFLEXSELF_NONE)
     .value("mjFLEXSELF_NARROW", mjFLEXSELF_NARROW)
@@ -4052,11 +4144,17 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   enum_<mjtFramebuffer>("mjtFramebuffer")
     .value("mjFB_WINDOW", mjFB_WINDOW)
     .value("mjFB_OFFSCREEN", mjFB_OFFSCREEN);
+  enum_<mjtFricMix>("mjtFricMix")
+    .value("mjFRICMIX_MAX", mjFRICMIX_MAX)
+    .value("mjFRICMIX_GEOMETRIC", mjFRICMIX_GEOMETRIC)
+    .value("mjFRICMIX_MIN", mjFRICMIX_MIN);
   enum_<mjtGain>("mjtGain")
     .value("mjGAIN_FIXED", mjGAIN_FIXED)
     .value("mjGAIN_AFFINE", mjGAIN_AFFINE)
     .value("mjGAIN_MUSCLE", mjGAIN_MUSCLE)
     .value("mjGAIN_DCMOTOR", mjGAIN_DCMOTOR)
+    .value("mjGAIN_SO3", mjGAIN_SO3)
+    .value("mjGAIN_PID", mjGAIN_PID)
     .value("mjGAIN_USER", mjGAIN_USER);
   enum_<mjtGeom>("mjtGeom")
     .value("mjGEOM_PLANE", mjGEOM_PLANE)
@@ -4078,6 +4176,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjGEOM_SKIN", mjGEOM_SKIN)
     .value("mjGEOM_LABEL", mjGEOM_LABEL)
     .value("mjGEOM_TRIANGLE", mjGEOM_TRIANGLE)
+    .value("mjGEOM_DISC", mjGEOM_DISC)
     .value("mjGEOM_NONE", mjGEOM_NONE);
   enum_<mjtGeomInertia>("mjtGeomInertia")
     .value("mjINERTIA_VOLUME", mjINERTIA_VOLUME)
@@ -4099,7 +4198,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjINT_EULER", mjINT_EULER)
     .value("mjINT_RK4", mjINT_RK4)
     .value("mjINT_IMPLICIT", mjINT_IMPLICIT)
-    .value("mjINT_IMPLICITFAST", mjINT_IMPLICITFAST);
+    .value("mjINT_IMPLICITFAST", mjINT_IMPLICITFAST)
+    .value("mjINT_DISCRETE", mjINT_DISCRETE);
   enum_<mjtItem>("mjtItem")
     .value("mjITEM_END", mjITEM_END)
     .value("mjITEM_SECTION", mjITEM_SECTION)
@@ -4184,7 +4284,13 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjMESH_BUILTIN_SUPERSPHERE", mjMESH_BUILTIN_SUPERSPHERE)
     .value("mjMESH_BUILTIN_SUPERTORUS", mjMESH_BUILTIN_SUPERTORUS)
     .value("mjMESH_BUILTIN_WEDGE", mjMESH_BUILTIN_WEDGE)
-    .value("mjMESH_BUILTIN_PLATE", mjMESH_BUILTIN_PLATE);
+    .value("mjMESH_BUILTIN_PLATE", mjMESH_BUILTIN_PLATE)
+    .value("mjMESH_BUILTIN_GRID", mjMESH_BUILTIN_GRID)
+    .value("mjMESH_BUILTIN_BOX", mjMESH_BUILTIN_BOX)
+    .value("mjMESH_BUILTIN_CYLINDER", mjMESH_BUILTIN_CYLINDER)
+    .value("mjMESH_BUILTIN_ELLIPSOID", mjMESH_BUILTIN_ELLIPSOID)
+    .value("mjMESH_BUILTIN_SQUARE", mjMESH_BUILTIN_SQUARE)
+    .value("mjMESH_BUILTIN_DISC", mjMESH_BUILTIN_DISC);
   enum_<mjtMeshInertia>("mjtMeshInertia")
     .value("mjMESH_INERTIA_CONVEX", mjMESH_INERTIA_CONVEX)
     .value("mjMESH_INERTIA_EXACT", mjMESH_INERTIA_EXACT)
@@ -4198,7 +4304,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjMOUSE_MOVE_H", mjMOUSE_MOVE_H)
     .value("mjMOUSE_ZOOM", mjMOUSE_ZOOM)
     .value("mjMOUSE_MOVE_V_REL", mjMOUSE_MOVE_V_REL)
-    .value("mjMOUSE_MOVE_H_REL", mjMOUSE_MOVE_H_REL);
+    .value("mjMOUSE_MOVE_H_REL", mjMOUSE_MOVE_H_REL)
+    .value("mjMOUSE_TURN_V", mjMOUSE_TURN_V)
+    .value("mjMOUSE_TURN_H", mjMOUSE_TURN_H);
   enum_<mjtObj>("mjtObj")
     .value("mjOBJ_UNKNOWN", mjOBJ_UNKNOWN)
     .value("mjOBJ_BODY", mjOBJ_BODY)
@@ -4236,6 +4344,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjORIENTATION_XYAXES", mjORIENTATION_XYAXES)
     .value("mjORIENTATION_ZAXIS", mjORIENTATION_ZAXIS)
     .value("mjORIENTATION_EULER", mjORIENTATION_EULER);
+  enum_<mjtPassthrough>("mjtPassthrough")
+    .value("mjPASSTHROUGH_NONE", mjPASSTHROUGH_NONE)
+    .value("mjPASSTHROUGH_TEXTURES", mjPASSTHROUGH_TEXTURES);
   enum_<mjtPertBit>("mjtPertBit")
     .value("mjPERT_TRANSLATE", mjPERT_TRANSLATE)
     .value("mjPERT_ROTATE", mjPERT_ROTATE);
@@ -4246,7 +4357,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjPLUGIN_SDF", mjPLUGIN_SDF);
   enum_<mjtProjection>("mjtProjection")
     .value("mjPROJ_PERSPECTIVE", mjPROJ_PERSPECTIVE)
-    .value("mjPROJ_ORTHOGRAPHIC", mjPROJ_ORTHOGRAPHIC);
+    .value("mjPROJ_ORTHOGRAPHIC", mjPROJ_ORTHOGRAPHIC)
+    .value("mjPROJ_FISHEYE", mjPROJ_FISHEYE);
   enum_<mjtRayDataField>("mjtRayDataField")
     .value("mjRAYDATA_DIST", mjRAYDATA_DIST)
     .value("mjRAYDATA_DIR", mjRAYDATA_DIR)
@@ -4267,6 +4379,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjRND_SEGMENT", mjRND_SEGMENT)
     .value("mjRND_IDCOLOR", mjRND_IDCOLOR)
     .value("mjRND_CULL_FACE", mjRND_CULL_FACE)
+    .value("mjRND_POST_PROCESSING", mjRND_POST_PROCESSING)
     .value("mjNRNDFLAG", mjNRNDFLAG);
   enum_<mjtSDFType>("mjtSDFType")
     .value("mjSDFTYPE_SINGLE", mjSDFTYPE_SINGLE)
@@ -4279,6 +4392,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjSAMEFRAME_INERTIA", mjSAMEFRAME_INERTIA)
     .value("mjSAMEFRAME_BODYROT", mjSAMEFRAME_BODYROT)
     .value("mjSAMEFRAME_INERTIAROT", mjSAMEFRAME_INERTIAROT);
+  enum_<mjtScaling>("mjtScaling")
+    .value("mjSCALING_SIMILAR", mjSCALING_SIMILAR)
+    .value("mjSCALING_GEOMETRY", mjSCALING_GEOMETRY);
   enum_<mjtSection>("mjtSection")
     .value("mjSECT_CLOSED", mjSECT_CLOSED)
     .value("mjSECT_OPEN", mjSECT_OPEN)
@@ -4344,6 +4460,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjS_STATIC", mjS_STATIC)
     .value("mjS_ASLEEP", mjS_ASLEEP)
     .value("mjS_AWAKE", mjS_AWAKE);
+  enum_<mjtSolMix>("mjtSolMix")
+    .value("mjSOLMIX_AVERAGE", mjSOLMIX_AVERAGE)
+    .value("mjSOLMIX_SERIES", mjSOLMIX_SERIES);
   enum_<mjtSolver>("mjtSolver")
     .value("mjSOL_PGS", mjSOL_PGS)
     .value("mjSOL_CG", mjSOL_CG)
@@ -4368,6 +4487,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjSTATE_MOCAP_QUAT", mjSTATE_MOCAP_QUAT)
     .value("mjSTATE_USERDATA", mjSTATE_USERDATA)
     .value("mjSTATE_PLUGIN", mjSTATE_PLUGIN)
+    .value("mjSTATE_PLASTIC", mjSTATE_PLASTIC)
     .value("mjNSTATE", mjNSTATE)
     .value("mjSTATE_PHYSICS", mjSTATE_PHYSICS)
     .value("mjSTATE_FULLPHYSICS", mjSTATE_FULLPHYSICS)
@@ -4377,6 +4497,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjSTEREO_NONE", mjSTEREO_NONE)
     .value("mjSTEREO_QUADBUFFERED", mjSTEREO_QUADBUFFERED)
     .value("mjSTEREO_SIDEBYSIDE", mjSTEREO_SIDEBYSIDE);
+  enum_<mjtTendon>("mjtTendon")
+    .value("mjTENDON_FIXED", mjTENDON_FIXED)
+    .value("mjTENDON_SPATIAL", mjTENDON_SPATIAL);
   enum_<mjtTexture>("mjtTexture")
     .value("mjTEXTURE_2D", mjTEXTURE_2D)
     .value("mjTEXTURE_CUBE", mjTEXTURE_CUBE)
@@ -4417,6 +4540,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjTRN_TENDON", mjTRN_TENDON)
     .value("mjTRN_SITE", mjTRN_SITE)
     .value("mjTRN_BODY", mjTRN_BODY)
+    .value("mjTRN_SO3", mjTRN_SO3)
     .value("mjTRN_UNDEFINED", mjTRN_UNDEFINED);
   enum_<mjtVisFlag>("mjtVisFlag")
     .value("mjVIS_CONVEXHULL", mjVIS_CONVEXHULL)
@@ -4466,7 +4590,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjWRAP_PULLEY", mjWRAP_PULLEY)
     .value("mjWRAP_SITE", mjWRAP_SITE)
     .value("mjWRAP_SPHERE", mjWRAP_SPHERE)
-    .value("mjWRAP_CYLINDER", mjWRAP_CYLINDER);
+    .value("mjWRAP_CYLINDER", mjWRAP_CYLINDER)
+    .value("mjWRAP_SPOOL", mjWRAP_SPOOL);
 
   // Bindings for the MjModel accessor classes.
   #define X(type, prefix, var, dim0, dim1) .property(#var, &Accessor::get_##var, &Accessor::set_##var)
@@ -4484,39 +4609,43 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
 
   // Bindings for the MjData accessor classes.
   #define X(type, prefix, var, dim0, dim1) .property(#var, &Accessor::get_##var, &Accessor::set_##var)
+  #define XC(name) .property(#name, &Accessor::get_##name)
   #define X_ACCESSOR(NAME, Name, OBJTYPE, field, nfield)       \
     {                                                          \
       using Accessor = MjData##Name##Accessor;                 \
       emscripten::class_<Accessor>("MjData" #Name "Accessor")  \
           .property("id", &Accessor::id)                       \
           .property("name", &Accessor::name)                   \
-          MJDATA_##NAME;                                       \
+          MJDATA_##NAME                                        \
+          MJDATA_COMPUTED_##NAME;                              \
     }
     MJDATA_ACCESSORS
   #undef X
+  #undef XC
   #undef X_ACCESSOR
 
   emscripten::class_<MjContact>("MjContact")
     .constructor<>()
     .function("copy", &MjContact::copy, take_ownership())
-    .property("H", &MjContact::H)
-    .property("dim", &MjContact::dim, &MjContact::set_dim, reference())
-    .property("dist", &MjContact::dist, &MjContact::set_dist, reference())
-    .property("efc_address", &MjContact::efc_address, &MjContact::set_efc_address, reference())
+    .property("adhesion", &MjContact::adhesion, &MjContact::set_adhesion)
+    .property("dim", &MjContact::dim, &MjContact::set_dim)
+    .property("dist", &MjContact::dist, &MjContact::set_dist)
+    .property("efc_address", &MjContact::efc_address, &MjContact::set_efc_address)
     .property("elem", &MjContact::elem)
-    .property("exclude", &MjContact::exclude, &MjContact::set_exclude, reference())
+    .property("exclude", &MjContact::exclude, &MjContact::set_exclude)
     .property("flex", &MjContact::flex)
     .property("frame", &MjContact::frame)
     .property("friction", &MjContact::friction)
     .property("geom", &MjContact::geom)
-    .property("geom1", &MjContact::geom1, &MjContact::set_geom1, reference())
-    .property("geom2", &MjContact::geom2, &MjContact::set_geom2, reference())
-    .property("includemargin", &MjContact::includemargin, &MjContact::set_includemargin, reference())
-    .property("mu", &MjContact::mu, &MjContact::set_mu, reference())
+    .property("geom1", &MjContact::geom1, &MjContact::set_geom1)
+    .property("geom2", &MjContact::geom2, &MjContact::set_geom2)
+    .property("includemargin", &MjContact::includemargin, &MjContact::set_includemargin)
+    .property("mu", &MjContact::mu, &MjContact::set_mu)
     .property("pos", &MjContact::pos)
     .property("solimp", &MjContact::solimp)
     .property("solref", &MjContact::solref)
     .property("solreffriction", &MjContact::solreffriction)
+    .property("surfacevel", &MjContact::surfacevel)
     .property("vert", &MjContact::vert);
   emscripten::class_<MjData>("MjData")
     .constructor<MjModel *>()
@@ -4581,21 +4710,48 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("efc_state", &MjData::efc_state)
     .property("efc_type", &MjData::efc_type)
     .property("efc_vel", &MjData::efc_vel)
+    .property("efm_K_colind", &MjData::efm_K_colind)
+    .property("efm_K_rowadr", &MjData::efm_K_rowadr)
+    .property("efm_K_rownnz", &MjData::efm_K_rownnz)
+    .property("efm_K_val", &MjData::efm_K_val)
+    .property("efm_L", &MjData::efm_L)
+    .property("efm_active", &MjData::efm_active, &MjData::set_efm_active)
+    .property("efm_aid", &MjData::efm_aid)
+    .property("efm_ak", &MjData::efm_ak)
+    .property("efm_as", &MjData::efm_as)
+    .property("efm_c", &MjData::efm_c)
+    .property("efm_ca", &MjData::efm_ca)
+    .property("efm_ck", &MjData::efm_ck)
+    .property("efm_conK", &MjData::efm_conK)
+    .property("efm_con_ind", &MjData::efm_con_ind)
+    .property("efm_con_val", &MjData::efm_con_val)
+    .property("efm_diag", &MjData::efm_diag)
+    .property("efm_dofid", &MjData::efm_dofid)
+    .property("efm_fluid", &MjData::efm_fluid)
+    .property("efm_sdiag", &MjData::efm_sdiag)
+    .property("efm_tid", &MjData::efm_tid)
+    .property("efm_tk", &MjData::efm_tk)
+    .property("efm_ts", &MjData::efm_ts)
     .property("energy", &MjData::energy)
     .property("eq_active", &MjData::eq_active)
+    .property("flex_hessian_valid", &MjData::flex_hessian_valid)
     .property("flexedge_J", &MjData::flexedge_J)
+    .property("flexedge_hessian", &MjData::flexedge_hessian)
     .property("flexedge_length", &MjData::flexedge_length)
     .property("flexedge_velocity", &MjData::flexedge_velocity)
     .property("flexelem_aabb", &MjData::flexelem_aabb)
-    .property("flexvert_J", &MjData::flexvert_J)
-    .property("flexvert_length", &MjData::flexvert_length)
+    .property("flexelem_krot", &MjData::flexelem_krot)
+    .property("flexvert_conage", &MjData::flexvert_conage)
+    .property("flexvert_hessian", &MjData::flexvert_hessian)
+    .property("flexvert_lambda", &MjData::flexvert_lambda)
     .property("flexvert_xpos", &MjData::flexvert_xpos)
-    .property("flg_energypos", &MjData::flg_energypos, &MjData::set_flg_energypos, reference())
-    .property("flg_energyvel", &MjData::flg_energyvel, &MjData::set_flg_energyvel, reference())
-    .property("flg_rnepost", &MjData::flg_rnepost, &MjData::set_flg_rnepost, reference())
-    .property("flg_subtreevel", &MjData::flg_subtreevel, &MjData::set_flg_subtreevel, reference())
+    .property("flg_energypos", &MjData::flg_energypos, &MjData::set_flg_energypos)
+    .property("flg_energyvel", &MjData::flg_energyvel, &MjData::set_flg_energyvel)
+    .property("flg_rnepost", &MjData::flg_rnepost, &MjData::set_flg_rnepost)
+    .property("flg_subtreevel", &MjData::flg_subtreevel, &MjData::set_flg_subtreevel)
     .property("geom_xmat", &MjData::geom_xmat)
     .property("geom_xpos", &MjData::geom_xpos)
+    .property("geom_xquat", &MjData::geom_xquat)
     .property("history", &MjData::history)
     .property("iacc", &MjData::iacc)
     .property("iacc_smooth", &MjData::iacc_smooth)
@@ -4625,50 +4781,58 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("map_idof2dof", &MjData::map_idof2dof)
     .property("map_iefc2efc", &MjData::map_iefc2efc)
     .property("map_itree2tree", &MjData::map_itree2tree)
-    .property("maxuse_arena", &MjData::maxuse_arena, &MjData::set_maxuse_arena, reference())
-    .property("maxuse_con", &MjData::maxuse_con, &MjData::set_maxuse_con, reference())
-    .property("maxuse_efc", &MjData::maxuse_efc, &MjData::set_maxuse_efc, reference())
-    .property("maxuse_stack", &MjData::maxuse_stack, &MjData::set_maxuse_stack, reference())
+    .property("maxuse_arena", &MjData::maxuse_arena, &MjData::set_maxuse_arena)
+    .property("maxuse_con", &MjData::maxuse_con, &MjData::set_maxuse_con)
+    .property("maxuse_efc", &MjData::maxuse_efc, &MjData::set_maxuse_efc)
+    .property("maxuse_stack", &MjData::maxuse_stack, &MjData::set_maxuse_stack)
     .property("mocap_pos", &MjData::mocap_pos)
     .property("mocap_quat", &MjData::mocap_quat)
     .property("moment_colind", &MjData::moment_colind)
     .property("moment_rowadr", &MjData::moment_rowadr)
     .property("moment_rownnz", &MjData::moment_rownnz)
-    .property("nA", &MjData::nA, &MjData::set_nA, reference())
-    .property("nJ", &MjData::nJ, &MjData::set_nJ, reference())
-    .property("nY", &MjData::nY, &MjData::set_nY, reference())
-    .property("narena", &MjData::narena, &MjData::set_narena, reference())
-    .property("nbody_awake", &MjData::nbody_awake, &MjData::set_nbody_awake, reference())
-    .property("nbuffer", &MjData::nbuffer, &MjData::set_nbuffer, reference())
-    .property("ncon", &MjData::ncon, &MjData::set_ncon, reference())
-    .property("ne", &MjData::ne, &MjData::set_ne, reference())
-    .property("nefc", &MjData::nefc, &MjData::set_nefc, reference())
-    .property("nf", &MjData::nf, &MjData::set_nf, reference())
-    .property("nidof", &MjData::nidof, &MjData::set_nidof, reference())
-    .property("nisland", &MjData::nisland, &MjData::set_nisland, reference())
-    .property("nl", &MjData::nl, &MjData::set_nl, reference())
-    .property("nparent_awake", &MjData::nparent_awake, &MjData::set_nparent_awake, reference())
-    .property("nplugin", &MjData::nplugin, &MjData::set_nplugin, reference())
-    .property("ntree_awake", &MjData::ntree_awake, &MjData::set_ntree_awake, reference())
-    .property("nv_awake", &MjData::nv_awake, &MjData::set_nv_awake, reference())
-    .property("parena", &MjData::parena, &MjData::set_parena, reference())
+    .property("nA", &MjData::nA, &MjData::set_nA)
+    .property("nJ", &MjData::nJ, &MjData::set_nJ)
+    .property("nY", &MjData::nY, &MjData::set_nY)
+    .property("narena", &MjData::narena, &MjData::set_narena)
+    .property("nbody_awake", &MjData::nbody_awake, &MjData::set_nbody_awake)
+    .property("nbuffer", &MjData::nbuffer, &MjData::set_nbuffer)
+    .property("ncon", &MjData::ncon, &MjData::set_ncon)
+    .property("ne", &MjData::ne, &MjData::set_ne)
+    .property("nefc", &MjData::nefc, &MjData::set_nefc)
+    .property("nefmA", &MjData::nefmA, &MjData::set_nefmA)
+    .property("nefmK", &MjData::nefmK, &MjData::set_nefmK)
+    .property("nefmL", &MjData::nefmL, &MjData::set_nefmL)
+    .property("nefmT", &MjData::nefmT, &MjData::set_nefmT)
+    .property("nefmcon", &MjData::nefmcon, &MjData::set_nefmcon)
+    .property("nefmconK", &MjData::nefmconK, &MjData::set_nefmconK)
+    .property("nefmdof", &MjData::nefmdof, &MjData::set_nefmdof)
+    .property("nf", &MjData::nf, &MjData::set_nf)
+    .property("nidof", &MjData::nidof, &MjData::set_nidof)
+    .property("nisland", &MjData::nisland, &MjData::set_nisland)
+    .property("nl", &MjData::nl, &MjData::set_nl)
+    .property("nparent_awake", &MjData::nparent_awake, &MjData::set_nparent_awake)
+    .property("nplugin", &MjData::nplugin, &MjData::set_nplugin)
+    .property("ntree_awake", &MjData::ntree_awake, &MjData::set_ntree_awake)
+    .property("nv_awake", &MjData::nv_awake, &MjData::set_nv_awake)
+    .property("parena", &MjData::parena, &MjData::set_parena)
     .property("parent_awake_ind", &MjData::parent_awake_ind)
-    .property("pbase", &MjData::pbase, &MjData::set_pbase, reference())
+    .property("pbase", &MjData::pbase, &MjData::set_pbase)
+    .property("plastic", &MjData::plastic)
     .property("plugin", &MjData::plugin)
     .property("plugin_data", &MjData::plugin_data)
     .property("plugin_state", &MjData::plugin_state)
-    .property("pstack", &MjData::pstack, &MjData::set_pstack, reference())
+    .property("pstack", &MjData::pstack, &MjData::set_pstack)
     .property("qDeriv", &MjData::qDeriv)
     .property("qH", &MjData::qH)
     .property("qHDiagInv", &MjData::qHDiagInv)
     .property("qLD", &MjData::qLD)
     .property("qLDiagInv", &MjData::qLDiagInv)
     .property("qLU", &MjData::qLU)
-    .property("qM", &MjData::qM)
     .property("qacc", &MjData::qacc)
     .property("qacc_smooth", &MjData::qacc_smooth)
     .property("qacc_warmstart", &MjData::qacc_warmstart)
     .property("qfrc_actuator", &MjData::qfrc_actuator)
+    .property("qfrc_adhesion", &MjData::qfrc_adhesion)
     .property("qfrc_applied", &MjData::qfrc_applied)
     .property("qfrc_bias", &MjData::qfrc_bias)
     .property("qfrc_constraint", &MjData::qfrc_constraint)
@@ -4682,9 +4846,10 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("qpos", &MjData::qpos)
     .property("qvel", &MjData::qvel)
     .property("sensordata", &MjData::sensordata)
-    .property("signature", &MjData::signature, &MjData::set_signature, reference())
+    .property("signature", &MjData::signature, &MjData::set_signature)
     .property("site_xmat", &MjData::site_xmat)
     .property("site_xpos", &MjData::site_xpos)
+    .property("site_xquat", &MjData::site_xquat)
     .property("solver", &MjData::solver, reference())
     .property("solver_fwdinv", &MjData::solver_fwdinv)
     .property("solver_niter", &MjData::solver_niter)
@@ -4698,9 +4863,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("ten_wrapadr", &MjData::ten_wrapadr)
     .property("ten_wrapnum", &MjData::ten_wrapnum)
     .property("tendon_efcadr", &MjData::tendon_efcadr)
-    .property("threadlock", &MjData::threadlock, &MjData::set_threadlock, reference())
-    .property("threadpool", &MjData::threadpool, &MjData::set_threadpool, reference())
-    .property("time", &MjData::time, &MjData::set_time, reference())
+    .property("threadlock", &MjData::threadlock, &MjData::set_threadlock)
+    .property("threadpool", &MjData::threadpool, &MjData::set_threadpool)
+    .property("time", &MjData::time, &MjData::set_time)
     .property("timer", &MjData::timer, reference())
     .property("tree_asleep", &MjData::tree_asleep)
     .property("tree_awake", &MjData::tree_awake)
@@ -4714,39 +4879,40 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("xfrc_applied", &MjData::xfrc_applied)
     .property("ximat", &MjData::ximat)
     .property("xipos", &MjData::xipos)
+    .property("xiquat", &MjData::xiquat)
     .property("xmat", &MjData::xmat)
     .property("xpos", &MjData::xpos)
     .property("xquat", &MjData::xquat);
   emscripten::class_<MjLROpt>("MjLROpt")
     .constructor<>()
     .function("copy", &MjLROpt::copy, take_ownership())
-    .property("accel", &MjLROpt::accel, &MjLROpt::set_accel, reference())
-    .property("interval", &MjLROpt::interval, &MjLROpt::set_interval, reference())
-    .property("inttotal", &MjLROpt::inttotal, &MjLROpt::set_inttotal, reference())
-    .property("maxforce", &MjLROpt::maxforce, &MjLROpt::set_maxforce, reference())
-    .property("mode", &MjLROpt::mode, &MjLROpt::set_mode, reference())
-    .property("timeconst", &MjLROpt::timeconst, &MjLROpt::set_timeconst, reference())
-    .property("timestep", &MjLROpt::timestep, &MjLROpt::set_timestep, reference())
-    .property("tolrange", &MjLROpt::tolrange, &MjLROpt::set_tolrange, reference())
-    .property("useexisting", &MjLROpt::useexisting, &MjLROpt::set_useexisting, reference())
-    .property("uselimit", &MjLROpt::uselimit, &MjLROpt::set_uselimit, reference());
+    .property("accel", &MjLROpt::accel, &MjLROpt::set_accel)
+    .property("interval", &MjLROpt::interval, &MjLROpt::set_interval)
+    .property("inttotal", &MjLROpt::inttotal, &MjLROpt::set_inttotal)
+    .property("maxforce", &MjLROpt::maxforce, &MjLROpt::set_maxforce)
+    .property("mode", &MjLROpt::mode, &MjLROpt::set_mode)
+    .property("timeconst", &MjLROpt::timeconst, &MjLROpt::set_timeconst)
+    .property("timestep", &MjLROpt::timestep, &MjLROpt::set_timestep)
+    .property("tolrange", &MjLROpt::tolrange, &MjLROpt::set_tolrange)
+    .property("useexisting", &MjLROpt::useexisting, &MjLROpt::set_useexisting)
+    .property("uselimit", &MjLROpt::uselimit, &MjLROpt::set_uselimit);
   emscripten::class_<MjLogConfig>("MjLogConfig")
     .constructor<>()
     .function("copy", &MjLogConfig::copy, take_ownership())
     .property("logfile", &MjLogConfig::logfile)
-    .property("logto_console", &MjLogConfig::logto_console, &MjLogConfig::set_logto_console, reference())
-    .property("logto_file", &MjLogConfig::logto_file, &MjLogConfig::set_logto_file, reference())
-    .property("topics", &MjLogConfig::topics, &MjLogConfig::set_topics, reference());
+    .property("logto_console", &MjLogConfig::logto_console, &MjLogConfig::set_logto_console)
+    .property("logto_file", &MjLogConfig::logto_file, &MjLogConfig::set_logto_file)
+    .property("topics", &MjLogConfig::topics, &MjLogConfig::set_topics);
   emscripten::class_<MjLogMessage>("MjLogMessage")
     .constructor<>()
     .property("body", &MjLogMessage::body, reference())
     .property("file", &MjLogMessage::file, reference())
     .property("func", &MjLogMessage::func, reference())
-    .property("level", &MjLogMessage::level, &MjLogMessage::set_level, reference())
-    .property("line", &MjLogMessage::line, &MjLogMessage::set_line, reference())
+    .property("level", &MjLogMessage::level, &MjLogMessage::set_level)
+    .property("line", &MjLogMessage::line, &MjLogMessage::set_line)
     .property("subject", &MjLogMessage::subject)
-    .property("timestamp", &MjLogMessage::timestamp, &MjLogMessage::set_timestamp, reference())
-    .property("topic", &MjLogMessage::topic, &MjLogMessage::set_topic, reference());
+    .property("timestamp", &MjLogMessage::timestamp, &MjLogMessage::set_timestamp)
+    .property("topic", &MjLogMessage::topic, &MjLogMessage::set_topic);
   emscripten::class_<MjModel>("MjModel")
     // mj_loadXML is deprecated and will be removed in a future release
     .class_function("mj_loadXML", emscripten::select_overload<std::unique_ptr<MjModel>(std::string)>(&mj_loadXML_wrapper_1))
@@ -4784,8 +4950,11 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("actuator_biasprm", &MjModel::actuator_biasprm)
     .property("actuator_biastype", &MjModel::actuator_biastype)
     .property("actuator_cranklength", &MjModel::actuator_cranklength)
+    .property("actuator_ctrladr", &MjModel::actuator_ctrladr)
     .property("actuator_ctrllimited", &MjModel::actuator_ctrllimited)
+    .property("actuator_ctrlnum", &MjModel::actuator_ctrlnum)
     .property("actuator_ctrlrange", &MjModel::actuator_ctrlrange)
+    .property("actuator_ctrlspec", &MjModel::actuator_ctrlspec)
     .property("actuator_damping", &MjModel::actuator_damping)
     .property("actuator_dampingpoly", &MjModel::actuator_dampingpoly)
     .property("actuator_delay", &MjModel::actuator_delay)
@@ -4801,6 +4970,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("actuator_historyadr", &MjModel::actuator_historyadr)
     .property("actuator_length0", &MjModel::actuator_length0)
     .property("actuator_lengthrange", &MjModel::actuator_lengthrange)
+    .property("actuator_outadr", &MjModel::actuator_outadr)
+    .property("actuator_outnum", &MjModel::actuator_outnum)
     .property("actuator_plugin", &MjModel::actuator_plugin)
     .property("actuator_trnid", &MjModel::actuator_trnid)
     .property("actuator_trntype", &MjModel::actuator_trntype)
@@ -4840,6 +5011,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("bvh_depth", &MjModel::bvh_depth)
     .property("bvh_nodeid", &MjModel::bvh_nodeid)
     .property("cam_bodyid", &MjModel::cam_bodyid)
+    .property("cam_distortion", &MjModel::cam_distortion)
     .property("cam_fovy", &MjModel::cam_fovy)
     .property("cam_intrinsic", &MjModel::cam_intrinsic)
     .property("cam_ipd", &MjModel::cam_ipd)
@@ -4870,6 +5042,12 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("dof_solimp", &MjModel::dof_solimp)
     .property("dof_solref", &MjModel::dof_solref)
     .property("dof_treeid", &MjModel::dof_treeid)
+    .property("efm0_L", &MjModel::efm0_L)
+    .property("efm0_L_colind", &MjModel::efm0_L_colind)
+    .property("efm0_L_rowadr", &MjModel::efm0_L_rowadr)
+    .property("efm0_L_rownnz", &MjModel::efm0_L_rownnz)
+    .property("efm0_dofid", &MjModel::efm0_dofid)
+    .property("efmC_perm", &MjModel::efmC_perm)
     .property("eq_active0", &MjModel::eq_active0)
     .property("eq_data", &MjModel::eq_data)
     .property("eq_obj1id", &MjModel::eq_obj1id)
@@ -4884,6 +5062,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_bendingadr", &MjModel::flex_bendingadr)
     .property("flex_bvhadr", &MjModel::flex_bvhadr)
     .property("flex_bvhnum", &MjModel::flex_bvhnum)
+    .property("flex_celladr", &MjModel::flex_celladr)
+    .property("flex_cellempty", &MjModel::flex_cellempty)
     .property("flex_cellnum", &MjModel::flex_cellnum)
     .property("flex_centered", &MjModel::flex_centered)
     .property("flex_conaffinity", &MjModel::flex_conaffinity)
@@ -4906,14 +5086,10 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_elemlayer", &MjModel::flex_elemlayer)
     .property("flex_elemnum", &MjModel::flex_elemnum)
     .property("flex_elemtexcoord", &MjModel::flex_elemtexcoord)
-    .property("flex_evpair", &MjModel::flex_evpair)
-    .property("flex_evpairadr", &MjModel::flex_evpairadr)
-    .property("flex_evpairnum", &MjModel::flex_evpairnum)
     .property("flex_flatskin", &MjModel::flex_flatskin)
     .property("flex_friction", &MjModel::flex_friction)
     .property("flex_gap", &MjModel::flex_gap)
     .property("flex_group", &MjModel::flex_group)
-    .property("flex_internal", &MjModel::flex_internal)
     .property("flex_interp", &MjModel::flex_interp)
     .property("flex_margin", &MjModel::flex_margin)
     .property("flex_matid", &MjModel::flex_matid)
@@ -4923,6 +5099,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_nodebodyid", &MjModel::flex_nodebodyid)
     .property("flex_nodenum", &MjModel::flex_nodenum)
     .property("flex_passive", &MjModel::flex_passive)
+    .property("flex_plasticadr", &MjModel::flex_plasticadr)
+    .property("flex_plasticmode", &MjModel::flex_plasticmode)
     .property("flex_priority", &MjModel::flex_priority)
     .property("flex_radius", &MjModel::flex_radius)
     .property("flex_rgba", &MjModel::flex_rgba)
@@ -4933,7 +5111,6 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_shellnum", &MjModel::flex_shellnum)
     .property("flex_size", &MjModel::flex_size)
     .property("flex_solimp", &MjModel::flex_solimp)
-    .property("flex_solmix", &MjModel::flex_solmix)
     .property("flex_solref", &MjModel::flex_solref)
     .property("flex_stiffness", &MjModel::flex_stiffness)
     .property("flex_stiffnessadr", &MjModel::flex_stiffnessadr)
@@ -4943,22 +5120,22 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_vert0", &MjModel::flex_vert0)
     .property("flex_vertadr", &MjModel::flex_vertadr)
     .property("flex_vertbodyid", &MjModel::flex_vertbodyid)
-    .property("flex_vertedge", &MjModel::flex_vertedge)
-    .property("flex_vertedgeadr", &MjModel::flex_vertedgeadr)
-    .property("flex_vertedgenum", &MjModel::flex_vertedgenum)
-    .property("flex_vertmetric", &MjModel::flex_vertmetric)
+    .property("flex_vertcell", &MjModel::flex_vertcell)
     .property("flex_vertnum", &MjModel::flex_vertnum)
+    .property("flex_yield", &MjModel::flex_yield)
     .property("flexedge_J_colind", &MjModel::flexedge_J_colind)
     .property("flexedge_J_rowadr", &MjModel::flexedge_J_rowadr)
     .property("flexedge_J_rownnz", &MjModel::flexedge_J_rownnz)
     .property("flexedge_invweight0", &MjModel::flexedge_invweight0)
     .property("flexedge_length0", &MjModel::flexedge_length0)
     .property("flexedge_rigid", &MjModel::flexedge_rigid)
-    .property("flexvert_J_colind", &MjModel::flexvert_J_colind)
-    .property("flexvert_J_rowadr", &MjModel::flexvert_J_rowadr)
-    .property("flexvert_J_rownnz", &MjModel::flexvert_J_rownnz)
+    .property("flg_adhesion", &MjModel::flg_adhesion, &MjModel::set_flg_adhesion)
+    .property("flg_gravcomp", &MjModel::flg_gravcomp, &MjModel::set_flg_gravcomp)
+    .property("flg_surfacevel", &MjModel::flg_surfacevel, &MjModel::set_flg_surfacevel)
     .property("geom_aabb", &MjModel::geom_aabb)
+    .property("geom_adhesion", &MjModel::geom_adhesion)
     .property("geom_bodyid", &MjModel::geom_bodyid)
+    .property("geom_castshadow", &MjModel::geom_castshadow)
     .property("geom_conaffinity", &MjModel::geom_conaffinity)
     .property("geom_condim", &MjModel::geom_condim)
     .property("geom_contype", &MjModel::geom_contype)
@@ -4978,8 +5155,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("geom_sameframe", &MjModel::geom_sameframe)
     .property("geom_size", &MjModel::geom_size)
     .property("geom_solimp", &MjModel::geom_solimp)
-    .property("geom_solmix", &MjModel::geom_solmix)
     .property("geom_solref", &MjModel::geom_solref)
+    .property("geom_surfacevel", &MjModel::geom_surfacevel)
     .property("geom_type", &MjModel::geom_type)
     .property("geom_user", &MjModel::geom_user)
     .property("hfield_adr", &MjModel::hfield_adr)
@@ -4998,11 +5175,13 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("jnt_group", &MjModel::jnt_group)
     .property("jnt_limited", &MjModel::jnt_limited)
     .property("jnt_margin", &MjModel::jnt_margin)
+    .property("jnt_plasticadr", &MjModel::jnt_plasticadr)
     .property("jnt_pos", &MjModel::jnt_pos)
     .property("jnt_qposadr", &MjModel::jnt_qposadr)
     .property("jnt_range", &MjModel::jnt_range)
     .property("jnt_solimp", &MjModel::jnt_solimp)
     .property("jnt_solref", &MjModel::jnt_solref)
+    .property("jnt_springyield", &MjModel::jnt_springyield)
     .property("jnt_stiffness", &MjModel::jnt_stiffness)
     .property("jnt_stiffnesspoly", &MjModel::jnt_stiffnesspoly)
     .property("jnt_type", &MjModel::jnt_type)
@@ -5011,6 +5190,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("key_ctrl", &MjModel::key_ctrl)
     .property("key_mpos", &MjModel::key_mpos)
     .property("key_mquat", &MjModel::key_mquat)
+    .property("key_plastic", &MjModel::key_plastic)
     .property("key_qpos", &MjModel::key_qpos)
     .property("key_qvel", &MjModel::key_qvel)
     .property("key_time", &MjModel::key_time)
@@ -5031,6 +5211,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("light_pos0", &MjModel::light_pos0)
     .property("light_poscom0", &MjModel::light_poscom0)
     .property("light_range", &MjModel::light_range)
+    .property("light_softness", &MjModel::light_softness)
     .property("light_specular", &MjModel::light_specular)
     .property("light_targetbodyid", &MjModel::light_targetbodyid)
     .property("light_texid", &MjModel::light_texid)
@@ -5050,6 +5231,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("mat_texuniform", &MjModel::mat_texuniform)
     .property("mesh_bvhadr", &MjModel::mesh_bvhadr)
     .property("mesh_bvhnum", &MjModel::mesh_bvhnum)
+    .property("mesh_extrema", &MjModel::mesh_extrema)
     .property("mesh_face", &MjModel::mesh_face)
     .property("mesh_faceadr", &MjModel::mesh_faceadr)
     .property("mesh_facenormal", &MjModel::mesh_facenormal)
@@ -5081,15 +5263,15 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("mesh_vert", &MjModel::mesh_vert)
     .property("mesh_vertadr", &MjModel::mesh_vertadr)
     .property("mesh_vertnum", &MjModel::mesh_vertnum)
-    .property("nB", &MjModel::nB, &MjModel::set_nB, reference())
-    .property("nC", &MjModel::nC, &MjModel::set_nC, reference())
-    .property("nD", &MjModel::nD, &MjModel::set_nD, reference())
-    .property("nJfe", &MjModel::nJfe, &MjModel::set_nJfe, reference())
-    .property("nJfv", &MjModel::nJfv, &MjModel::set_nJfv, reference())
-    .property("nJmom", &MjModel::nJmom, &MjModel::set_nJmom, reference())
-    .property("nJten", &MjModel::nJten, &MjModel::set_nJten, reference())
-    .property("nM", &MjModel::nM, &MjModel::set_nM, reference())
-    .property("na", &MjModel::na, &MjModel::set_na, reference())
+    .property("nB", &MjModel::nB, &MjModel::set_nB)
+    .property("nC", &MjModel::nC, &MjModel::set_nC)
+    .property("nD", &MjModel::nD, &MjModel::set_nD)
+    .property("nJfe", &MjModel::nJfe, &MjModel::set_nJfe)
+    .property("nJmom", &MjModel::nJmom, &MjModel::set_nJmom)
+    .property("nJten", &MjModel::nJten, &MjModel::set_nJten)
+    .property("nM", &MjModel::nM, &MjModel::set_nM)
+    .property("na", &MjModel::na, &MjModel::set_na)
+    .property("nactuator", &MjModel::nactuator, &MjModel::set_nactuator)
     .property("name_actuatoradr", &MjModel::name_actuatoradr)
     .property("name_bodyadr", &MjModel::name_bodyadr)
     .property("name_camadr", &MjModel::name_camadr)
@@ -5115,97 +5297,105 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("name_tupleadr", &MjModel::name_tupleadr)
     .property("names", &MjModel::names)
     .property("names_map", &MjModel::names_map)
-    .property("narena", &MjModel::narena, &MjModel::set_narena, reference())
-    .property("nbody", &MjModel::nbody, &MjModel::set_nbody, reference())
-    .property("nbuffer", &MjModel::nbuffer, &MjModel::set_nbuffer, reference())
-    .property("nbvh", &MjModel::nbvh, &MjModel::set_nbvh, reference())
-    .property("nbvhdynamic", &MjModel::nbvhdynamic, &MjModel::set_nbvhdynamic, reference())
-    .property("nbvhstatic", &MjModel::nbvhstatic, &MjModel::set_nbvhstatic, reference())
-    .property("ncam", &MjModel::ncam, &MjModel::set_ncam, reference())
-    .property("nconmax", &MjModel::nconmax, &MjModel::set_nconmax, reference())
-    .property("nemax", &MjModel::nemax, &MjModel::set_nemax, reference())
-    .property("neq", &MjModel::neq, &MjModel::set_neq, reference())
-    .property("nexclude", &MjModel::nexclude, &MjModel::set_nexclude, reference())
-    .property("nflex", &MjModel::nflex, &MjModel::set_nflex, reference())
-    .property("nflexbending", &MjModel::nflexbending, &MjModel::set_nflexbending, reference())
-    .property("nflexedge", &MjModel::nflexedge, &MjModel::set_nflexedge, reference())
-    .property("nflexelem", &MjModel::nflexelem, &MjModel::set_nflexelem, reference())
-    .property("nflexelemdata", &MjModel::nflexelemdata, &MjModel::set_nflexelemdata, reference())
-    .property("nflexelemedge", &MjModel::nflexelemedge, &MjModel::set_nflexelemedge, reference())
-    .property("nflexevpair", &MjModel::nflexevpair, &MjModel::set_nflexevpair, reference())
-    .property("nflexnode", &MjModel::nflexnode, &MjModel::set_nflexnode, reference())
-    .property("nflexshelldata", &MjModel::nflexshelldata, &MjModel::set_nflexshelldata, reference())
-    .property("nflexstiffness", &MjModel::nflexstiffness, &MjModel::set_nflexstiffness, reference())
-    .property("nflextexcoord", &MjModel::nflextexcoord, &MjModel::set_nflextexcoord, reference())
-    .property("nflexvert", &MjModel::nflexvert, &MjModel::set_nflexvert, reference())
-    .property("ngeom", &MjModel::ngeom, &MjModel::set_ngeom, reference())
-    .property("ngravcomp", &MjModel::ngravcomp, &MjModel::set_ngravcomp, reference())
-    .property("nhfield", &MjModel::nhfield, &MjModel::set_nhfield, reference())
-    .property("nhfielddata", &MjModel::nhfielddata, &MjModel::set_nhfielddata, reference())
-    .property("nhistory", &MjModel::nhistory, &MjModel::set_nhistory, reference())
-    .property("njmax", &MjModel::njmax, &MjModel::set_njmax, reference())
-    .property("njnt", &MjModel::njnt, &MjModel::set_njnt, reference())
-    .property("nkey", &MjModel::nkey, &MjModel::set_nkey, reference())
-    .property("nlight", &MjModel::nlight, &MjModel::set_nlight, reference())
-    .property("nmat", &MjModel::nmat, &MjModel::set_nmat, reference())
-    .property("nmesh", &MjModel::nmesh, &MjModel::set_nmesh, reference())
-    .property("nmeshface", &MjModel::nmeshface, &MjModel::set_nmeshface, reference())
-    .property("nmeshgraph", &MjModel::nmeshgraph, &MjModel::set_nmeshgraph, reference())
-    .property("nmeshnormal", &MjModel::nmeshnormal, &MjModel::set_nmeshnormal, reference())
-    .property("nmeshpoly", &MjModel::nmeshpoly, &MjModel::set_nmeshpoly, reference())
-    .property("nmeshpolymap", &MjModel::nmeshpolymap, &MjModel::set_nmeshpolymap, reference())
-    .property("nmeshpolyvert", &MjModel::nmeshpolyvert, &MjModel::set_nmeshpolyvert, reference())
-    .property("nmeshtexcoord", &MjModel::nmeshtexcoord, &MjModel::set_nmeshtexcoord, reference())
-    .property("nmeshvert", &MjModel::nmeshvert, &MjModel::set_nmeshvert, reference())
-    .property("nmocap", &MjModel::nmocap, &MjModel::set_nmocap, reference())
-    .property("nnames", &MjModel::nnames, &MjModel::set_nnames, reference())
-    .property("nnames_map", &MjModel::nnames_map, &MjModel::set_nnames_map, reference())
-    .property("nnumeric", &MjModel::nnumeric, &MjModel::set_nnumeric, reference())
-    .property("nnumericdata", &MjModel::nnumericdata, &MjModel::set_nnumericdata, reference())
-    .property("noct", &MjModel::noct, &MjModel::set_noct, reference())
-    .property("npair", &MjModel::npair, &MjModel::set_npair, reference())
-    .property("npaths", &MjModel::npaths, &MjModel::set_npaths, reference())
-    .property("nplugin", &MjModel::nplugin, &MjModel::set_nplugin, reference())
-    .property("npluginattr", &MjModel::npluginattr, &MjModel::set_npluginattr, reference())
-    .property("npluginstate", &MjModel::npluginstate, &MjModel::set_npluginstate, reference())
-    .property("nq", &MjModel::nq, &MjModel::set_nq, reference())
-    .property("nsensor", &MjModel::nsensor, &MjModel::set_nsensor, reference())
-    .property("nsensordata", &MjModel::nsensordata, &MjModel::set_nsensordata, reference())
-    .property("nsite", &MjModel::nsite, &MjModel::set_nsite, reference())
-    .property("nskin", &MjModel::nskin, &MjModel::set_nskin, reference())
-    .property("nskinbone", &MjModel::nskinbone, &MjModel::set_nskinbone, reference())
-    .property("nskinbonevert", &MjModel::nskinbonevert, &MjModel::set_nskinbonevert, reference())
-    .property("nskinface", &MjModel::nskinface, &MjModel::set_nskinface, reference())
-    .property("nskintexvert", &MjModel::nskintexvert, &MjModel::set_nskintexvert, reference())
-    .property("nskinvert", &MjModel::nskinvert, &MjModel::set_nskinvert, reference())
-    .property("ntendon", &MjModel::ntendon, &MjModel::set_ntendon, reference())
-    .property("ntex", &MjModel::ntex, &MjModel::set_ntex, reference())
-    .property("ntexdata", &MjModel::ntexdata, &MjModel::set_ntexdata, reference())
-    .property("ntext", &MjModel::ntext, &MjModel::set_ntext, reference())
-    .property("ntextdata", &MjModel::ntextdata, &MjModel::set_ntextdata, reference())
-    .property("ntree", &MjModel::ntree, &MjModel::set_ntree, reference())
-    .property("ntuple", &MjModel::ntuple, &MjModel::set_ntuple, reference())
-    .property("ntupledata", &MjModel::ntupledata, &MjModel::set_ntupledata, reference())
-    .property("nu", &MjModel::nu, &MjModel::set_nu, reference())
+    .property("narena", &MjModel::narena, &MjModel::set_narena)
+    .property("nbody", &MjModel::nbody, &MjModel::set_nbody)
+    .property("nbuffer", &MjModel::nbuffer, &MjModel::set_nbuffer)
+    .property("nbvh", &MjModel::nbvh, &MjModel::set_nbvh)
+    .property("nbvhdynamic", &MjModel::nbvhdynamic, &MjModel::set_nbvhdynamic)
+    .property("nbvhstatic", &MjModel::nbvhstatic, &MjModel::set_nbvhstatic)
+    .property("ncam", &MjModel::ncam, &MjModel::set_ncam)
+    .property("nconmax", &MjModel::nconmax, &MjModel::set_nconmax)
+    .property("nefm0L", &MjModel::nefm0L, &MjModel::set_nefm0L)
+    .property("nefm0dof", &MjModel::nefm0dof, &MjModel::set_nefm0dof)
+    .property("nefmCvert", &MjModel::nefmCvert, &MjModel::set_nefmCvert)
+    .property("nemax", &MjModel::nemax, &MjModel::set_nemax)
+    .property("neq", &MjModel::neq, &MjModel::set_neq)
+    .property("nexclude", &MjModel::nexclude, &MjModel::set_nexclude)
+    .property("nflex", &MjModel::nflex, &MjModel::set_nflex)
+    .property("nflexbending", &MjModel::nflexbending, &MjModel::set_nflexbending)
+    .property("nflexcell", &MjModel::nflexcell, &MjModel::set_nflexcell)
+    .property("nflexedge", &MjModel::nflexedge, &MjModel::set_nflexedge)
+    .property("nflexelem", &MjModel::nflexelem, &MjModel::set_nflexelem)
+    .property("nflexelemdata", &MjModel::nflexelemdata, &MjModel::set_nflexelemdata)
+    .property("nflexelemedge", &MjModel::nflexelemedge, &MjModel::set_nflexelemedge)
+    .property("nflexnode", &MjModel::nflexnode, &MjModel::set_nflexnode)
+    .property("nflexshelldata", &MjModel::nflexshelldata, &MjModel::set_nflexshelldata)
+    .property("nflexstiffness", &MjModel::nflexstiffness, &MjModel::set_nflexstiffness)
+    .property("nflextexcoord", &MjModel::nflextexcoord, &MjModel::set_nflextexcoord)
+    .property("nflexvert", &MjModel::nflexvert, &MjModel::set_nflexvert)
+    .property("ngeom", &MjModel::ngeom, &MjModel::set_ngeom)
+    .property("ngravcomp", &MjModel::ngravcomp, &MjModel::set_ngravcomp)
+    .property("nhfield", &MjModel::nhfield, &MjModel::set_nhfield)
+    .property("nhfielddata", &MjModel::nhfielddata, &MjModel::set_nhfielddata)
+    .property("nhistory", &MjModel::nhistory, &MjModel::set_nhistory)
+    .property("njmax", &MjModel::njmax, &MjModel::set_njmax)
+    .property("njnt", &MjModel::njnt, &MjModel::set_njnt)
+    .property("nkey", &MjModel::nkey, &MjModel::set_nkey)
+    .property("nlight", &MjModel::nlight, &MjModel::set_nlight)
+    .property("nmat", &MjModel::nmat, &MjModel::set_nmat)
+    .property("nmesh", &MjModel::nmesh, &MjModel::set_nmesh)
+    .property("nmeshdegmax", &MjModel::nmeshdegmax, &MjModel::set_nmeshdegmax)
+    .property("nmeshface", &MjModel::nmeshface, &MjModel::set_nmeshface)
+    .property("nmeshgraph", &MjModel::nmeshgraph, &MjModel::set_nmeshgraph)
+    .property("nmeshnormal", &MjModel::nmeshnormal, &MjModel::set_nmeshnormal)
+    .property("nmeshpoly", &MjModel::nmeshpoly, &MjModel::set_nmeshpoly)
+    .property("nmeshpolymap", &MjModel::nmeshpolymap, &MjModel::set_nmeshpolymap)
+    .property("nmeshpolyvert", &MjModel::nmeshpolyvert, &MjModel::set_nmeshpolyvert)
+    .property("nmeshtexcoord", &MjModel::nmeshtexcoord, &MjModel::set_nmeshtexcoord)
+    .property("nmeshvert", &MjModel::nmeshvert, &MjModel::set_nmeshvert)
+    .property("nmocap", &MjModel::nmocap, &MjModel::set_nmocap)
+    .property("nnames", &MjModel::nnames, &MjModel::set_nnames)
+    .property("nnames_map", &MjModel::nnames_map, &MjModel::set_nnames_map)
+    .property("nnumeric", &MjModel::nnumeric, &MjModel::set_nnumeric)
+    .property("nnumericdata", &MjModel::nnumericdata, &MjModel::set_nnumericdata)
+    .property("noct", &MjModel::noct, &MjModel::set_noct)
+    .property("nout", &MjModel::nout, &MjModel::set_nout)
+    .property("npair", &MjModel::npair, &MjModel::set_npair)
+    .property("npaths", &MjModel::npaths, &MjModel::set_npaths)
+    .property("nplastic", &MjModel::nplastic, &MjModel::set_nplastic)
+    .property("nplugin", &MjModel::nplugin, &MjModel::set_nplugin)
+    .property("npluginattr", &MjModel::npluginattr, &MjModel::set_npluginattr)
+    .property("npluginstate", &MjModel::npluginstate, &MjModel::set_npluginstate)
+    .property("npolygonmax", &MjModel::npolygonmax, &MjModel::set_npolygonmax)
+    .property("nq", &MjModel::nq, &MjModel::set_nq)
+    .property("nsensor", &MjModel::nsensor, &MjModel::set_nsensor)
+    .property("nsensordata", &MjModel::nsensordata, &MjModel::set_nsensordata)
+    .property("nsite", &MjModel::nsite, &MjModel::set_nsite)
+    .property("nskin", &MjModel::nskin, &MjModel::set_nskin)
+    .property("nskinbone", &MjModel::nskinbone, &MjModel::set_nskinbone)
+    .property("nskinbonevert", &MjModel::nskinbonevert, &MjModel::set_nskinbonevert)
+    .property("nskinface", &MjModel::nskinface, &MjModel::set_nskinface)
+    .property("nskintexvert", &MjModel::nskintexvert, &MjModel::set_nskintexvert)
+    .property("nskinvert", &MjModel::nskinvert, &MjModel::set_nskinvert)
+    .property("ntendon", &MjModel::ntendon, &MjModel::set_ntendon)
+    .property("ntex", &MjModel::ntex, &MjModel::set_ntex)
+    .property("ntexdata", &MjModel::ntexdata, &MjModel::set_ntexdata)
+    .property("ntext", &MjModel::ntext, &MjModel::set_ntext)
+    .property("ntextdata", &MjModel::ntextdata, &MjModel::set_ntextdata)
+    .property("ntree", &MjModel::ntree, &MjModel::set_ntree)
+    .property("ntuple", &MjModel::ntuple, &MjModel::set_ntuple)
+    .property("ntupledata", &MjModel::ntupledata, &MjModel::set_ntupledata)
+    .property("nu", &MjModel::nu, &MjModel::set_nu)
     .property("numeric_adr", &MjModel::numeric_adr)
     .property("numeric_data", &MjModel::numeric_data)
     .property("numeric_size", &MjModel::numeric_size)
-    .property("nuser_actuator", &MjModel::nuser_actuator, &MjModel::set_nuser_actuator, reference())
-    .property("nuser_body", &MjModel::nuser_body, &MjModel::set_nuser_body, reference())
-    .property("nuser_cam", &MjModel::nuser_cam, &MjModel::set_nuser_cam, reference())
-    .property("nuser_geom", &MjModel::nuser_geom, &MjModel::set_nuser_geom, reference())
-    .property("nuser_jnt", &MjModel::nuser_jnt, &MjModel::set_nuser_jnt, reference())
-    .property("nuser_sensor", &MjModel::nuser_sensor, &MjModel::set_nuser_sensor, reference())
-    .property("nuser_site", &MjModel::nuser_site, &MjModel::set_nuser_site, reference())
-    .property("nuser_tendon", &MjModel::nuser_tendon, &MjModel::set_nuser_tendon, reference())
-    .property("nuserdata", &MjModel::nuserdata, &MjModel::set_nuserdata, reference())
-    .property("nv", &MjModel::nv, &MjModel::set_nv, reference())
-    .property("nwrap", &MjModel::nwrap, &MjModel::set_nwrap, reference())
+    .property("nuser_actuator", &MjModel::nuser_actuator, &MjModel::set_nuser_actuator)
+    .property("nuser_body", &MjModel::nuser_body, &MjModel::set_nuser_body)
+    .property("nuser_cam", &MjModel::nuser_cam, &MjModel::set_nuser_cam)
+    .property("nuser_geom", &MjModel::nuser_geom, &MjModel::set_nuser_geom)
+    .property("nuser_jnt", &MjModel::nuser_jnt, &MjModel::set_nuser_jnt)
+    .property("nuser_sensor", &MjModel::nuser_sensor, &MjModel::set_nuser_sensor)
+    .property("nuser_site", &MjModel::nuser_site, &MjModel::set_nuser_site)
+    .property("nuser_tendon", &MjModel::nuser_tendon, &MjModel::set_nuser_tendon)
+    .property("nuserdata", &MjModel::nuserdata, &MjModel::set_nuserdata)
+    .property("nv", &MjModel::nv, &MjModel::set_nv)
+    .property("nwrap", &MjModel::nwrap, &MjModel::set_nwrap)
     .property("oct_aabb", &MjModel::oct_aabb)
     .property("oct_child", &MjModel::oct_child)
     .property("oct_coeff", &MjModel::oct_coeff)
     .property("oct_depth", &MjModel::oct_depth)
     .property("opt", &MjModel::opt, reference())
+    .property("pair_adhesion", &MjModel::pair_adhesion)
     .property("pair_dim", &MjModel::pair_dim)
     .property("pair_friction", &MjModel::pair_friction)
     .property("pair_gap", &MjModel::pair_gap)
@@ -5242,8 +5432,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("sensor_reftype", &MjModel::sensor_reftype)
     .property("sensor_type", &MjModel::sensor_type)
     .property("sensor_user", &MjModel::sensor_user)
-    .property("signature", &MjModel::signature, &MjModel::set_signature, reference())
+    .property("signature", &MjModel::signature, &MjModel::set_signature)
     .property("site_bodyid", &MjModel::site_bodyid)
+    .property("site_dataid", &MjModel::site_dataid)
     .property("site_group", &MjModel::site_group)
     .property("site_matid", &MjModel::site_matid)
     .property("site_pos", &MjModel::site_pos)
@@ -5295,20 +5486,24 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("tendon_margin", &MjModel::tendon_margin)
     .property("tendon_matid", &MjModel::tendon_matid)
     .property("tendon_num", &MjModel::tendon_num)
+    .property("tendon_plasticadr", &MjModel::tendon_plasticadr)
     .property("tendon_range", &MjModel::tendon_range)
     .property("tendon_rgba", &MjModel::tendon_rgba)
     .property("tendon_solimp_fri", &MjModel::tendon_solimp_fri)
     .property("tendon_solimp_lim", &MjModel::tendon_solimp_lim)
     .property("tendon_solref_fri", &MjModel::tendon_solref_fri)
     .property("tendon_solref_lim", &MjModel::tendon_solref_lim)
+    .property("tendon_springyield", &MjModel::tendon_springyield)
     .property("tendon_stiffness", &MjModel::tendon_stiffness)
     .property("tendon_stiffnesspoly", &MjModel::tendon_stiffnesspoly)
     .property("tendon_treeid", &MjModel::tendon_treeid)
     .property("tendon_treenum", &MjModel::tendon_treenum)
+    .property("tendon_type", &MjModel::tendon_type)
     .property("tendon_user", &MjModel::tendon_user)
     .property("tendon_width", &MjModel::tendon_width)
     .property("tex_adr", &MjModel::tex_adr)
     .property("tex_colorspace", &MjModel::tex_colorspace)
+    .property("tex_contenttypeadr", &MjModel::tex_contenttypeadr)
     .property("tex_data", &MjModel::tex_data)
     .property("tex_height", &MjModel::tex_height)
     .property("tex_nchannel", &MjModel::tex_nchannel)
@@ -5335,52 +5530,54 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   emscripten::class_<MjOption>("MjOption")
     .constructor<>()
     .function("copy", &MjOption::copy, take_ownership())
-    .property("ccd_iterations", &MjOption::ccd_iterations, &MjOption::set_ccd_iterations, reference())
-    .property("ccd_tolerance", &MjOption::ccd_tolerance, &MjOption::set_ccd_tolerance, reference())
-    .property("cone", &MjOption::cone, &MjOption::set_cone, reference())
-    .property("density", &MjOption::density, &MjOption::set_density, reference())
-    .property("disableactuator", &MjOption::disableactuator, &MjOption::set_disableactuator, reference())
-    .property("disableflags", &MjOption::disableflags, &MjOption::set_disableflags, reference())
-    .property("enableflags", &MjOption::enableflags, &MjOption::set_enableflags, reference())
+    .property("ccd_iterations", &MjOption::ccd_iterations, &MjOption::set_ccd_iterations)
+    .property("ccd_tolerance", &MjOption::ccd_tolerance, &MjOption::set_ccd_tolerance)
+    .property("cone", &MjOption::cone, &MjOption::set_cone)
+    .property("density", &MjOption::density, &MjOption::set_density)
+    .property("disableactuator", &MjOption::disableactuator, &MjOption::set_disableactuator)
+    .property("disableflags", &MjOption::disableflags, &MjOption::set_disableflags)
+    .property("enableflags", &MjOption::enableflags, &MjOption::set_enableflags)
+    .property("fricmix", &MjOption::fricmix, &MjOption::set_fricmix)
     .property("gravity", &MjOption::gravity)
-    .property("impratio", &MjOption::impratio, &MjOption::set_impratio, reference())
-    .property("integrator", &MjOption::integrator, &MjOption::set_integrator, reference())
-    .property("iterations", &MjOption::iterations, &MjOption::set_iterations, reference())
-    .property("jacobian", &MjOption::jacobian, &MjOption::set_jacobian, reference())
-    .property("ls_iterations", &MjOption::ls_iterations, &MjOption::set_ls_iterations, reference())
-    .property("ls_tolerance", &MjOption::ls_tolerance, &MjOption::set_ls_tolerance, reference())
+    .property("impratio", &MjOption::impratio, &MjOption::set_impratio)
+    .property("integrator", &MjOption::integrator, &MjOption::set_integrator)
+    .property("iterations", &MjOption::iterations, &MjOption::set_iterations)
+    .property("jacobian", &MjOption::jacobian, &MjOption::set_jacobian)
+    .property("ls_iterations", &MjOption::ls_iterations, &MjOption::set_ls_iterations)
+    .property("ls_tolerance", &MjOption::ls_tolerance, &MjOption::set_ls_tolerance)
     .property("magnetic", &MjOption::magnetic)
-    .property("noslip_iterations", &MjOption::noslip_iterations, &MjOption::set_noslip_iterations, reference())
-    .property("noslip_tolerance", &MjOption::noslip_tolerance, &MjOption::set_noslip_tolerance, reference())
+    .property("noslip_iterations", &MjOption::noslip_iterations, &MjOption::set_noslip_iterations)
+    .property("noslip_tolerance", &MjOption::noslip_tolerance, &MjOption::set_noslip_tolerance)
     .property("o_friction", &MjOption::o_friction)
-    .property("o_margin", &MjOption::o_margin, &MjOption::set_o_margin, reference())
+    .property("o_margin", &MjOption::o_margin, &MjOption::set_o_margin)
     .property("o_solimp", &MjOption::o_solimp)
     .property("o_solref", &MjOption::o_solref)
-    .property("sdf_initpoints", &MjOption::sdf_initpoints, &MjOption::set_sdf_initpoints, reference())
-    .property("sdf_iterations", &MjOption::sdf_iterations, &MjOption::set_sdf_iterations, reference())
-    .property("sleep_tolerance", &MjOption::sleep_tolerance, &MjOption::set_sleep_tolerance, reference())
-    .property("solver", &MjOption::solver, &MjOption::set_solver, reference())
-    .property("timestep", &MjOption::timestep, &MjOption::set_timestep, reference())
-    .property("tolerance", &MjOption::tolerance, &MjOption::set_tolerance, reference())
-    .property("viscosity", &MjOption::viscosity, &MjOption::set_viscosity, reference())
+    .property("sdf_initpoints", &MjOption::sdf_initpoints, &MjOption::set_sdf_initpoints)
+    .property("sdf_iterations", &MjOption::sdf_iterations, &MjOption::set_sdf_iterations)
+    .property("sleep_tolerance", &MjOption::sleep_tolerance, &MjOption::set_sleep_tolerance)
+    .property("solmix", &MjOption::solmix, &MjOption::set_solmix)
+    .property("solver", &MjOption::solver, &MjOption::set_solver)
+    .property("timestep", &MjOption::timestep, &MjOption::set_timestep)
+    .property("tolerance", &MjOption::tolerance, &MjOption::set_tolerance)
+    .property("viscosity", &MjOption::viscosity, &MjOption::set_viscosity)
     .property("wind", &MjOption::wind);
   emscripten::class_<MjPreContact>("MjPreContact")
     .constructor<>()
     .function("copy", &MjPreContact::copy, take_ownership())
-    .property("dist", &MjPreContact::dist, &MjPreContact::set_dist, reference())
+    .property("dist", &MjPreContact::dist, &MjPreContact::set_dist)
     .property("normal", &MjPreContact::normal)
     .property("pos", &MjPreContact::pos)
     .property("tangent", &MjPreContact::tangent);
   emscripten::class_<MjSolverStat>("MjSolverStat")
     .constructor<>()
     .function("copy", &MjSolverStat::copy, take_ownership())
-    .property("gradient", &MjSolverStat::gradient, &MjSolverStat::set_gradient, reference())
-    .property("improvement", &MjSolverStat::improvement, &MjSolverStat::set_improvement, reference())
-    .property("lineslope", &MjSolverStat::lineslope, &MjSolverStat::set_lineslope, reference())
-    .property("nactive", &MjSolverStat::nactive, &MjSolverStat::set_nactive, reference())
-    .property("nchange", &MjSolverStat::nchange, &MjSolverStat::set_nchange, reference())
-    .property("neval", &MjSolverStat::neval, &MjSolverStat::set_neval, reference())
-    .property("nupdate", &MjSolverStat::nupdate, &MjSolverStat::set_nupdate, reference());
+    .property("gradient", &MjSolverStat::gradient, &MjSolverStat::set_gradient)
+    .property("improvement", &MjSolverStat::improvement, &MjSolverStat::set_improvement)
+    .property("lineslope", &MjSolverStat::lineslope, &MjSolverStat::set_lineslope)
+    .property("nactive", &MjSolverStat::nactive, &MjSolverStat::set_nactive)
+    .property("nchange", &MjSolverStat::nchange, &MjSolverStat::set_nchange)
+    .property("neval", &MjSolverStat::neval, &MjSolverStat::set_neval)
+    .property("nupdate", &MjSolverStat::nupdate, &MjSolverStat::set_nupdate);
   emscripten::class_<MjSpec>("MjSpec")
     .constructor<const MjSpec &>()
     .property("timer", &MjSpec::timer)
@@ -5388,41 +5585,41 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("comment", &MjSpec::comment, &MjSpec::set_comment, reference())
     .property("compiler", &MjSpec::compiler, reference())
     .property("element", &MjSpec::element, reference())
-    .property("hasImplicitPluginElem", &MjSpec::hasImplicitPluginElem, &MjSpec::set_hasImplicitPluginElem, reference())
-    .property("memory", &MjSpec::memory, &MjSpec::set_memory, reference())
+    .property("hasImplicitPluginElem", &MjSpec::hasImplicitPluginElem, &MjSpec::set_hasImplicitPluginElem)
+    .property("memory", &MjSpec::memory, &MjSpec::set_memory)
     .property("modelfiledir", &MjSpec::modelfiledir, &MjSpec::set_modelfiledir, reference())
     .property("modelname", &MjSpec::modelname, &MjSpec::set_modelname, reference())
-    .property("nconmax", &MjSpec::nconmax, &MjSpec::set_nconmax, reference())
-    .property("nemax", &MjSpec::nemax, &MjSpec::set_nemax, reference())
-    .property("njmax", &MjSpec::njmax, &MjSpec::set_njmax, reference())
-    .property("nkey", &MjSpec::nkey, &MjSpec::set_nkey, reference())
-    .property("nstack", &MjSpec::nstack, &MjSpec::set_nstack, reference())
-    .property("nuser_actuator", &MjSpec::nuser_actuator, &MjSpec::set_nuser_actuator, reference())
-    .property("nuser_body", &MjSpec::nuser_body, &MjSpec::set_nuser_body, reference())
-    .property("nuser_cam", &MjSpec::nuser_cam, &MjSpec::set_nuser_cam, reference())
-    .property("nuser_geom", &MjSpec::nuser_geom, &MjSpec::set_nuser_geom, reference())
-    .property("nuser_jnt", &MjSpec::nuser_jnt, &MjSpec::set_nuser_jnt, reference())
-    .property("nuser_sensor", &MjSpec::nuser_sensor, &MjSpec::set_nuser_sensor, reference())
-    .property("nuser_site", &MjSpec::nuser_site, &MjSpec::set_nuser_site, reference())
-    .property("nuser_tendon", &MjSpec::nuser_tendon, &MjSpec::set_nuser_tendon, reference())
-    .property("nuserdata", &MjSpec::nuserdata, &MjSpec::set_nuserdata, reference())
+    .property("nconmax", &MjSpec::nconmax, &MjSpec::set_nconmax)
+    .property("nemax", &MjSpec::nemax, &MjSpec::set_nemax)
+    .property("njmax", &MjSpec::njmax, &MjSpec::set_njmax)
+    .property("nkey", &MjSpec::nkey, &MjSpec::set_nkey)
+    .property("nstack", &MjSpec::nstack, &MjSpec::set_nstack)
+    .property("nuser_actuator", &MjSpec::nuser_actuator, &MjSpec::set_nuser_actuator)
+    .property("nuser_body", &MjSpec::nuser_body, &MjSpec::set_nuser_body)
+    .property("nuser_cam", &MjSpec::nuser_cam, &MjSpec::set_nuser_cam)
+    .property("nuser_geom", &MjSpec::nuser_geom, &MjSpec::set_nuser_geom)
+    .property("nuser_jnt", &MjSpec::nuser_jnt, &MjSpec::set_nuser_jnt)
+    .property("nuser_sensor", &MjSpec::nuser_sensor, &MjSpec::set_nuser_sensor)
+    .property("nuser_site", &MjSpec::nuser_site, &MjSpec::set_nuser_site)
+    .property("nuser_tendon", &MjSpec::nuser_tendon, &MjSpec::set_nuser_tendon)
+    .property("nuserdata", &MjSpec::nuserdata, &MjSpec::set_nuserdata)
     .property("option", &MjSpec::option, reference())
     .property("stat", &MjSpec::stat, reference())
-    .property("strippath", &MjSpec::strippath, &MjSpec::set_strippath, reference())
+    .property("strippath", &MjSpec::strippath, &MjSpec::set_strippath)
     .property("visual", &MjSpec::visual, reference());
   emscripten::class_<MjStatistic>("MjStatistic")
     .constructor<>()
     .function("copy", &MjStatistic::copy, take_ownership())
     .property("center", &MjStatistic::center)
-    .property("extent", &MjStatistic::extent, &MjStatistic::set_extent, reference())
-    .property("meaninertia", &MjStatistic::meaninertia, &MjStatistic::set_meaninertia, reference())
-    .property("meanmass", &MjStatistic::meanmass, &MjStatistic::set_meanmass, reference())
-    .property("meansize", &MjStatistic::meansize, &MjStatistic::set_meansize, reference());
+    .property("extent", &MjStatistic::extent, &MjStatistic::set_extent)
+    .property("meaninertia", &MjStatistic::meaninertia, &MjStatistic::set_meaninertia)
+    .property("meanmass", &MjStatistic::meanmass, &MjStatistic::set_meanmass)
+    .property("meansize", &MjStatistic::meansize, &MjStatistic::set_meansize);
   emscripten::class_<MjTimerStat>("MjTimerStat")
     .constructor<>()
     .function("copy", &MjTimerStat::copy, take_ownership())
-    .property("duration", &MjTimerStat::duration, &MjTimerStat::set_duration, reference())
-    .property("number", &MjTimerStat::number, &MjTimerStat::set_number, reference());
+    .property("duration", &MjTimerStat::duration, &MjTimerStat::set_duration)
+    .property("number", &MjTimerStat::number, &MjTimerStat::set_number);
   emscripten::class_<MjVisual>("MjVisual")
     .constructor<>()
     .function("copy", &MjVisual::copy, take_ownership())
@@ -5435,50 +5632,50 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   emscripten::class_<MjVisualGlobal>("MjVisualGlobal")
     .constructor<>()
     .function("copy", &MjVisualGlobal::copy, take_ownership())
-    .property("azimuth", &MjVisualGlobal::azimuth, &MjVisualGlobal::set_azimuth, reference())
-    .property("bvactive", &MjVisualGlobal::bvactive, &MjVisualGlobal::set_bvactive, reference())
-    .property("cameraid", &MjVisualGlobal::cameraid, &MjVisualGlobal::set_cameraid, reference())
-    .property("elevation", &MjVisualGlobal::elevation, &MjVisualGlobal::set_elevation, reference())
-    .property("ellipsoidinertia", &MjVisualGlobal::ellipsoidinertia, &MjVisualGlobal::set_ellipsoidinertia, reference())
-    .property("fovy", &MjVisualGlobal::fovy, &MjVisualGlobal::set_fovy, reference())
-    .property("glow", &MjVisualGlobal::glow, &MjVisualGlobal::set_glow, reference())
-    .property("ipd", &MjVisualGlobal::ipd, &MjVisualGlobal::set_ipd, reference())
-    .property("linewidth", &MjVisualGlobal::linewidth, &MjVisualGlobal::set_linewidth, reference())
-    .property("offheight", &MjVisualGlobal::offheight, &MjVisualGlobal::set_offheight, reference())
-    .property("offwidth", &MjVisualGlobal::offwidth, &MjVisualGlobal::set_offwidth, reference())
-    .property("orthographic", &MjVisualGlobal::orthographic, &MjVisualGlobal::set_orthographic, reference())
-    .property("realtime", &MjVisualGlobal::realtime, &MjVisualGlobal::set_realtime, reference());
+    .property("azimuth", &MjVisualGlobal::azimuth, &MjVisualGlobal::set_azimuth)
+    .property("bvactive", &MjVisualGlobal::bvactive, &MjVisualGlobal::set_bvactive)
+    .property("cameraid", &MjVisualGlobal::cameraid, &MjVisualGlobal::set_cameraid)
+    .property("elevation", &MjVisualGlobal::elevation, &MjVisualGlobal::set_elevation)
+    .property("ellipsoidinertia", &MjVisualGlobal::ellipsoidinertia, &MjVisualGlobal::set_ellipsoidinertia)
+    .property("fovy", &MjVisualGlobal::fovy, &MjVisualGlobal::set_fovy)
+    .property("glow", &MjVisualGlobal::glow, &MjVisualGlobal::set_glow)
+    .property("ipd", &MjVisualGlobal::ipd, &MjVisualGlobal::set_ipd)
+    .property("linewidth", &MjVisualGlobal::linewidth, &MjVisualGlobal::set_linewidth)
+    .property("offheight", &MjVisualGlobal::offheight, &MjVisualGlobal::set_offheight)
+    .property("offwidth", &MjVisualGlobal::offwidth, &MjVisualGlobal::set_offwidth)
+    .property("orthographic", &MjVisualGlobal::orthographic, &MjVisualGlobal::set_orthographic)
+    .property("realtime", &MjVisualGlobal::realtime, &MjVisualGlobal::set_realtime);
   emscripten::class_<MjVisualHeadlight>("MjVisualHeadlight")
     .constructor<>()
     .function("copy", &MjVisualHeadlight::copy, take_ownership())
-    .property("active", &MjVisualHeadlight::active, &MjVisualHeadlight::set_active, reference())
+    .property("active", &MjVisualHeadlight::active, &MjVisualHeadlight::set_active)
     .property("ambient", &MjVisualHeadlight::ambient)
     .property("diffuse", &MjVisualHeadlight::diffuse)
     .property("specular", &MjVisualHeadlight::specular);
   emscripten::class_<MjVisualMap>("MjVisualMap")
     .constructor<>()
     .function("copy", &MjVisualMap::copy, take_ownership())
-    .property("actuatortendon", &MjVisualMap::actuatortendon, &MjVisualMap::set_actuatortendon, reference())
-    .property("alpha", &MjVisualMap::alpha, &MjVisualMap::set_alpha, reference())
-    .property("fogend", &MjVisualMap::fogend, &MjVisualMap::set_fogend, reference())
-    .property("fogstart", &MjVisualMap::fogstart, &MjVisualMap::set_fogstart, reference())
-    .property("force", &MjVisualMap::force, &MjVisualMap::set_force, reference())
-    .property("haze", &MjVisualMap::haze, &MjVisualMap::set_haze, reference())
-    .property("shadowclip", &MjVisualMap::shadowclip, &MjVisualMap::set_shadowclip, reference())
-    .property("shadowscale", &MjVisualMap::shadowscale, &MjVisualMap::set_shadowscale, reference())
-    .property("stiffness", &MjVisualMap::stiffness, &MjVisualMap::set_stiffness, reference())
-    .property("stiffnessrot", &MjVisualMap::stiffnessrot, &MjVisualMap::set_stiffnessrot, reference())
-    .property("torque", &MjVisualMap::torque, &MjVisualMap::set_torque, reference())
-    .property("zfar", &MjVisualMap::zfar, &MjVisualMap::set_zfar, reference())
-    .property("znear", &MjVisualMap::znear, &MjVisualMap::set_znear, reference());
+    .property("actuatortendon", &MjVisualMap::actuatortendon, &MjVisualMap::set_actuatortendon)
+    .property("alpha", &MjVisualMap::alpha, &MjVisualMap::set_alpha)
+    .property("fogend", &MjVisualMap::fogend, &MjVisualMap::set_fogend)
+    .property("fogstart", &MjVisualMap::fogstart, &MjVisualMap::set_fogstart)
+    .property("force", &MjVisualMap::force, &MjVisualMap::set_force)
+    .property("haze", &MjVisualMap::haze, &MjVisualMap::set_haze)
+    .property("shadowclip", &MjVisualMap::shadowclip, &MjVisualMap::set_shadowclip)
+    .property("shadowscale", &MjVisualMap::shadowscale, &MjVisualMap::set_shadowscale)
+    .property("stiffness", &MjVisualMap::stiffness, &MjVisualMap::set_stiffness)
+    .property("stiffnessrot", &MjVisualMap::stiffnessrot, &MjVisualMap::set_stiffnessrot)
+    .property("torque", &MjVisualMap::torque, &MjVisualMap::set_torque)
+    .property("zfar", &MjVisualMap::zfar, &MjVisualMap::set_zfar)
+    .property("znear", &MjVisualMap::znear, &MjVisualMap::set_znear);
   emscripten::class_<MjVisualQuality>("MjVisualQuality")
     .constructor<>()
     .function("copy", &MjVisualQuality::copy, take_ownership())
-    .property("numquads", &MjVisualQuality::numquads, &MjVisualQuality::set_numquads, reference())
-    .property("numslices", &MjVisualQuality::numslices, &MjVisualQuality::set_numslices, reference())
-    .property("numstacks", &MjVisualQuality::numstacks, &MjVisualQuality::set_numstacks, reference())
-    .property("offsamples", &MjVisualQuality::offsamples, &MjVisualQuality::set_offsamples, reference())
-    .property("shadowsize", &MjVisualQuality::shadowsize, &MjVisualQuality::set_shadowsize, reference());
+    .property("numquads", &MjVisualQuality::numquads, &MjVisualQuality::set_numquads)
+    .property("numslices", &MjVisualQuality::numslices, &MjVisualQuality::set_numslices)
+    .property("numstacks", &MjVisualQuality::numstacks, &MjVisualQuality::set_numstacks)
+    .property("offsamples", &MjVisualQuality::offsamples, &MjVisualQuality::set_offsamples)
+    .property("shadowsize", &MjVisualQuality::shadowsize, &MjVisualQuality::set_shadowsize);
   emscripten::class_<MjVisualRgba>("MjVisualRgba")
     .constructor<>()
     .function("copy", &MjVisualRgba::copy, take_ownership())
@@ -5510,106 +5707,113 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   emscripten::class_<MjVisualScale>("MjVisualScale")
     .constructor<>()
     .function("copy", &MjVisualScale::copy, take_ownership())
-    .property("actuatorlength", &MjVisualScale::actuatorlength, &MjVisualScale::set_actuatorlength, reference())
-    .property("actuatorwidth", &MjVisualScale::actuatorwidth, &MjVisualScale::set_actuatorwidth, reference())
-    .property("camera", &MjVisualScale::camera, &MjVisualScale::set_camera, reference())
-    .property("com", &MjVisualScale::com, &MjVisualScale::set_com, reference())
-    .property("connect", &MjVisualScale::connect, &MjVisualScale::set_connect, reference())
-    .property("constraint", &MjVisualScale::constraint, &MjVisualScale::set_constraint, reference())
-    .property("contactheight", &MjVisualScale::contactheight, &MjVisualScale::set_contactheight, reference())
-    .property("contactwidth", &MjVisualScale::contactwidth, &MjVisualScale::set_contactwidth, reference())
-    .property("forcewidth", &MjVisualScale::forcewidth, &MjVisualScale::set_forcewidth, reference())
-    .property("framelength", &MjVisualScale::framelength, &MjVisualScale::set_framelength, reference())
-    .property("framewidth", &MjVisualScale::framewidth, &MjVisualScale::set_framewidth, reference())
-    .property("frustum", &MjVisualScale::frustum, &MjVisualScale::set_frustum, reference())
-    .property("jointlength", &MjVisualScale::jointlength, &MjVisualScale::set_jointlength, reference())
-    .property("jointwidth", &MjVisualScale::jointwidth, &MjVisualScale::set_jointwidth, reference())
-    .property("light", &MjVisualScale::light, &MjVisualScale::set_light, reference())
-    .property("selectpoint", &MjVisualScale::selectpoint, &MjVisualScale::set_selectpoint, reference())
-    .property("slidercrank", &MjVisualScale::slidercrank, &MjVisualScale::set_slidercrank, reference());
+    .property("actuatorlength", &MjVisualScale::actuatorlength, &MjVisualScale::set_actuatorlength)
+    .property("actuatorwidth", &MjVisualScale::actuatorwidth, &MjVisualScale::set_actuatorwidth)
+    .property("camera", &MjVisualScale::camera, &MjVisualScale::set_camera)
+    .property("com", &MjVisualScale::com, &MjVisualScale::set_com)
+    .property("connect", &MjVisualScale::connect, &MjVisualScale::set_connect)
+    .property("constraint", &MjVisualScale::constraint, &MjVisualScale::set_constraint)
+    .property("contactheight", &MjVisualScale::contactheight, &MjVisualScale::set_contactheight)
+    .property("contactwidth", &MjVisualScale::contactwidth, &MjVisualScale::set_contactwidth)
+    .property("forcewidth", &MjVisualScale::forcewidth, &MjVisualScale::set_forcewidth)
+    .property("framelength", &MjVisualScale::framelength, &MjVisualScale::set_framelength)
+    .property("framewidth", &MjVisualScale::framewidth, &MjVisualScale::set_framewidth)
+    .property("frustum", &MjVisualScale::frustum, &MjVisualScale::set_frustum)
+    .property("jointlength", &MjVisualScale::jointlength, &MjVisualScale::set_jointlength)
+    .property("jointwidth", &MjVisualScale::jointwidth, &MjVisualScale::set_jointwidth)
+    .property("light", &MjVisualScale::light, &MjVisualScale::set_light)
+    .property("selectpoint", &MjVisualScale::selectpoint, &MjVisualScale::set_selectpoint)
+    .property("slidercrank", &MjVisualScale::slidercrank, &MjVisualScale::set_slidercrank);
   emscripten::class_<MjWarningStat>("MjWarningStat")
     .constructor<>()
     .function("copy", &MjWarningStat::copy, take_ownership())
-    .property("lastinfo", &MjWarningStat::lastinfo, &MjWarningStat::set_lastinfo, reference())
-    .property("number", &MjWarningStat::number, &MjWarningStat::set_number, reference());
+    .property("lastinfo", &MjWarningStat::lastinfo, &MjWarningStat::set_lastinfo)
+    .property("number", &MjWarningStat::number, &MjWarningStat::set_number);
   emscripten::class_<MjsActuator>("MjsActuator")
-    .property("actdim", &MjsActuator::actdim, &MjsActuator::set_actdim, reference())
-    .property("actearly", &MjsActuator::actearly, &MjsActuator::set_actearly, reference())
-    .property("actlimited", &MjsActuator::actlimited, &MjsActuator::set_actlimited, reference())
+    .property("actdim", &MjsActuator::actdim, &MjsActuator::set_actdim)
+    .property("actearly", &MjsActuator::actearly, &MjsActuator::set_actearly)
+    .property("actlimited", &MjsActuator::actlimited, &MjsActuator::set_actlimited)
     .property("actrange", &MjsActuator::actrange)
-    .property("armature", &MjsActuator::armature, &MjsActuator::set_armature, reference())
+    .property("armature", &MjsActuator::armature, &MjsActuator::set_armature)
     .property("biasprm", &MjsActuator::biasprm)
-    .property("biastype", &MjsActuator::biastype, &MjsActuator::set_biastype, reference())
-    .property("cranklength", &MjsActuator::cranklength, &MjsActuator::set_cranklength, reference())
-    .property("ctrllimited", &MjsActuator::ctrllimited, &MjsActuator::set_ctrllimited, reference())
+    .property("biastype", &MjsActuator::biastype, &MjsActuator::set_biastype)
+    .property("cranklength", &MjsActuator::cranklength, &MjsActuator::set_cranklength)
+    .property("ctrllimited", &MjsActuator::ctrllimited, &MjsActuator::set_ctrllimited)
     .property("ctrlrange", &MjsActuator::ctrlrange)
+    .property("ctrlspec", &MjsActuator::ctrlspec, &MjsActuator::set_ctrlspec)
     .property("damping", &MjsActuator::damping)
-    .property("delay", &MjsActuator::delay, &MjsActuator::set_delay, reference())
+    .property("delay", &MjsActuator::delay, &MjsActuator::set_delay)
     .property("dynprm", &MjsActuator::dynprm)
-    .property("dyntype", &MjsActuator::dyntype, &MjsActuator::set_dyntype, reference())
+    .property("dyntype", &MjsActuator::dyntype, &MjsActuator::set_dyntype)
     .property("element", &MjsActuator::element, reference())
-    .property("forcelimited", &MjsActuator::forcelimited, &MjsActuator::set_forcelimited, reference())
+    .property("ffrange", &MjsActuator::ffrange)
+    .property("forcelimited", &MjsActuator::forcelimited, &MjsActuator::set_forcelimited)
     .property("forcerange", &MjsActuator::forcerange)
     .property("gainprm", &MjsActuator::gainprm)
-    .property("gaintype", &MjsActuator::gaintype, &MjsActuator::set_gaintype, reference())
+    .property("gaintype", &MjsActuator::gaintype, &MjsActuator::set_gaintype)
     .property("gear", &MjsActuator::gear)
-    .property("group", &MjsActuator::group, &MjsActuator::set_group, reference())
+    .property("group", &MjsActuator::group, &MjsActuator::set_group)
     .property("info", &MjsActuator::info, &MjsActuator::set_info, reference())
-    .property("inheritrange", &MjsActuator::inheritrange, &MjsActuator::set_inheritrange, reference())
-    .property("interp", &MjsActuator::interp, &MjsActuator::set_interp, reference())
+    .property("inheritrange", &MjsActuator::inheritrange, &MjsActuator::set_inheritrange)
+    .property("interp", &MjsActuator::interp, &MjsActuator::set_interp)
     .property("lengthrange", &MjsActuator::lengthrange)
-    .property("nsample", &MjsActuator::nsample, &MjsActuator::set_nsample, reference())
+    .property("nsample", &MjsActuator::nsample, &MjsActuator::set_nsample)
     .property("plugin", &MjsActuator::plugin, reference())
     .property("refsite", &MjsActuator::refsite, &MjsActuator::set_refsite, reference())
     .property("slidersite", &MjsActuator::slidersite, &MjsActuator::set_slidersite, reference())
     .property("target", &MjsActuator::target, &MjsActuator::set_target, reference())
-    .property("trntype", &MjsActuator::trntype, &MjsActuator::set_trntype, reference())
-    .property("userdata", &MjsActuator::userdata, reference());
+    .property("trntype", &MjsActuator::trntype, &MjsActuator::set_trntype)
+    .property("type", &MjsActuator::type, &MjsActuator::set_type)
+    .property("userdata", &MjsActuator::userdata, reference())
+    .property("velrange", &MjsActuator::velrange);
   emscripten::class_<MjsAuthored>("MjsAuthored")
-    .property("disableactuator", &MjsAuthored::disableactuator, &MjsAuthored::set_disableactuator, reference())
-    .property("disableflags", &MjsAuthored::disableflags, &MjsAuthored::set_disableflags, reference())
-    .property("enableflags", &MjsAuthored::enableflags, &MjsAuthored::set_enableflags, reference())
-    .property("option", &MjsAuthored::option, &MjsAuthored::set_option, reference())
-    .property("visual_global", &MjsAuthored::visual_global, &MjsAuthored::set_visual_global, reference())
-    .property("visual_headlight", &MjsAuthored::visual_headlight, &MjsAuthored::set_visual_headlight, reference())
-    .property("visual_map", &MjsAuthored::visual_map, &MjsAuthored::set_visual_map, reference())
-    .property("visual_quality", &MjsAuthored::visual_quality, &MjsAuthored::set_visual_quality, reference())
-    .property("visual_rgba", &MjsAuthored::visual_rgba, &MjsAuthored::set_visual_rgba, reference())
-    .property("visual_scale", &MjsAuthored::visual_scale, &MjsAuthored::set_visual_scale, reference());
+    .property("disableactuator", &MjsAuthored::disableactuator, &MjsAuthored::set_disableactuator)
+    .property("disableflags", &MjsAuthored::disableflags, &MjsAuthored::set_disableflags)
+    .property("enableflags", &MjsAuthored::enableflags, &MjsAuthored::set_enableflags)
+    .property("option", &MjsAuthored::option, &MjsAuthored::set_option)
+    .property("visual_global", &MjsAuthored::visual_global, &MjsAuthored::set_visual_global)
+    .property("visual_headlight", &MjsAuthored::visual_headlight, &MjsAuthored::set_visual_headlight)
+    .property("visual_map", &MjsAuthored::visual_map, &MjsAuthored::set_visual_map)
+    .property("visual_quality", &MjsAuthored::visual_quality, &MjsAuthored::set_visual_quality)
+    .property("visual_rgba", &MjsAuthored::visual_rgba, &MjsAuthored::set_visual_rgba)
+    .property("visual_scale", &MjsAuthored::visual_scale, &MjsAuthored::set_visual_scale);
   emscripten::class_<MjsBody>("MjsBody")
     .property("alt", &MjsBody::alt, reference())
     .property("childclass", &MjsBody::childclass, &MjsBody::set_childclass, reference())
     .property("element", &MjsBody::element, reference())
-    .property("explicitinertial", &MjsBody::explicitinertial, &MjsBody::set_explicitinertial, reference())
+    .property("explicitinertial", &MjsBody::explicitinertial, &MjsBody::set_explicitinertial)
     .property("fullinertia", &MjsBody::fullinertia)
-    .property("gravcomp", &MjsBody::gravcomp, &MjsBody::set_gravcomp, reference())
+    .property("fuse", &MjsBody::fuse, &MjsBody::set_fuse)
+    .property("gravcomp", &MjsBody::gravcomp, &MjsBody::set_gravcomp)
     .property("ialt", &MjsBody::ialt, reference())
     .property("inertia", &MjsBody::inertia)
     .property("info", &MjsBody::info, &MjsBody::set_info, reference())
     .property("ipos", &MjsBody::ipos)
     .property("iquat", &MjsBody::iquat)
-    .property("mass", &MjsBody::mass, &MjsBody::set_mass, reference())
-    .property("mocap", &MjsBody::mocap, &MjsBody::set_mocap, reference())
+    .property("mass", &MjsBody::mass, &MjsBody::set_mass)
+    .property("mocap", &MjsBody::mocap, &MjsBody::set_mocap)
     .property("plugin", &MjsBody::plugin, reference())
     .property("pos", &MjsBody::pos)
     .property("quat", &MjsBody::quat)
-    .property("sleep", &MjsBody::sleep, &MjsBody::set_sleep, reference())
+    .property("simple", &MjsBody::simple, &MjsBody::set_simple)
+    .property("sleep", &MjsBody::sleep, &MjsBody::set_sleep)
     .property("userdata", &MjsBody::userdata, reference());
   emscripten::class_<MjsCamera>("MjsCamera")
     .property("alt", &MjsCamera::alt, reference())
+    .property("distortion", &MjsCamera::distortion)
     .property("element", &MjsCamera::element, reference())
     .property("focal_length", &MjsCamera::focal_length)
     .property("focal_pixel", &MjsCamera::focal_pixel)
-    .property("fovy", &MjsCamera::fovy, &MjsCamera::set_fovy, reference())
+    .property("fovy", &MjsCamera::fovy, &MjsCamera::set_fovy)
     .property("info", &MjsCamera::info, &MjsCamera::set_info, reference())
     .property("intrinsic", &MjsCamera::intrinsic)
-    .property("ipd", &MjsCamera::ipd, &MjsCamera::set_ipd, reference())
-    .property("mode", &MjsCamera::mode, &MjsCamera::set_mode, reference())
-    .property("output", &MjsCamera::output, &MjsCamera::set_output, reference())
+    .property("ipd", &MjsCamera::ipd, &MjsCamera::set_ipd)
+    .property("mode", &MjsCamera::mode, &MjsCamera::set_mode)
+    .property("output", &MjsCamera::output, &MjsCamera::set_output)
     .property("pos", &MjsCamera::pos)
     .property("principal_length", &MjsCamera::principal_length)
     .property("principal_pixel", &MjsCamera::principal_pixel)
-    .property("proj", &MjsCamera::proj, &MjsCamera::set_proj, reference())
+    .property("proj", &MjsCamera::proj, &MjsCamera::set_proj)
     .property("quat", &MjsCamera::quat)
     .property("resolution", &MjsCamera::resolution)
     .property("sensor_size", &MjsCamera::sensor_size)
@@ -5617,25 +5821,28 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("userdata", &MjsCamera::userdata, reference());
   emscripten::class_<MjsCompiler>("MjsCompiler")
     .property("LRopt", &MjsCompiler::LRopt, reference())
-    .property("alignfree", &MjsCompiler::alignfree, &MjsCompiler::set_alignfree, reference())
-    .property("authored", &MjsCompiler::authored, &MjsCompiler::set_authored, reference())
-    .property("autolimits", &MjsCompiler::autolimits, &MjsCompiler::set_autolimits, reference())
-    .property("balanceinertia", &MjsCompiler::balanceinertia, &MjsCompiler::set_balanceinertia, reference())
-    .property("boundinertia", &MjsCompiler::boundinertia, &MjsCompiler::set_boundinertia, reference())
-    .property("boundmass", &MjsCompiler::boundmass, &MjsCompiler::set_boundmass, reference())
-    .property("conflict", &MjsCompiler::conflict, &MjsCompiler::set_conflict, reference())
-    .property("degree", &MjsCompiler::degree, &MjsCompiler::set_degree, reference())
-    .property("discardvisual", &MjsCompiler::discardvisual, &MjsCompiler::set_discardvisual, reference())
+    .property("alignfree", &MjsCompiler::alignfree, &MjsCompiler::set_alignfree)
+    .property("authored", &MjsCompiler::authored, &MjsCompiler::set_authored)
+    .property("autolimits", &MjsCompiler::autolimits, &MjsCompiler::set_autolimits)
+    .property("balanceinertia", &MjsCompiler::balanceinertia, &MjsCompiler::set_balanceinertia)
+    .property("boundinertia", &MjsCompiler::boundinertia, &MjsCompiler::set_boundinertia)
+    .property("boundmass", &MjsCompiler::boundmass, &MjsCompiler::set_boundmass)
+    .property("conflict", &MjsCompiler::conflict, &MjsCompiler::set_conflict)
+    .property("degree", &MjsCompiler::degree, &MjsCompiler::set_degree)
+    .property("discardvisual", &MjsCompiler::discardvisual, &MjsCompiler::set_discardvisual)
     .property("eulerseq", &MjsCompiler::eulerseq)
-    .property("fitaabb", &MjsCompiler::fitaabb, &MjsCompiler::set_fitaabb, reference())
-    .property("fusestatic", &MjsCompiler::fusestatic, &MjsCompiler::set_fusestatic, reference())
-    .property("inertiafromgeom", &MjsCompiler::inertiafromgeom, &MjsCompiler::set_inertiafromgeom, reference())
+    .property("fitaabb", &MjsCompiler::fitaabb, &MjsCompiler::set_fitaabb)
+    .property("fusestatic", &MjsCompiler::fusestatic, &MjsCompiler::set_fusestatic)
+    .property("inertiafromgeom", &MjsCompiler::inertiafromgeom, &MjsCompiler::set_inertiafromgeom)
     .property("inertiagrouprange", &MjsCompiler::inertiagrouprange)
     .property("meshdir", &MjsCompiler::meshdir, &MjsCompiler::set_meshdir, reference())
-    .property("saveinertial", &MjsCompiler::saveinertial, &MjsCompiler::set_saveinertial, reference())
-    .property("settotalmass", &MjsCompiler::settotalmass, &MjsCompiler::set_settotalmass, reference())
+    .property("passthrough", &MjsCompiler::passthrough, &MjsCompiler::set_passthrough)
+    .property("savecanonical", &MjsCompiler::savecanonical, &MjsCompiler::set_savecanonical)
+    .property("savecompiled", &MjsCompiler::savecompiled, &MjsCompiler::set_savecompiled)
+    .property("saveinertial", &MjsCompiler::saveinertial, &MjsCompiler::set_saveinertial)
+    .property("settotalmass", &MjsCompiler::settotalmass, &MjsCompiler::set_settotalmass)
     .property("texturedir", &MjsCompiler::texturedir, &MjsCompiler::set_texturedir, reference())
-    .property("usethread", &MjsCompiler::usethread, &MjsCompiler::set_usethread, reference());
+    .property("usethread", &MjsCompiler::usethread, &MjsCompiler::set_usethread);
   emscripten::class_<MjsDefault>("MjsDefault")
     .property("actuator", &MjsDefault::actuator, reference())
     .property("camera", &MjsDefault::camera, reference())
@@ -5649,139 +5856,149 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("mesh", &MjsDefault::mesh, reference())
     .property("pair", &MjsDefault::pair, reference())
     .property("site", &MjsDefault::site, reference())
-    .property("tendon", &MjsDefault::tendon, reference());
+    .property("tendon", &MjsDefault::tendon, reference())
+    .property("texture", &MjsDefault::texture, reference());
   emscripten::class_<MjsElement>("MjsElement")
-    .property("elemtype", &MjsElement::elemtype, &MjsElement::set_elemtype, reference())
-    .property("signature", &MjsElement::signature, &MjsElement::set_signature, reference());
+    .property("elemtype", &MjsElement::elemtype, &MjsElement::set_elemtype)
+    .property("signature", &MjsElement::signature, &MjsElement::set_signature);
   emscripten::class_<MjsEquality>("MjsEquality")
-    .property("active", &MjsEquality::active, &MjsEquality::set_active, reference())
+    .property("active", &MjsEquality::active, &MjsEquality::set_active)
     .property("data", &MjsEquality::data)
     .property("element", &MjsEquality::element, reference())
     .property("info", &MjsEquality::info, &MjsEquality::set_info, reference())
     .property("name1", &MjsEquality::name1, &MjsEquality::set_name1, reference())
     .property("name2", &MjsEquality::name2, &MjsEquality::set_name2, reference())
-    .property("objtype", &MjsEquality::objtype, &MjsEquality::set_objtype, reference())
+    .property("objtype", &MjsEquality::objtype, &MjsEquality::set_objtype)
     .property("solimp", &MjsEquality::solimp)
     .property("solref", &MjsEquality::solref)
-    .property("type", &MjsEquality::type, &MjsEquality::set_type, reference());
+    .property("type", &MjsEquality::type, &MjsEquality::set_type);
   emscripten::class_<MjsExclude>("MjsExclude")
     .property("bodyname1", &MjsExclude::bodyname1, &MjsExclude::set_bodyname1, reference())
     .property("bodyname2", &MjsExclude::bodyname2, &MjsExclude::set_bodyname2, reference())
     .property("element", &MjsExclude::element, reference())
     .property("info", &MjsExclude::info, &MjsExclude::set_info, reference());
   emscripten::class_<MjsFlex>("MjsFlex")
-    .property("activelayers", &MjsFlex::activelayers, &MjsFlex::set_activelayers, reference())
+    .property("activelayers", &MjsFlex::activelayers, &MjsFlex::set_activelayers)
     .property("cellcount", &MjsFlex::cellcount)
-    .property("conaffinity", &MjsFlex::conaffinity, &MjsFlex::set_conaffinity, reference())
-    .property("condim", &MjsFlex::condim, &MjsFlex::set_condim, reference())
-    .property("contype", &MjsFlex::contype, &MjsFlex::set_contype, reference())
-    .property("damping", &MjsFlex::damping, &MjsFlex::set_damping, reference())
-    .property("dim", &MjsFlex::dim, &MjsFlex::set_dim, reference())
-    .property("edgedamping", &MjsFlex::edgedamping, &MjsFlex::set_edgedamping, reference())
-    .property("edgestiffness", &MjsFlex::edgestiffness, &MjsFlex::set_edgestiffness, reference())
-    .property("elastic2d", &MjsFlex::elastic2d, &MjsFlex::set_elastic2d, reference())
+    .property("conaffinity", &MjsFlex::conaffinity, &MjsFlex::set_conaffinity)
+    .property("condim", &MjsFlex::condim, &MjsFlex::set_condim)
+    .property("contype", &MjsFlex::contype, &MjsFlex::set_contype)
+    .property("damping", &MjsFlex::damping, &MjsFlex::set_damping)
+    .property("dim", &MjsFlex::dim, &MjsFlex::set_dim)
+    .property("edgedamping", &MjsFlex::edgedamping, &MjsFlex::set_edgedamping)
+    .property("edgestiffness", &MjsFlex::edgestiffness, &MjsFlex::set_edgestiffness)
+    .property("elastic2d", &MjsFlex::elastic2d, &MjsFlex::set_elastic2d)
+    .property("elastic3d", &MjsFlex::elastic3d, &MjsFlex::set_elastic3d)
     .property("elem", &MjsFlex::elem, reference())
     .property("element", &MjsFlex::element, reference())
     .property("elemtexcoord", &MjsFlex::elemtexcoord, reference())
-    .property("flatskin", &MjsFlex::flatskin, &MjsFlex::set_flatskin, reference())
+    .property("flatskin", &MjsFlex::flatskin, &MjsFlex::set_flatskin)
     .property("friction", &MjsFlex::friction)
-    .property("gap", &MjsFlex::gap, &MjsFlex::set_gap, reference())
-    .property("group", &MjsFlex::group, &MjsFlex::set_group, reference())
+    .property("gap", &MjsFlex::gap, &MjsFlex::set_gap)
+    .property("group", &MjsFlex::group, &MjsFlex::set_group)
     .property("info", &MjsFlex::info, &MjsFlex::set_info, reference())
-    .property("internal", &MjsFlex::internal, &MjsFlex::set_internal, reference())
-    .property("margin", &MjsFlex::margin, &MjsFlex::set_margin, reference())
-    .property("material", &MjsFlex::material, &MjsFlex::set_material, reference())
+    .property("margin", &MjsFlex::margin, &MjsFlex::set_margin)
+    .property("material", &MjsFlex::material, reference())
     .property("node", &MjsFlex::node, reference())
     .property("nodebody", &MjsFlex::nodebody, reference())
-    .property("order", &MjsFlex::order, &MjsFlex::set_order, reference())
-    .property("passive", &MjsFlex::passive, &MjsFlex::set_passive, reference())
-    .property("poisson", &MjsFlex::poisson, &MjsFlex::set_poisson, reference())
-    .property("priority", &MjsFlex::priority, &MjsFlex::set_priority, reference())
-    .property("radius", &MjsFlex::radius, &MjsFlex::set_radius, reference())
+    .property("order", &MjsFlex::order, &MjsFlex::set_order)
+    .property("passive", &MjsFlex::passive, &MjsFlex::set_passive)
+    .property("poisson", &MjsFlex::poisson, &MjsFlex::set_poisson)
+    .property("priority", &MjsFlex::priority, &MjsFlex::set_priority)
+    .property("radius", &MjsFlex::radius, &MjsFlex::set_radius)
     .property("rgba", &MjsFlex::rgba)
-    .property("selfcollide", &MjsFlex::selfcollide, &MjsFlex::set_selfcollide, reference())
+    .property("section", &MjsFlex::section, &MjsFlex::set_section)
+    .property("sectionsize", &MjsFlex::sectionsize)
+    .property("selfcollide", &MjsFlex::selfcollide, &MjsFlex::set_selfcollide)
+    .property("shear", &MjsFlex::shear, &MjsFlex::set_shear)
     .property("size", &MjsFlex::size)
     .property("solimp", &MjsFlex::solimp)
-    .property("solmix", &MjsFlex::solmix, &MjsFlex::set_solmix, reference())
     .property("solref", &MjsFlex::solref)
+    .property("stressyield", &MjsFlex::stressyield)
     .property("texcoord", &MjsFlex::texcoord, reference())
-    .property("thickness", &MjsFlex::thickness, &MjsFlex::set_thickness, reference())
+    .property("thickness", &MjsFlex::thickness, &MjsFlex::set_thickness)
     .property("vert", &MjsFlex::vert, reference())
     .property("vertbody", &MjsFlex::vertbody, reference())
-    .property("young", &MjsFlex::young, &MjsFlex::set_young, reference());
+    .property("young", &MjsFlex::young, &MjsFlex::set_young);
   emscripten::class_<MjsFrame>("MjsFrame")
     .property("alt", &MjsFrame::alt, reference())
     .property("childclass", &MjsFrame::childclass, &MjsFrame::set_childclass, reference())
     .property("element", &MjsFrame::element, reference())
     .property("info", &MjsFrame::info, &MjsFrame::set_info, reference())
+    .property("massscale", &MjsFrame::massscale, &MjsFrame::set_massscale)
     .property("pos", &MjsFrame::pos)
-    .property("quat", &MjsFrame::quat);
+    .property("quat", &MjsFrame::quat)
+    .property("scale", &MjsFrame::scale)
+    .property("scaling", &MjsFrame::scaling, &MjsFrame::set_scaling);
   emscripten::class_<MjsGeom>("MjsGeom")
+    .property("adhesion", &MjsGeom::adhesion, &MjsGeom::set_adhesion)
     .property("alt", &MjsGeom::alt, reference())
-    .property("conaffinity", &MjsGeom::conaffinity, &MjsGeom::set_conaffinity, reference())
-    .property("condim", &MjsGeom::condim, &MjsGeom::set_condim, reference())
-    .property("contype", &MjsGeom::contype, &MjsGeom::set_contype, reference())
-    .property("density", &MjsGeom::density, &MjsGeom::set_density, reference())
+    .property("castshadow", &MjsGeom::castshadow, &MjsGeom::set_castshadow)
+    .property("conaffinity", &MjsGeom::conaffinity, &MjsGeom::set_conaffinity)
+    .property("condim", &MjsGeom::condim, &MjsGeom::set_condim)
+    .property("contype", &MjsGeom::contype, &MjsGeom::set_contype)
+    .property("density", &MjsGeom::density, &MjsGeom::set_density)
     .property("element", &MjsGeom::element, reference())
-    .property("fitscale", &MjsGeom::fitscale, &MjsGeom::set_fitscale, reference())
+    .property("fitscale", &MjsGeom::fitscale, &MjsGeom::set_fitscale)
     .property("fluid_coefs", &MjsGeom::fluid_coefs)
-    .property("fluid_ellipsoid", &MjsGeom::fluid_ellipsoid, &MjsGeom::set_fluid_ellipsoid, reference())
+    .property("fluid_ellipsoid", &MjsGeom::fluid_ellipsoid, &MjsGeom::set_fluid_ellipsoid)
     .property("friction", &MjsGeom::friction)
     .property("fromto", &MjsGeom::fromto)
-    .property("gap", &MjsGeom::gap, &MjsGeom::set_gap, reference())
-    .property("group", &MjsGeom::group, &MjsGeom::set_group, reference())
+    .property("gap", &MjsGeom::gap, &MjsGeom::set_gap)
+    .property("group", &MjsGeom::group, &MjsGeom::set_group)
     .property("hfieldname", &MjsGeom::hfieldname, &MjsGeom::set_hfieldname, reference())
     .property("info", &MjsGeom::info, &MjsGeom::set_info, reference())
-    .property("margin", &MjsGeom::margin, &MjsGeom::set_margin, reference())
-    .property("mass", &MjsGeom::mass, &MjsGeom::set_mass, reference())
+    .property("margin", &MjsGeom::margin, &MjsGeom::set_margin)
+    .property("mass", &MjsGeom::mass, &MjsGeom::set_mass)
     .property("material", &MjsGeom::material, &MjsGeom::set_material, reference())
     .property("meshname", &MjsGeom::meshname, &MjsGeom::set_meshname, reference())
     .property("plugin", &MjsGeom::plugin, reference())
     .property("pos", &MjsGeom::pos)
-    .property("priority", &MjsGeom::priority, &MjsGeom::set_priority, reference())
+    .property("priority", &MjsGeom::priority, &MjsGeom::set_priority)
     .property("quat", &MjsGeom::quat)
     .property("rgba", &MjsGeom::rgba)
     .property("size", &MjsGeom::size)
     .property("solimp", &MjsGeom::solimp)
-    .property("solmix", &MjsGeom::solmix, &MjsGeom::set_solmix, reference())
     .property("solref", &MjsGeom::solref)
-    .property("type", &MjsGeom::type, &MjsGeom::set_type, reference())
-    .property("typeinertia", &MjsGeom::typeinertia, &MjsGeom::set_typeinertia, reference())
+    .property("surfacevel", &MjsGeom::surfacevel)
+    .property("type", &MjsGeom::type, &MjsGeom::set_type)
+    .property("typeinertia", &MjsGeom::typeinertia, &MjsGeom::set_typeinertia)
     .property("userdata", &MjsGeom::userdata, reference());
   emscripten::class_<MjsHField>("MjsHField")
     .property("content_type", &MjsHField::content_type, &MjsHField::set_content_type, reference())
     .property("element", &MjsHField::element, reference())
     .property("file", &MjsHField::file, &MjsHField::set_file, reference())
     .property("info", &MjsHField::info, &MjsHField::set_info, reference())
-    .property("ncol", &MjsHField::ncol, &MjsHField::set_ncol, reference())
-    .property("nrow", &MjsHField::nrow, &MjsHField::set_nrow, reference())
+    .property("ncol", &MjsHField::ncol, &MjsHField::set_ncol)
+    .property("nrow", &MjsHField::nrow, &MjsHField::set_nrow)
     .property("size", &MjsHField::size)
     .property("userdata", &MjsHField::userdata, reference());
   emscripten::class_<MjsJoint>("MjsJoint")
-    .property("actfrclimited", &MjsJoint::actfrclimited, &MjsJoint::set_actfrclimited, reference())
+    .property("actfrclimited", &MjsJoint::actfrclimited, &MjsJoint::set_actfrclimited)
     .property("actfrcrange", &MjsJoint::actfrcrange)
-    .property("actgravcomp", &MjsJoint::actgravcomp, &MjsJoint::set_actgravcomp, reference())
-    .property("align", &MjsJoint::align, &MjsJoint::set_align, reference())
-    .property("armature", &MjsJoint::armature, &MjsJoint::set_armature, reference())
+    .property("actgravcomp", &MjsJoint::actgravcomp, &MjsJoint::set_actgravcomp)
+    .property("align", &MjsJoint::align, &MjsJoint::set_align)
+    .property("armature", &MjsJoint::armature, &MjsJoint::set_armature)
     .property("axis", &MjsJoint::axis)
     .property("damping", &MjsJoint::damping)
     .property("element", &MjsJoint::element, reference())
-    .property("frictionloss", &MjsJoint::frictionloss, &MjsJoint::set_frictionloss, reference())
-    .property("group", &MjsJoint::group, &MjsJoint::set_group, reference())
+    .property("frictionloss", &MjsJoint::frictionloss, &MjsJoint::set_frictionloss)
+    .property("group", &MjsJoint::group, &MjsJoint::set_group)
     .property("info", &MjsJoint::info, &MjsJoint::set_info, reference())
-    .property("limited", &MjsJoint::limited, &MjsJoint::set_limited, reference())
-    .property("margin", &MjsJoint::margin, &MjsJoint::set_margin, reference())
+    .property("limited", &MjsJoint::limited, &MjsJoint::set_limited)
+    .property("margin", &MjsJoint::margin, &MjsJoint::set_margin)
     .property("pos", &MjsJoint::pos)
     .property("range", &MjsJoint::range)
-    .property("ref", &MjsJoint::ref, &MjsJoint::set_ref, reference())
+    .property("ref", &MjsJoint::ref, &MjsJoint::set_ref)
     .property("solimp_friction", &MjsJoint::solimp_friction)
     .property("solimp_limit", &MjsJoint::solimp_limit)
     .property("solref_friction", &MjsJoint::solref_friction)
     .property("solref_limit", &MjsJoint::solref_limit)
     .property("springdamper", &MjsJoint::springdamper)
-    .property("springref", &MjsJoint::springref, &MjsJoint::set_springref, reference())
+    .property("springref", &MjsJoint::springref, &MjsJoint::set_springref)
+    .property("springyield", &MjsJoint::springyield, &MjsJoint::set_springyield)
     .property("stiffness", &MjsJoint::stiffness)
-    .property("type", &MjsJoint::type, &MjsJoint::set_type, reference())
+    .property("type", &MjsJoint::type, &MjsJoint::set_type)
     .property("userdata", &MjsJoint::userdata, reference());
   emscripten::class_<MjsKey>("MjsKey")
     .property("act", &MjsKey::act, reference())
@@ -5790,124 +6007,130 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("info", &MjsKey::info, &MjsKey::set_info, reference())
     .property("mpos", &MjsKey::mpos, reference())
     .property("mquat", &MjsKey::mquat, reference())
+    .property("plastic", &MjsKey::plastic, reference())
     .property("qpos", &MjsKey::qpos, reference())
     .property("qvel", &MjsKey::qvel, reference())
-    .property("time", &MjsKey::time, &MjsKey::set_time, reference());
+    .property("time", &MjsKey::time, &MjsKey::set_time);
   emscripten::class_<MjsLight>("MjsLight")
-    .property("active", &MjsLight::active, &MjsLight::set_active, reference())
+    .property("active", &MjsLight::active, &MjsLight::set_active)
     .property("ambient", &MjsLight::ambient)
     .property("attenuation", &MjsLight::attenuation)
-    .property("bulbradius", &MjsLight::bulbradius, &MjsLight::set_bulbradius, reference())
-    .property("castshadow", &MjsLight::castshadow, &MjsLight::set_castshadow, reference())
-    .property("cutoff", &MjsLight::cutoff, &MjsLight::set_cutoff, reference())
+    .property("bulbradius", &MjsLight::bulbradius, &MjsLight::set_bulbradius)
+    .property("castshadow", &MjsLight::castshadow, &MjsLight::set_castshadow)
+    .property("cutoff", &MjsLight::cutoff, &MjsLight::set_cutoff)
     .property("diffuse", &MjsLight::diffuse)
     .property("dir", &MjsLight::dir)
     .property("element", &MjsLight::element, reference())
-    .property("exponent", &MjsLight::exponent, &MjsLight::set_exponent, reference())
+    .property("exponent", &MjsLight::exponent, &MjsLight::set_exponent)
     .property("info", &MjsLight::info, &MjsLight::set_info, reference())
-    .property("intensity", &MjsLight::intensity, &MjsLight::set_intensity, reference())
-    .property("mode", &MjsLight::mode, &MjsLight::set_mode, reference())
+    .property("intensity", &MjsLight::intensity, &MjsLight::set_intensity)
+    .property("mode", &MjsLight::mode, &MjsLight::set_mode)
     .property("pos", &MjsLight::pos)
-    .property("range", &MjsLight::range, &MjsLight::set_range, reference())
+    .property("range", &MjsLight::range, &MjsLight::set_range)
+    .property("softness", &MjsLight::softness, &MjsLight::set_softness)
     .property("specular", &MjsLight::specular)
     .property("targetbody", &MjsLight::targetbody, &MjsLight::set_targetbody, reference())
     .property("texture", &MjsLight::texture, &MjsLight::set_texture, reference())
-    .property("type", &MjsLight::type, &MjsLight::set_type, reference());
+    .property("type", &MjsLight::type, &MjsLight::set_type);
   emscripten::class_<MjsMaterial>("MjsMaterial")
     .property("element", &MjsMaterial::element, reference())
-    .property("emission", &MjsMaterial::emission, &MjsMaterial::set_emission, reference())
+    .property("emission", &MjsMaterial::emission, &MjsMaterial::set_emission)
     .property("info", &MjsMaterial::info, &MjsMaterial::set_info, reference())
-    .property("metallic", &MjsMaterial::metallic, &MjsMaterial::set_metallic, reference())
-    .property("reflectance", &MjsMaterial::reflectance, &MjsMaterial::set_reflectance, reference())
+    .property("metallic", &MjsMaterial::metallic, &MjsMaterial::set_metallic)
+    .property("reflectance", &MjsMaterial::reflectance, &MjsMaterial::set_reflectance)
     .property("rgba", &MjsMaterial::rgba)
-    .property("roughness", &MjsMaterial::roughness, &MjsMaterial::set_roughness, reference())
-    .property("shininess", &MjsMaterial::shininess, &MjsMaterial::set_shininess, reference())
-    .property("specular", &MjsMaterial::specular, &MjsMaterial::set_specular, reference())
+    .property("roughness", &MjsMaterial::roughness, &MjsMaterial::set_roughness)
+    .property("shininess", &MjsMaterial::shininess, &MjsMaterial::set_shininess)
+    .property("specular", &MjsMaterial::specular, &MjsMaterial::set_specular)
     .property("texrepeat", &MjsMaterial::texrepeat)
     .property("textures", &MjsMaterial::textures, reference())
-    .property("texuniform", &MjsMaterial::texuniform, &MjsMaterial::set_texuniform, reference());
+    .property("texuniform", &MjsMaterial::texuniform, &MjsMaterial::set_texuniform);
   emscripten::class_<MjsMesh>("MjsMesh")
     .property("content_type", &MjsMesh::content_type, &MjsMesh::set_content_type, reference())
     .property("element", &MjsMesh::element, reference())
     .property("file", &MjsMesh::file, &MjsMesh::set_file, reference())
-    .property("inertia", &MjsMesh::inertia, &MjsMesh::set_inertia, reference())
+    .property("inertia", &MjsMesh::inertia, &MjsMesh::set_inertia)
     .property("info", &MjsMesh::info, &MjsMesh::set_info, reference())
     .property("material", &MjsMesh::material, &MjsMesh::set_material, reference())
-    .property("maxhullvert", &MjsMesh::maxhullvert, &MjsMesh::set_maxhullvert, reference())
-    .property("needsdf", &MjsMesh::needsdf, &MjsMesh::set_needsdf, reference())
-    .property("octree_maxdepth", &MjsMesh::octree_maxdepth, &MjsMesh::set_octree_maxdepth, reference())
+    .property("maxhullvert", &MjsMesh::maxhullvert, &MjsMesh::set_maxhullvert)
+    .property("needsdf", &MjsMesh::needsdf, &MjsMesh::set_needsdf)
+    .property("octree_maxdepth", &MjsMesh::octree_maxdepth, &MjsMesh::set_octree_maxdepth)
     .property("plugin", &MjsMesh::plugin, reference())
     .property("refpos", &MjsMesh::refpos)
     .property("refquat", &MjsMesh::refquat)
     .property("scale", &MjsMesh::scale)
-    .property("smoothnormal", &MjsMesh::smoothnormal, &MjsMesh::set_smoothnormal, reference())
+    .property("smoothnormal", &MjsMesh::smoothnormal, &MjsMesh::set_smoothnormal)
     .property("userface", &MjsMesh::userface, reference())
     .property("userfacenormal", &MjsMesh::userfacenormal, reference())
     .property("userfacetexcoord", &MjsMesh::userfacetexcoord, reference())
+    .property("usernode", &MjsMesh::usernode, reference())
     .property("usernormal", &MjsMesh::usernormal, reference())
+    .property("usertet", &MjsMesh::usertet, reference())
     .property("usertexcoord", &MjsMesh::usertexcoord, reference())
     .property("uservert", &MjsMesh::uservert, reference());
   emscripten::class_<MjsNumeric>("MjsNumeric")
     .property("data", &MjsNumeric::data, reference())
     .property("element", &MjsNumeric::element, reference())
     .property("info", &MjsNumeric::info, &MjsNumeric::set_info, reference())
-    .property("size", &MjsNumeric::size, &MjsNumeric::set_size, reference());
+    .property("size", &MjsNumeric::size, &MjsNumeric::set_size);
   emscripten::class_<MjsOrientation>("MjsOrientation")
     .property("axisangle", &MjsOrientation::axisangle)
     .property("euler", &MjsOrientation::euler)
-    .property("type", &MjsOrientation::type, &MjsOrientation::set_type, reference())
+    .property("type", &MjsOrientation::type, &MjsOrientation::set_type)
     .property("xyaxes", &MjsOrientation::xyaxes)
     .property("zaxis", &MjsOrientation::zaxis);
   emscripten::class_<MjsPair>("MjsPair")
-    .property("condim", &MjsPair::condim, &MjsPair::set_condim, reference())
+    .property("adhesion", &MjsPair::adhesion, &MjsPair::set_adhesion)
+    .property("condim", &MjsPair::condim, &MjsPair::set_condim)
     .property("element", &MjsPair::element, reference())
     .property("friction", &MjsPair::friction)
-    .property("gap", &MjsPair::gap, &MjsPair::set_gap, reference())
+    .property("gap", &MjsPair::gap, &MjsPair::set_gap)
     .property("geomname1", &MjsPair::geomname1, &MjsPair::set_geomname1, reference())
     .property("geomname2", &MjsPair::geomname2, &MjsPair::set_geomname2, reference())
     .property("info", &MjsPair::info, &MjsPair::set_info, reference())
-    .property("margin", &MjsPair::margin, &MjsPair::set_margin, reference())
+    .property("margin", &MjsPair::margin, &MjsPair::set_margin)
     .property("solimp", &MjsPair::solimp)
     .property("solref", &MjsPair::solref)
     .property("solreffriction", &MjsPair::solreffriction);
   emscripten::class_<MjsPlugin>("MjsPlugin")
-    .property("active", &MjsPlugin::active, &MjsPlugin::set_active, reference())
+    .property("active", &MjsPlugin::active, &MjsPlugin::set_active)
     .property("element", &MjsPlugin::element, reference())
     .property("info", &MjsPlugin::info, &MjsPlugin::set_info, reference())
     .property("name", &MjsPlugin::name, &MjsPlugin::set_name, reference())
     .property("plugin_name", &MjsPlugin::plugin_name, &MjsPlugin::set_plugin_name, reference());
   emscripten::class_<MjsSensor>("MjsSensor")
-    .property("cutoff", &MjsSensor::cutoff, &MjsSensor::set_cutoff, reference())
-    .property("datatype", &MjsSensor::datatype, &MjsSensor::set_datatype, reference())
-    .property("delay", &MjsSensor::delay, &MjsSensor::set_delay, reference())
-    .property("dim", &MjsSensor::dim, &MjsSensor::set_dim, reference())
+    .property("cutoff", &MjsSensor::cutoff, &MjsSensor::set_cutoff)
+    .property("datatype", &MjsSensor::datatype, &MjsSensor::set_datatype)
+    .property("delay", &MjsSensor::delay, &MjsSensor::set_delay)
+    .property("dim", &MjsSensor::dim, &MjsSensor::set_dim)
     .property("element", &MjsSensor::element, reference())
     .property("info", &MjsSensor::info, &MjsSensor::set_info, reference())
-    .property("interp", &MjsSensor::interp, &MjsSensor::set_interp, reference())
+    .property("interp", &MjsSensor::interp, &MjsSensor::set_interp)
     .property("interval", &MjsSensor::interval)
     .property("intprm", &MjsSensor::intprm)
-    .property("needstage", &MjsSensor::needstage, &MjsSensor::set_needstage, reference())
-    .property("noise", &MjsSensor::noise, &MjsSensor::set_noise, reference())
-    .property("nsample", &MjsSensor::nsample, &MjsSensor::set_nsample, reference())
+    .property("needstage", &MjsSensor::needstage, &MjsSensor::set_needstage)
+    .property("noise", &MjsSensor::noise, &MjsSensor::set_noise)
+    .property("nsample", &MjsSensor::nsample, &MjsSensor::set_nsample)
     .property("objname", &MjsSensor::objname, &MjsSensor::set_objname, reference())
-    .property("objtype", &MjsSensor::objtype, &MjsSensor::set_objtype, reference())
+    .property("objtype", &MjsSensor::objtype, &MjsSensor::set_objtype)
     .property("plugin", &MjsSensor::plugin, reference())
     .property("refname", &MjsSensor::refname, &MjsSensor::set_refname, reference())
-    .property("reftype", &MjsSensor::reftype, &MjsSensor::set_reftype, reference())
-    .property("type", &MjsSensor::type, &MjsSensor::set_type, reference())
+    .property("reftype", &MjsSensor::reftype, &MjsSensor::set_reftype)
+    .property("type", &MjsSensor::type, &MjsSensor::set_type)
     .property("userdata", &MjsSensor::userdata, reference());
   emscripten::class_<MjsSite>("MjsSite")
     .property("alt", &MjsSite::alt, reference())
     .property("element", &MjsSite::element, reference())
     .property("fromto", &MjsSite::fromto)
-    .property("group", &MjsSite::group, &MjsSite::set_group, reference())
+    .property("group", &MjsSite::group, &MjsSite::set_group)
     .property("info", &MjsSite::info, &MjsSite::set_info, reference())
     .property("material", &MjsSite::material, &MjsSite::set_material, reference())
+    .property("meshname", &MjsSite::meshname, &MjsSite::set_meshname, reference())
     .property("pos", &MjsSite::pos)
     .property("quat", &MjsSite::quat)
     .property("rgba", &MjsSite::rgba)
     .property("size", &MjsSite::size)
-    .property("type", &MjsSite::type, &MjsSite::set_type, reference())
+    .property("type", &MjsSite::type, &MjsSite::set_type)
     .property("userdata", &MjsSite::userdata, reference());
   emscripten::class_<MjsSkin>("MjsSkin")
     .property("bindpos", &MjsSkin::bindpos, reference())
@@ -5916,8 +6139,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("element", &MjsSkin::element, reference())
     .property("face", &MjsSkin::face, reference())
     .property("file", &MjsSkin::file, &MjsSkin::set_file, reference())
-    .property("group", &MjsSkin::group, &MjsSkin::set_group, reference())
-    .property("inflate", &MjsSkin::inflate, &MjsSkin::set_inflate, reference())
+    .property("group", &MjsSkin::group, &MjsSkin::set_group)
+    .property("inflate", &MjsSkin::inflate, &MjsSkin::set_inflate)
     .property("info", &MjsSkin::info, &MjsSkin::set_info, reference())
     .property("material", &MjsSkin::material, &MjsSkin::set_material, reference())
     .property("rgba", &MjsSkin::rgba)
@@ -5926,16 +6149,16 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("vertid", &MjsSkin::vertid, reference())
     .property("vertweight", &MjsSkin::vertweight, reference());
   emscripten::class_<MjsTendon>("MjsTendon")
-    .property("actfrclimited", &MjsTendon::actfrclimited, &MjsTendon::set_actfrclimited, reference())
+    .property("actfrclimited", &MjsTendon::actfrclimited, &MjsTendon::set_actfrclimited)
     .property("actfrcrange", &MjsTendon::actfrcrange)
-    .property("armature", &MjsTendon::armature, &MjsTendon::set_armature, reference())
+    .property("armature", &MjsTendon::armature, &MjsTendon::set_armature)
     .property("damping", &MjsTendon::damping)
     .property("element", &MjsTendon::element, reference())
-    .property("frictionloss", &MjsTendon::frictionloss, &MjsTendon::set_frictionloss, reference())
-    .property("group", &MjsTendon::group, &MjsTendon::set_group, reference())
+    .property("frictionloss", &MjsTendon::frictionloss, &MjsTendon::set_frictionloss)
+    .property("group", &MjsTendon::group, &MjsTendon::set_group)
     .property("info", &MjsTendon::info, &MjsTendon::set_info, reference())
-    .property("limited", &MjsTendon::limited, &MjsTendon::set_limited, reference())
-    .property("margin", &MjsTendon::margin, &MjsTendon::set_margin, reference())
+    .property("limited", &MjsTendon::limited, &MjsTendon::set_limited)
+    .property("margin", &MjsTendon::margin, &MjsTendon::set_margin)
     .property("material", &MjsTendon::material, &MjsTendon::set_material, reference())
     .property("range", &MjsTendon::range)
     .property("rgba", &MjsTendon::rgba)
@@ -5944,35 +6167,37 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("solref_friction", &MjsTendon::solref_friction)
     .property("solref_limit", &MjsTendon::solref_limit)
     .property("springlength", &MjsTendon::springlength)
+    .property("springyield", &MjsTendon::springyield, &MjsTendon::set_springyield)
     .property("stiffness", &MjsTendon::stiffness)
     .property("userdata", &MjsTendon::userdata, reference())
-    .property("width", &MjsTendon::width, &MjsTendon::set_width, reference());
+    .property("width", &MjsTendon::width, &MjsTendon::set_width);
   emscripten::class_<MjsText>("MjsText")
     .property("data", &MjsText::data, &MjsText::set_data, reference())
     .property("element", &MjsText::element, reference())
     .property("info", &MjsText::info, &MjsText::set_info, reference());
   emscripten::class_<MjsTexture>("MjsTexture")
-    .property("builtin", &MjsTexture::builtin, &MjsTexture::set_builtin, reference())
-    .property("colorspace", &MjsTexture::colorspace, &MjsTexture::set_colorspace, reference())
+    .property("builtin", &MjsTexture::builtin, &MjsTexture::set_builtin)
+    .property("colorspace", &MjsTexture::colorspace, &MjsTexture::set_colorspace)
     .property("content_type", &MjsTexture::content_type, &MjsTexture::set_content_type, reference())
     .property("cubefiles", &MjsTexture::cubefiles, reference())
     .property("data", &MjsTexture::data, reference())
     .property("element", &MjsTexture::element, reference())
+    .property("embed", &MjsTexture::embed, &MjsTexture::set_embed)
     .property("file", &MjsTexture::file, &MjsTexture::set_file, reference())
     .property("gridlayout", &MjsTexture::gridlayout)
     .property("gridsize", &MjsTexture::gridsize)
-    .property("height", &MjsTexture::height, &MjsTexture::set_height, reference())
-    .property("hflip", &MjsTexture::hflip, &MjsTexture::set_hflip, reference())
+    .property("height", &MjsTexture::height, &MjsTexture::set_height)
+    .property("hflip", &MjsTexture::hflip, &MjsTexture::set_hflip)
     .property("info", &MjsTexture::info, &MjsTexture::set_info, reference())
-    .property("mark", &MjsTexture::mark, &MjsTexture::set_mark, reference())
+    .property("mark", &MjsTexture::mark, &MjsTexture::set_mark)
     .property("markrgb", &MjsTexture::markrgb)
-    .property("nchannel", &MjsTexture::nchannel, &MjsTexture::set_nchannel, reference())
-    .property("random", &MjsTexture::random, &MjsTexture::set_random, reference())
+    .property("nchannel", &MjsTexture::nchannel, &MjsTexture::set_nchannel)
+    .property("random", &MjsTexture::random, &MjsTexture::set_random)
     .property("rgb1", &MjsTexture::rgb1)
     .property("rgb2", &MjsTexture::rgb2)
-    .property("type", &MjsTexture::type, &MjsTexture::set_type, reference())
-    .property("vflip", &MjsTexture::vflip, &MjsTexture::set_vflip, reference())
-    .property("width", &MjsTexture::width, &MjsTexture::set_width, reference());
+    .property("type", &MjsTexture::type, &MjsTexture::set_type)
+    .property("vflip", &MjsTexture::vflip, &MjsTexture::set_vflip)
+    .property("width", &MjsTexture::width, &MjsTexture::set_width);
   emscripten::class_<MjsTuple>("MjsTuple")
     .property("element", &MjsTuple::element, reference())
     .property("info", &MjsTuple::info, &MjsTuple::set_info, reference())
@@ -5982,45 +6207,46 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   emscripten::class_<MjsWrap>("MjsWrap")
     .property("element", &MjsWrap::element, reference())
     .property("info", &MjsWrap::info, &MjsWrap::set_info, reference())
-    .property("type", &MjsWrap::type, &MjsWrap::set_type, reference());
+    .property("turns", &MjsWrap::turns, &MjsWrap::set_turns)
+    .property("type", &MjsWrap::type, &MjsWrap::set_type);
   emscripten::class_<MjvCamera>("MjvCamera")
     .constructor<>()
     .function("copy", &MjvCamera::copy, take_ownership())
-    .property("azimuth", &MjvCamera::azimuth, &MjvCamera::set_azimuth, reference())
-    .property("distance", &MjvCamera::distance, &MjvCamera::set_distance, reference())
-    .property("elevation", &MjvCamera::elevation, &MjvCamera::set_elevation, reference())
-    .property("fixedcamid", &MjvCamera::fixedcamid, &MjvCamera::set_fixedcamid, reference())
+    .property("azimuth", &MjvCamera::azimuth, &MjvCamera::set_azimuth)
+    .property("distance", &MjvCamera::distance, &MjvCamera::set_distance)
+    .property("elevation", &MjvCamera::elevation, &MjvCamera::set_elevation)
+    .property("fixedcamid", &MjvCamera::fixedcamid, &MjvCamera::set_fixedcamid)
     .property("lookat", &MjvCamera::lookat)
-    .property("orthographic", &MjvCamera::orthographic, &MjvCamera::set_orthographic, reference())
-    .property("trackbodyid", &MjvCamera::trackbodyid, &MjvCamera::set_trackbodyid, reference())
-    .property("type", &MjvCamera::type, &MjvCamera::set_type, reference());
+    .property("orthographic", &MjvCamera::orthographic, &MjvCamera::set_orthographic)
+    .property("trackbodyid", &MjvCamera::trackbodyid, &MjvCamera::set_trackbodyid)
+    .property("type", &MjvCamera::type, &MjvCamera::set_type);
   emscripten::class_<MjvFigure>("MjvFigure")
     .constructor<>()
     .function("copy", &MjvFigure::copy, take_ownership())
     .property("figurergba", &MjvFigure::figurergba)
-    .property("flg_barplot", &MjvFigure::flg_barplot, &MjvFigure::set_flg_barplot, reference())
-    .property("flg_extend", &MjvFigure::flg_extend, &MjvFigure::set_flg_extend, reference())
-    .property("flg_legend", &MjvFigure::flg_legend, &MjvFigure::set_flg_legend, reference())
-    .property("flg_selection", &MjvFigure::flg_selection, &MjvFigure::set_flg_selection, reference())
-    .property("flg_symmetric", &MjvFigure::flg_symmetric, &MjvFigure::set_flg_symmetric, reference())
+    .property("flg_barplot", &MjvFigure::flg_barplot, &MjvFigure::set_flg_barplot)
+    .property("flg_extend", &MjvFigure::flg_extend, &MjvFigure::set_flg_extend)
+    .property("flg_legend", &MjvFigure::flg_legend, &MjvFigure::set_flg_legend)
+    .property("flg_selection", &MjvFigure::flg_selection, &MjvFigure::set_flg_selection)
+    .property("flg_symmetric", &MjvFigure::flg_symmetric, &MjvFigure::set_flg_symmetric)
     .property("flg_ticklabel", &MjvFigure::flg_ticklabel)
     .property("gridrgb", &MjvFigure::gridrgb)
     .property("gridsize", &MjvFigure::gridsize)
-    .property("gridwidth", &MjvFigure::gridwidth, &MjvFigure::set_gridwidth, reference())
+    .property("gridwidth", &MjvFigure::gridwidth, &MjvFigure::set_gridwidth)
     .property("highlight", &MjvFigure::highlight)
-    .property("highlightid", &MjvFigure::highlightid, &MjvFigure::set_highlightid, reference())
-    .property("legendoffset", &MjvFigure::legendoffset, &MjvFigure::set_legendoffset, reference())
+    .property("highlightid", &MjvFigure::highlightid, &MjvFigure::set_highlightid)
+    .property("legendoffset", &MjvFigure::legendoffset, &MjvFigure::set_legendoffset)
     .property("legendrgba", &MjvFigure::legendrgba)
     .property("linedata", &MjvFigure::linedata)
     .property("linename", &MjvFigure::linename)
     .property("linepnt", &MjvFigure::linepnt)
     .property("linergb", &MjvFigure::linergb)
-    .property("linewidth", &MjvFigure::linewidth, &MjvFigure::set_linewidth, reference())
+    .property("linewidth", &MjvFigure::linewidth, &MjvFigure::set_linewidth)
     .property("minwidth", &MjvFigure::minwidth)
     .property("panergba", &MjvFigure::panergba)
     .property("range", &MjvFigure::range)
-    .property("selection", &MjvFigure::selection, &MjvFigure::set_selection, reference())
-    .property("subplot", &MjvFigure::subplot, &MjvFigure::set_subplot, reference())
+    .property("selection", &MjvFigure::selection, &MjvFigure::set_selection)
+    .property("subplot", &MjvFigure::subplot, &MjvFigure::set_subplot)
     .property("textrgb", &MjvFigure::textrgb)
     .property("title", &MjvFigure::title)
     .property("xaxisdata", &MjvFigure::xaxisdata)
@@ -6033,128 +6259,136 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   emscripten::class_<MjvGLCamera>("MjvGLCamera")
     .constructor<>()
     .function("copy", &MjvGLCamera::copy, take_ownership())
+    .property("distortion", &MjvGLCamera::distortion)
     .property("forward", &MjvGLCamera::forward)
-    .property("frustum_bottom", &MjvGLCamera::frustum_bottom, &MjvGLCamera::set_frustum_bottom, reference())
-    .property("frustum_center", &MjvGLCamera::frustum_center, &MjvGLCamera::set_frustum_center, reference())
-    .property("frustum_far", &MjvGLCamera::frustum_far, &MjvGLCamera::set_frustum_far, reference())
-    .property("frustum_near", &MjvGLCamera::frustum_near, &MjvGLCamera::set_frustum_near, reference())
-    .property("frustum_top", &MjvGLCamera::frustum_top, &MjvGLCamera::set_frustum_top, reference())
-    .property("frustum_width", &MjvGLCamera::frustum_width, &MjvGLCamera::set_frustum_width, reference())
-    .property("orthographic", &MjvGLCamera::orthographic, &MjvGLCamera::set_orthographic, reference())
+    .property("frustum_bottom", &MjvGLCamera::frustum_bottom, &MjvGLCamera::set_frustum_bottom)
+    .property("frustum_center", &MjvGLCamera::frustum_center, &MjvGLCamera::set_frustum_center)
+    .property("frustum_far", &MjvGLCamera::frustum_far, &MjvGLCamera::set_frustum_far)
+    .property("frustum_near", &MjvGLCamera::frustum_near, &MjvGLCamera::set_frustum_near)
+    .property("frustum_top", &MjvGLCamera::frustum_top, &MjvGLCamera::set_frustum_top)
+    .property("frustum_width", &MjvGLCamera::frustum_width, &MjvGLCamera::set_frustum_width)
+    .property("orthographic", &MjvGLCamera::orthographic, &MjvGLCamera::set_orthographic)
     .property("pos", &MjvGLCamera::pos)
+    .property("projection", &MjvGLCamera::projection, &MjvGLCamera::set_projection)
     .property("up", &MjvGLCamera::up);
   emscripten::class_<MjvGeom>("MjvGeom")
     .constructor<>()
     .function("copy", &MjvGeom::copy, take_ownership())
-    .property("camdist", &MjvGeom::camdist, &MjvGeom::set_camdist, reference())
-    .property("category", &MjvGeom::category, &MjvGeom::set_category, reference())
-    .property("dataid", &MjvGeom::dataid, &MjvGeom::set_dataid, reference())
-    .property("emission", &MjvGeom::emission, &MjvGeom::set_emission, reference())
+    .property("camdist", &MjvGeom::camdist, &MjvGeom::set_camdist)
+    .property("castshadow", &MjvGeom::castshadow, &MjvGeom::set_castshadow)
+    .property("category", &MjvGeom::category, &MjvGeom::set_category)
+    .property("dataid", &MjvGeom::dataid, &MjvGeom::set_dataid)
+    .property("emission", &MjvGeom::emission, &MjvGeom::set_emission)
     .property("label", &MjvGeom::label)
     .property("mat", &MjvGeom::mat)
-    .property("matid", &MjvGeom::matid, &MjvGeom::set_matid, reference())
-    .property("modelrbound", &MjvGeom::modelrbound, &MjvGeom::set_modelrbound, reference())
-    .property("objid", &MjvGeom::objid, &MjvGeom::set_objid, reference())
-    .property("objtype", &MjvGeom::objtype, &MjvGeom::set_objtype, reference())
+    .property("matid", &MjvGeom::matid, &MjvGeom::set_matid)
+    .property("modelrbound", &MjvGeom::modelrbound, &MjvGeom::set_modelrbound)
+    .property("objid", &MjvGeom::objid, &MjvGeom::set_objid)
+    .property("objtype", &MjvGeom::objtype, &MjvGeom::set_objtype)
     .property("pos", &MjvGeom::pos)
-    .property("reflectance", &MjvGeom::reflectance, &MjvGeom::set_reflectance, reference())
+    .property("reflectance", &MjvGeom::reflectance, &MjvGeom::set_reflectance)
     .property("rgba", &MjvGeom::rgba)
-    .property("segid", &MjvGeom::segid, &MjvGeom::set_segid, reference())
-    .property("shininess", &MjvGeom::shininess, &MjvGeom::set_shininess, reference())
+    .property("segid", &MjvGeom::segid, &MjvGeom::set_segid)
+    .property("shininess", &MjvGeom::shininess, &MjvGeom::set_shininess)
     .property("size", &MjvGeom::size)
-    .property("specular", &MjvGeom::specular, &MjvGeom::set_specular, reference())
-    .property("texcoord", &MjvGeom::texcoord, &MjvGeom::set_texcoord, reference())
-    .property("transparent", &MjvGeom::transparent, &MjvGeom::set_transparent, reference())
-    .property("type", &MjvGeom::type, &MjvGeom::set_type, reference());
+    .property("specular", &MjvGeom::specular, &MjvGeom::set_specular)
+    .property("texcoord", &MjvGeom::texcoord, &MjvGeom::set_texcoord)
+    .property("texid", &MjvGeom::texid, &MjvGeom::set_texid)
+    .property("texrepeat", &MjvGeom::texrepeat)
+    .property("texuniform", &MjvGeom::texuniform, &MjvGeom::set_texuniform)
+    .property("transparent", &MjvGeom::transparent, &MjvGeom::set_transparent)
+    .property("type", &MjvGeom::type, &MjvGeom::set_type);
   emscripten::class_<MjvLight>("MjvLight")
     .constructor<>()
     .function("copy", &MjvLight::copy, take_ownership())
     .property("ambient", &MjvLight::ambient)
     .property("attenuation", &MjvLight::attenuation)
-    .property("bulbradius", &MjvLight::bulbradius, &MjvLight::set_bulbradius, reference())
-    .property("castshadow", &MjvLight::castshadow, &MjvLight::set_castshadow, reference())
-    .property("cutoff", &MjvLight::cutoff, &MjvLight::set_cutoff, reference())
+    .property("bulbradius", &MjvLight::bulbradius, &MjvLight::set_bulbradius)
+    .property("castshadow", &MjvLight::castshadow, &MjvLight::set_castshadow)
+    .property("cutoff", &MjvLight::cutoff, &MjvLight::set_cutoff)
     .property("diffuse", &MjvLight::diffuse)
     .property("dir", &MjvLight::dir)
-    .property("exponent", &MjvLight::exponent, &MjvLight::set_exponent, reference())
-    .property("headlight", &MjvLight::headlight, &MjvLight::set_headlight, reference())
-    .property("id", &MjvLight::id, &MjvLight::set_id, reference())
-    .property("intensity", &MjvLight::intensity, &MjvLight::set_intensity, reference())
+    .property("exponent", &MjvLight::exponent, &MjvLight::set_exponent)
+    .property("headlight", &MjvLight::headlight, &MjvLight::set_headlight)
+    .property("id", &MjvLight::id, &MjvLight::set_id)
+    .property("intensity", &MjvLight::intensity, &MjvLight::set_intensity)
     .property("pos", &MjvLight::pos)
-    .property("range", &MjvLight::range, &MjvLight::set_range, reference())
+    .property("range", &MjvLight::range, &MjvLight::set_range)
+    .property("softness", &MjvLight::softness, &MjvLight::set_softness)
     .property("specular", &MjvLight::specular)
-    .property("texid", &MjvLight::texid, &MjvLight::set_texid, reference())
-    .property("type", &MjvLight::type, &MjvLight::set_type, reference());
+    .property("texid", &MjvLight::texid, &MjvLight::set_texid)
+    .property("type", &MjvLight::type, &MjvLight::set_type);
   emscripten::class_<MjvOption>("MjvOption")
     .constructor<>()
     .function("copy", &MjvOption::copy, take_ownership())
     .property("actuatorgroup", &MjvOption::actuatorgroup)
-    .property("bvh_depth", &MjvOption::bvh_depth, &MjvOption::set_bvh_depth, reference())
+    .property("bvh_depth", &MjvOption::bvh_depth, &MjvOption::set_bvh_depth)
     .property("flags", &MjvOption::flags)
-    .property("flex_layer", &MjvOption::flex_layer, &MjvOption::set_flex_layer, reference())
+    .property("flex_layer", &MjvOption::flex_layer, &MjvOption::set_flex_layer)
     .property("flexgroup", &MjvOption::flexgroup)
-    .property("frame", &MjvOption::frame, &MjvOption::set_frame, reference())
+    .property("frame", &MjvOption::frame, &MjvOption::set_frame)
     .property("geomgroup", &MjvOption::geomgroup)
     .property("jointgroup", &MjvOption::jointgroup)
-    .property("label", &MjvOption::label, &MjvOption::set_label, reference())
+    .property("label", &MjvOption::label, &MjvOption::set_label)
+    .property("offset", &MjvOption::offset)
     .property("sitegroup", &MjvOption::sitegroup)
     .property("skingroup", &MjvOption::skingroup)
     .property("tendongroup", &MjvOption::tendongroup);
   emscripten::class_<MjvPerturb>("MjvPerturb")
     .constructor<>()
     .function("copy", &MjvPerturb::copy, take_ownership())
-    .property("active", &MjvPerturb::active, &MjvPerturb::set_active, reference())
-    .property("active2", &MjvPerturb::active2, &MjvPerturb::set_active2, reference())
-    .property("flexselect", &MjvPerturb::flexselect, &MjvPerturb::set_flexselect, reference())
-    .property("localmass", &MjvPerturb::localmass, &MjvPerturb::set_localmass, reference())
+    .property("active", &MjvPerturb::active, &MjvPerturb::set_active)
+    .property("active2", &MjvPerturb::active2, &MjvPerturb::set_active2)
+    .property("flexselect", &MjvPerturb::flexselect, &MjvPerturb::set_flexselect)
+    .property("localmass", &MjvPerturb::localmass, &MjvPerturb::set_localmass)
     .property("localpos", &MjvPerturb::localpos)
     .property("refpos", &MjvPerturb::refpos)
     .property("refquat", &MjvPerturb::refquat)
     .property("refselpos", &MjvPerturb::refselpos)
-    .property("scale", &MjvPerturb::scale, &MjvPerturb::set_scale, reference())
-    .property("select", &MjvPerturb::select, &MjvPerturb::set_select, reference())
-    .property("skinselect", &MjvPerturb::skinselect, &MjvPerturb::set_skinselect, reference());
+    .property("scale", &MjvPerturb::scale, &MjvPerturb::set_scale)
+    .property("select", &MjvPerturb::select, &MjvPerturb::set_select)
+    .property("skinselect", &MjvPerturb::skinselect, &MjvPerturb::set_skinselect);
   emscripten::class_<MjvScene>("MjvScene")
     .constructor<MjModel *, int>()
     .constructor<>()
     .property("camera", &MjvScene::camera)
-    .property("enabletransform", &MjvScene::enabletransform, &MjvScene::set_enabletransform, reference())
+    .property("enabletransform", &MjvScene::enabletransform, &MjvScene::set_enabletransform)
     .property("flags", &MjvScene::flags)
     .property("flexedge", &MjvScene::flexedge)
     .property("flexedgeadr", &MjvScene::flexedgeadr)
     .property("flexedgenum", &MjvScene::flexedgenum)
-    .property("flexedgeopt", &MjvScene::flexedgeopt, &MjvScene::set_flexedgeopt, reference())
+    .property("flexedgeopt", &MjvScene::flexedgeopt, &MjvScene::set_flexedgeopt)
     .property("flexface", &MjvScene::flexface)
     .property("flexfaceadr", &MjvScene::flexfaceadr)
     .property("flexfacenum", &MjvScene::flexfacenum)
-    .property("flexfaceopt", &MjvScene::flexfaceopt, &MjvScene::set_flexfaceopt, reference())
+    .property("flexfaceopt", &MjvScene::flexfaceopt, &MjvScene::set_flexfaceopt)
     .property("flexfaceused", &MjvScene::flexfaceused)
     .property("flexnormal", &MjvScene::flexnormal)
-    .property("flexskinopt", &MjvScene::flexskinopt, &MjvScene::set_flexskinopt, reference())
+    .property("flexskinopt", &MjvScene::flexskinopt, &MjvScene::set_flexskinopt)
     .property("flextexcoord", &MjvScene::flextexcoord)
     .property("flexvert", &MjvScene::flexvert)
     .property("flexvertadr", &MjvScene::flexvertadr)
     .property("flexvertnum", &MjvScene::flexvertnum)
-    .property("flexvertopt", &MjvScene::flexvertopt, &MjvScene::set_flexvertopt, reference())
+    .property("flexvertopt", &MjvScene::flexvertopt, &MjvScene::set_flexvertopt)
     .property("framergb", &MjvScene::framergb)
-    .property("framewidth", &MjvScene::framewidth, &MjvScene::set_framewidth, reference())
+    .property("framewidth", &MjvScene::framewidth, &MjvScene::set_framewidth)
     .property("geomorder", &MjvScene::geomorder)
     .property("geoms", &MjvScene::geoms)
     .property("lights", &MjvScene::lights)
-    .property("maxgeom", &MjvScene::maxgeom, &MjvScene::set_maxgeom, reference())
-    .property("nflex", &MjvScene::nflex, &MjvScene::set_nflex, reference())
-    .property("ngeom", &MjvScene::ngeom, &MjvScene::set_ngeom, reference())
-    .property("nlight", &MjvScene::nlight, &MjvScene::set_nlight, reference())
-    .property("nskin", &MjvScene::nskin, &MjvScene::set_nskin, reference())
+    .property("maxgeom", &MjvScene::maxgeom, &MjvScene::set_maxgeom)
+    .property("nflex", &MjvScene::nflex, &MjvScene::set_nflex)
+    .property("ngeom", &MjvScene::ngeom, &MjvScene::set_ngeom)
+    .property("nlight", &MjvScene::nlight, &MjvScene::set_nlight)
+    .property("nskin", &MjvScene::nskin, &MjvScene::set_nskin)
     .property("rotate", &MjvScene::rotate)
-    .property("scale", &MjvScene::scale, &MjvScene::set_scale, reference())
+    .property("scale", &MjvScene::scale, &MjvScene::set_scale)
     .property("skinfacenum", &MjvScene::skinfacenum)
     .property("skinnormal", &MjvScene::skinnormal)
     .property("skinvert", &MjvScene::skinvert)
     .property("skinvertadr", &MjvScene::skinvertadr)
     .property("skinvertnum", &MjvScene::skinvertnum)
-    .property("status", &MjvScene::status, &MjvScene::set_status, reference())
-    .property("stereo", &MjvScene::stereo, &MjvScene::set_stereo, reference())
+    .property("status", &MjvScene::status, &MjvScene::set_status)
+    .property("stereo", &MjvScene::stereo, &MjvScene::set_stereo)
     .property("translate", &MjvScene::translate);
   emscripten::register_optional<MjSpec>();
   emscripten::register_optional<MjsActuator>();
@@ -6195,6 +6429,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
 
   function("mj_Euler", &mj_Euler_wrapper);
   function("mj_RungeKutta", &mj_RungeKutta_wrapper);
+  function("mj_actuatorInputName", &mj_actuatorInputName_wrapper);
   function("mj_addContact", &mj_addContact_wrapper);
   function("mj_addM", &mj_addM_wrapper);
   function("mj_angmomMat", &mj_angmomMat_wrapper);
@@ -6238,6 +6473,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mj_implicit", &mj_implicit_wrapper);
   function("mj_initCtrlHistory", &mj_initCtrlHistory_wrapper);
   function("mj_initSensorHistory", &mj_initSensorHistory_wrapper);
+  function("mj_insideSite", &mj_insideSite_wrapper);
   function("mj_integratePos", &mj_integratePos_wrapper);
   function("mj_invConstraint", &mj_invConstraint_wrapper);
   function("mj_invPosition", &mj_invPosition_wrapper);
@@ -6282,9 +6518,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mj_rayFlex", &mj_rayFlex_wrapper);
   function("mj_rayHfield", &mj_rayHfield_wrapper);
   function("mj_rayMesh", &mj_rayMesh_wrapper);
-  function("mj_readCtrl", &mj_readCtrl_wrapper);
   function("mj_referenceConstraint", &mj_referenceConstraint_wrapper);
   function("mj_resetCallbacks", &mj_resetCallbacks);
+  function("mj_resetCtrl", &mj_resetCtrl_wrapper);
   function("mj_resetData", &mj_resetData_wrapper);
   function("mj_resetDataDebug", &mj_resetDataDebug_wrapper);
   function("mj_resetDataKeyframe", &mj_resetDataKeyframe_wrapper);
@@ -6340,6 +6576,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_addText", &mjs_addText_wrapper);
   function("mjs_addTexture", &mjs_addTexture_wrapper);
   function("mjs_addTuple", &mjs_addTuple_wrapper);
+  function("mjs_adoptInertial", &mjs_adoptInertial_wrapper);
   function("mjs_asActuator", &mjs_asActuator_wrapper);
   function("mjs_asBody", &mjs_asBody_wrapper);
   function("mjs_asCamera", &mjs_asCamera_wrapper);
@@ -6365,6 +6602,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_asTexture", &mjs_asTexture_wrapper);
   function("mjs_asTuple", &mjs_asTuple_wrapper);
   function("mjs_attach", &mjs_attach_wrapper);
+  function("mjs_dedupAssets", &mjs_dedupAssets_wrapper);
   function("mjs_defaultActuator", &mjs_defaultActuator_wrapper);
   function("mjs_defaultBody", &mjs_defaultBody_wrapper);
   function("mjs_defaultCamera", &mjs_defaultCamera_wrapper);
@@ -6392,6 +6630,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_defaultTuple", &mjs_defaultTuple_wrapper);
   function("mjs_delete", &mjs_delete_wrapper);
   function("mjs_deleteUserValue", &mjs_deleteUserValue_wrapper);
+  function("mjs_discardVisual", &mjs_discardVisual_wrapper);
   function("mjs_findBody", &mjs_findBody_wrapper);
   function("mjs_findChild", &mjs_findChild_wrapper);
   function("mjs_findDefault", &mjs_findDefault_wrapper);
@@ -6400,6 +6639,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_findSpec", &mjs_findSpec_wrapper);
   function("mjs_firstChild", &mjs_firstChild_wrapper);
   function("mjs_firstElement", &mjs_firstElement_wrapper);
+  function("mjs_fuseStatic", &mjs_fuseStatic_wrapper);
   function("mjs_getCompiler", &mjs_getCompiler_wrapper);
   function("mjs_getDefault", &mjs_getDefault_wrapper);
   function("mjs_getError", &mjs_getError_wrapper);
@@ -6436,6 +6676,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_setToIntVelocity", &mjs_setToIntVelocity_wrapper);
   function("mjs_setToMotor", &mjs_setToMotor_wrapper);
   function("mjs_setToMuscle", &mjs_setToMuscle_wrapper);
+  function("mjs_setToOrientation", &mjs_setToOrientation_wrapper);
+  function("mjs_setToPID", &mjs_setToPID_wrapper);
   function("mjs_setToPosition", &mjs_setToPosition_wrapper);
   function("mjs_setToVelocity", &mjs_setToVelocity_wrapper);
   function("mjs_wrapGeom", &mjs_wrapGeom_wrapper);
@@ -6558,6 +6800,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjv_alignToCamera", &mjv_alignToCamera_wrapper);
   function("mjv_applyPerturbForce", &mjv_applyPerturbForce_wrapper);
   function("mjv_applyPerturbPose", &mjv_applyPerturbPose_wrapper);
+  function("mjv_camera2GLCamera", &mjv_camera2GLCamera_wrapper);
   function("mjv_cameraFrame", &mjv_cameraFrame_wrapper);
   function("mjv_cameraFrustum", &mjv_cameraFrustum_wrapper);
   function("mjv_cameraInModel", &mjv_cameraInModel_wrapper);
@@ -6588,6 +6831,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mj_saveModel", &mj_saveModel_wrapper);
   function("mj_saveLastXML", &mj_saveLastXML_wrapper);
   function("mj_setLengthRange", &mj_setLengthRange_wrapper);
+  function("mj_embedAssets", &mj_embedAssets_wrapper);
   function("mju_info", &mju_info_wrapper);
   // mj_compile is bound using two overloads to handle the optional MjVFS argument,
   // as using std::optional<MjVFS> caused memory errors due to missing copy/move constructors.
@@ -6705,5 +6949,6 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
 }
 
 }  // namespace mujoco::wasm
+// NOLINTEND(misc-include-cleaner)
 // NOLINTEND(whitespace/semicolon)
 // NOLINTEND(whitespace/line_length)

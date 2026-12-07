@@ -367,6 +367,16 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=ValueType(name='int'),
                  doc='max number of iterations for gradient descent',
              ),
+             StructFieldDecl(
+                 name='fricmix',
+                 type=ValueType(name='int'),
+                 doc='friction mixing rule for contact pairs (mjtFricMix)',
+             ),
+             StructFieldDecl(
+                 name='solmix',
+                 type=ValueType(name='int'),
+                 doc='solver parameter mixing rule for contact pairs (mjtSolMix)',  # pylint: disable=line-too-long
+             ),
          ),
      )),
     ('mjVisual',
@@ -511,7 +521,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                          StructFieldDecl(
                              name='active',
                              type=ValueType(name='int'),
-                             doc='is headlight active',
+                             doc='is headlight active (0: no, 1: yes, 2: auto)',
                          ),
                      ),
                  ),
@@ -946,7 +956,17 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='nu',
                  type=ValueType(name='mjtSize'),
-                 doc='number of actuators/controls = dim(ctrl)',
+                 doc='number of scalar controls = dim(ctrl)',
+             ),
+             StructFieldDecl(
+                 name='nactuator',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of actuators',
+             ),
+             StructFieldDecl(
+                 name='nout',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of force outputs, derived from transmission type',
              ),
              StructFieldDecl(
                  name='na',
@@ -1069,6 +1089,21 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of bending parameters in all flexes',
              ),
              StructFieldDecl(
+                 name='nefm0dof',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of dofs covered by the constant metric factor',
+             ),
+             StructFieldDecl(
+                 name='nefm0L',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of non-zeros in the constant metric factor',
+             ),
+             StructFieldDecl(
+                 name='nefmCvert',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of sparse metric factor ordering slots',
+             ),
+             StructFieldDecl(
                  name='nflexelemedge',
                  type=ValueType(name='mjtSize'),
                  doc='number of element edge ids in all flexes',
@@ -1079,9 +1114,9 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of shell fragment vertex ids in all flexes',
              ),
              StructFieldDecl(
-                 name='nflexevpair',
+                 name='nflexcell',
                  type=ValueType(name='mjtSize'),
-                 doc='number of element-vertex pairs in all flexes',
+                 doc='number of finite cells in all interpolated flexes',
              ),
              StructFieldDecl(
                  name='nflextexcoord',
@@ -1092,11 +1127,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='nJfe',
                  type=ValueType(name='mjtSize'),
                  doc='number of non-zeros in sparse flexedge Jacobian matrix',
-             ),
-             StructFieldDecl(
-                 name='nJfv',
-                 type=ValueType(name='mjtSize'),
-                 doc='number of non-zeros in sparse flexvert Jacobian matrix',
              ),
              StructFieldDecl(
                  name='nmesh',
@@ -1334,6 +1364,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of chars in all paths',
              ),
              StructFieldDecl(
+                 name='nplastic',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of mjtNums in plastic state vector',
+             ),
+             StructFieldDecl(
                  name='nnames_map',
                  type=ValueType(name='mjtSize'),
                  doc='number of slots in the names hash map',
@@ -1364,6 +1399,16 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of potential contacts in contact list (legacy)',
              ),
              StructFieldDecl(
+                 name='npolygonmax',
+                 type=ValueType(name='mjtSize'),
+                 doc='maximum number of vertices in a mesh polygon',
+             ),
+             StructFieldDecl(
+                 name='nmeshdegmax',
+                 type=ValueType(name='mjtSize'),
+                 doc='maximum number of edges adjacent to a mesh vertex',
+             ),
+             StructFieldDecl(
                  name='nuserdata',
                  type=ValueType(name='mjtSize'),
                  doc='number of mjtNums reserved for the user',
@@ -1392,6 +1437,21 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='nbuffer',
                  type=ValueType(name='mjtSize'),
                  doc='number of bytes in buffer',
+             ),
+             StructFieldDecl(
+                 name='flg_gravcomp',
+                 type=ValueType(name='mjtBool'),
+                 doc='whether any body has nonzero gravcomp',
+             ),
+             StructFieldDecl(
+                 name='flg_surfacevel',
+                 type=ValueType(name='mjtBool'),
+                 doc='whether any geom has nonzero surfacevel',
+             ),
+             StructFieldDecl(
+                 name='flg_adhesion',
+                 type=ValueType(name='mjtBool'),
+                 doc='whether any geom or pair has nonzero adhesion',
              ),
              StructFieldDecl(
                  name='opt',
@@ -1452,7 +1512,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='int'),
                  ),
-                 doc='top ancestor with no dofs to this body',
+                 doc='top dof-less ancestor; mocap: own root',
                  array_extent=('nbody',),
              ),
              StructFieldDecl(
@@ -1612,7 +1672,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='MAX over all geom margins',
+                 doc='MAX over all geom margins+gaps',
                  array_extent=('nbody',),
              ),
              StructFieldDecl(
@@ -1776,6 +1836,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('njnt',),
              ),
              StructFieldDecl(
+                 name='jnt_plasticadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='start addr in plastic state (-1: none)',
+                 array_extent=('njnt',),
+             ),
+             StructFieldDecl(
                  name='jnt_limited',
                  type=PointerType(
                      inner_type=ValueType(name='mjtBool'),
@@ -1846,6 +1914,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='high-order stiffness coefficients',
                  array_extent=('njnt', 'mjNPOLY'),
+             ),
+             StructFieldDecl(
+                 name='jnt_springyield',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='plastic yield threshold',
+                 array_extent=('njnt',),
              ),
              StructFieldDecl(
                  name='jnt_range',
@@ -2128,11 +2204,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ngeom',),
              ),
              StructFieldDecl(
-                 name='geom_solmix',
+                 name='geom_castshadow',
                  type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
+                     inner_type=ValueType(name='mjtBool'),
                  ),
-                 doc='mixing coef for solref/imp in geom pair',
+                 doc='does geom cast shadows',
                  array_extent=('ngeom',),
              ),
              StructFieldDecl(
@@ -2216,6 +2292,22 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ngeom',),
              ),
              StructFieldDecl(
+                 name='geom_surfacevel',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='surface velocity in local frame: lin,ang',
+                 array_extent=('ngeom', 6),
+             ),
+             StructFieldDecl(
+                 name='geom_adhesion',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='adhesive force of contacts',
+                 array_extent=('ngeom',),
+             ),
+             StructFieldDecl(
                  name='geom_fluid',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -2253,6 +2345,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc="id of site's body",
+                 array_extent=('nsite',),
+             ),
+             StructFieldDecl(
+                 name='site_dataid',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc="id of site's mesh; -1: none",
                  array_extent=('nsite',),
              ),
              StructFieldDecl(
@@ -2440,6 +2540,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ncam', 4),
              ),
              StructFieldDecl(
+                 name='cam_distortion',
+                 type=PointerType(
+                     inner_type=ValueType(name='float'),
+                 ),
+                 doc='lens distortion coefficients',
+                 array_extent=('ncam', 'mjNDISTCOEF'),
+             ),
+             StructFieldDecl(
                  name='cam_user',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -2584,6 +2692,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nlight',),
              ),
              StructFieldDecl(
+                 name='light_softness',
+                 type=PointerType(
+                     inner_type=ValueType(name='float'),
+                 ),
+                 doc='spotlight edge softness',
+                 array_extent=('nlight',),
+             ),
+             StructFieldDecl(
                  name='light_exponent',
                  type=PointerType(
                      inner_type=ValueType(name='float'),
@@ -2648,14 +2764,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflex',),
              ),
              StructFieldDecl(
-                 name='flex_solmix',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='mix coef for solref/imp in contact pair',
-                 array_extent=('nflex',),
-             ),
-             StructFieldDecl(
                  name='flex_solref',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -2696,14 +2804,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflex',),
              ),
              StructFieldDecl(
-                 name='flex_internal',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtBool'),
-                 ),
-                 doc='internal flex collision enabled',
-                 array_extent=('nflex',),
-             ),
-             StructFieldDecl(
                  name='flex_selfcollide',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -2741,7 +2841,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='material id for rendering',
-                 array_extent=('nflex',),
+                 array_extent=('nflexelem',),
              ),
              StructFieldDecl(
                  name='flex_group',
@@ -2766,6 +2866,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='finite cell num per dimension',
                  array_extent=('nflex', 3),
+             ),
+             StructFieldDecl(
+                 name='flex_celladr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='first cell address; -1: not interpolated',
+                 array_extent=('nflex',),
              ),
              StructFieldDecl(
                  name='flex_nodeadr',
@@ -2864,6 +2972,22 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflex',),
              ),
              StructFieldDecl(
+                 name='flex_plasticadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='plastic state address; -1: elastic',
+                 array_extent=('nflex',),
+             ),
+             StructFieldDecl(
+                 name='flex_plasticmode',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='plastic state bits; 1: bend, 2: stretch',
+                 array_extent=('nflex',),
+             ),
+             StructFieldDecl(
                  name='flex_shellnum',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -2877,22 +3001,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='first shell data address',
-                 array_extent=('nflex',),
-             ),
-             StructFieldDecl(
-                 name='flex_evpairadr',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='first evpair address',
-                 array_extent=('nflex',),
-             ),
-             StructFieldDecl(
-                 name='flex_evpairnum',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='number of evpairs',
                  array_extent=('nflex',),
              ),
              StructFieldDecl(
@@ -2920,28 +3028,20 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexvert',),
              ),
              StructFieldDecl(
-                 name='flex_vertedgeadr',
+                 name='flex_vertcell',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
                  ),
-                 doc='first edge address',
+                 doc='finite cell index for vertex; -1: none',
                  array_extent=('nflexvert',),
              ),
              StructFieldDecl(
-                 name='flex_vertedgenum',
+                 name='flex_cellempty',
                  type=PointerType(
-                     inner_type=ValueType(name='int'),
+                     inner_type=ValueType(name='mjtBool'),
                  ),
-                 doc='number of edges',
-                 array_extent=('nflexvert',),
-             ),
-             StructFieldDecl(
-                 name='flex_vertedge',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='edge indices',
-                 array_extent=('nflexedge', 2),
+                 doc='is finite cell empty (pruned)',
+                 array_extent=('nflexcell',),
              ),
              StructFieldDecl(
                  name='flex_edge',
@@ -3000,14 +3100,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexshelldata',),
              ),
              StructFieldDecl(
-                 name='flex_evpair',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='(element, vertex) collision pairs',
-                 array_extent=('nflexevpair', 2),
-             ),
-             StructFieldDecl(
                  name='flex_vert',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -3022,14 +3114,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='vertex positions in qpos0 on [0, 1]^d',
                  array_extent=('nflexvert', 3),
-             ),
-             StructFieldDecl(
-                 name='flex_vertmetric',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='inverse of reference shape matrix',
-                 array_extent=('nflexvert', 4),
              ),
              StructFieldDecl(
                  name='flex_node',
@@ -3096,12 +3180,68 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexbending',),
              ),
              StructFieldDecl(
+                 name='efm0_dofid',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='constant metric factor row->dof address',
+                 array_extent=('nefm0dof',),
+             ),
+             StructFieldDecl(
+                 name='efm0_L_rownnz',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='constant metric factor row nonzeros',
+                 array_extent=('nefm0dof',),
+             ),
+             StructFieldDecl(
+                 name='efm0_L_rowadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='constant metric factor row addresses',
+                 array_extent=('nefm0dof',),
+             ),
+             StructFieldDecl(
+                 name='efm0_L_colind',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='constant metric factor column indices',
+                 array_extent=('nefm0L',),
+             ),
+             StructFieldDecl(
+                 name='efm0_L',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='factor of M + (dt^2+dt*d)*K_bend',
+                 array_extent=('nefm0L',),
+             ),
+             StructFieldDecl(
+                 name='efmC_perm',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='sparse factor order: vertex dof or -1',
+                 array_extent=('nefmCvert',),
+             ),
+             StructFieldDecl(
                  name='flex_damping',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc="Rayleigh's damping coefficient",
                  array_extent=('nflex',),
+             ),
+             StructFieldDecl(
+                 name='flex_yield',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='yield strain (stretch, bend); 0: elastic',
+                 array_extent=('nflex', 2),
              ),
              StructFieldDecl(
                  name='flex_edgestiffness',
@@ -3124,7 +3264,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='int'),
                  ),
-                 doc='0:none, 1:edges, 2:vertices, 3:strain',
+                 doc='0:none, 1:edges, 3:strain',
                  array_extent=('nflex',),
              ),
              StructFieldDecl(
@@ -3198,30 +3338,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='column indices in sparse Jacobian',
                  array_extent=('nJfe',),
-             ),
-             StructFieldDecl(
-                 name='flexvert_J_rownnz',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='number of non-zeros in Jacobian row',
-                 array_extent=('nflexvert', 2),
-             ),
-             StructFieldDecl(
-                 name='flexvert_J_rowadr',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='row start address in colind array',
-                 array_extent=('nflexvert', 2),
-             ),
-             StructFieldDecl(
-                 name='flexvert_J_colind',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='column indices in sparse Jacobian',
-                 array_extent=('nJfv', 2),
              ),
              StructFieldDecl(
                  name='flex_rgba',
@@ -3342,6 +3458,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='graph data address; -1: no graph',
                  array_extent=('nmesh',),
+             ),
+             StructFieldDecl(
+                 name='mesh_extrema',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='extremum vertices in 3x3x3 directions',
+                 array_extent=('nmesh', 27),
              ),
              StructFieldDecl(
                  name='mesh_vert',
@@ -3792,6 +3916,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ntex',),
              ),
              StructFieldDecl(
+                 name='tex_contenttypeadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='content type address in paths; -1: none',
+                 array_extent=('ntex',),
+             ),
+             StructFieldDecl(
                  name='mat_texid',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -3944,6 +4076,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('npair',),
              ),
              StructFieldDecl(
+                 name='pair_adhesion',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='adhesive force of contacts',
+                 array_extent=('npair',),
+             ),
+             StructFieldDecl(
                  name='pair_friction',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -4024,6 +4164,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('neq', 'mjNEQDATA'),
              ),
              StructFieldDecl(
+                 name='tendon_type',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='type of tendon (mjtTendon)',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
                  name='tendon_adr',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -4061,6 +4209,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='group for visibility',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
+                 name='tendon_plasticadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='start addr in plastic state (-1: none)',
                  array_extent=('ntendon',),
              ),
              StructFieldDecl(
@@ -4240,6 +4396,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ntendon', 2),
              ),
              StructFieldDecl(
+                 name='tendon_springyield',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='plastic yield threshold',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
                  name='tendon_length0',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -4292,7 +4456,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='divisor, joint coef, or site id',
+                 doc='divisor, coef, site id, winding',
                  array_extent=('nwrap',),
              ),
              StructFieldDecl(
@@ -4301,7 +4465,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='transmission type (mjtTrn)',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_dyntype',
@@ -4309,7 +4473,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='dynamics type (mjtDyn)',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_gaintype',
@@ -4317,7 +4481,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='gain type (mjtGain)',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_biastype',
@@ -4325,39 +4489,47 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='bias type (mjtBias)',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
-                 name='actuator_trnid',
+                 name='actuator_ctrladr',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
                  ),
-                 doc='transmission id: joint, tendon, site',
-                 array_extent=('nu', 2),
+                 doc='address of first control',
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
-                 name='actuator_damping',
+                 name='actuator_ctrlnum',
                  type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
+                     inner_type=ValueType(name='int'),
                  ),
-                 doc='linear damping coefficient',
-                 array_extent=('nu',),
+                 doc='number of controls',
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
-                 name='actuator_dampingpoly',
+                 name='actuator_ctrlspec',
                  type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
+                     inner_type=ValueType(name='int'),
                  ),
-                 doc='high-order damping coefficients',
-                 array_extent=('nu', 'mjNPOLY'),
+                 doc='input signature, scoped by gaintype',
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
-                 name='actuator_armature',
+                 name='actuator_outadr',
                  type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
+                     inner_type=ValueType(name='int'),
                  ),
-                 doc='armature added to target (joint, tendon)',
-                 array_extent=('nu',),
+                 doc='address of first force output',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_outnum',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='number of force outputs, from trntype',
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_actadr',
@@ -4365,7 +4537,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='first activation address; -1: stateless',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_actnum',
@@ -4373,63 +4545,23 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='number of activation variables',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
-                 name='actuator_group',
+                 name='actuator_trnid',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
                  ),
-                 doc='group for visibility',
-                 array_extent=('nu',),
+                 doc='transmission id: joint, tendon, site',
+                 array_extent=('nactuator', 2),
              ),
              StructFieldDecl(
-                 name='actuator_history',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='history buffer: [nsample, interp]',
-                 array_extent=('nu', 2),
-             ),
-             StructFieldDecl(
-                 name='actuator_historyadr',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='address in history buffer; -1: none',
-                 array_extent=('nu',),
-             ),
-             StructFieldDecl(
-                 name='actuator_delay',
+                 name='actuator_cranklength',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='delay time in seconds; 0: no delay',
-                 array_extent=('nu',),
-             ),
-             StructFieldDecl(
-                 name='actuator_ctrllimited',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtBool'),
-                 ),
-                 doc='is control limited',
-                 array_extent=('nu',),
-             ),
-             StructFieldDecl(
-                 name='actuator_forcelimited',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtBool'),
-                 ),
-                 doc='is force limited',
-                 array_extent=('nu',),
-             ),
-             StructFieldDecl(
-                 name='actuator_actlimited',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtBool'),
-                 ),
-                 doc='is activation limited',
-                 array_extent=('nu',),
+                 doc='crank length for slider-crank',
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='actuator_dynprm',
@@ -4437,7 +4569,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='dynamics parameters',
-                 array_extent=('nu', 'mjNDYN'),
+                 array_extent=('nactuator', 'mjNDYN'),
              ),
              StructFieldDecl(
                  name='actuator_gainprm',
@@ -4445,7 +4577,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='gain parameters',
-                 array_extent=('nu', 'mjNGAIN'),
+                 array_extent=('nactuator', 'mjNGAIN'),
              ),
              StructFieldDecl(
                  name='actuator_biasprm',
@@ -4453,7 +4585,23 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='bias parameters',
-                 array_extent=('nu', 'mjNBIAS'),
+                 array_extent=('nactuator', 'mjNBIAS'),
+             ),
+             StructFieldDecl(
+                 name='actuator_actlimited',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtBool'),
+                 ),
+                 doc='is activation limited',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_actrange',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='range of activations',
+                 array_extent=('nactuator', 2),
              ),
              StructFieldDecl(
                  name='actuator_actearly',
@@ -4461,6 +4609,102 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtBool'),
                  ),
                  doc='step activation before force',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_history',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='history buffer: [nsample, interp]',
+                 array_extent=('nactuator', 2),
+             ),
+             StructFieldDecl(
+                 name='actuator_historyadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='address in history buffer; -1: none',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_delay',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='delay time; 0: no delay',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_damping',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='linear damping coefficient',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_dampingpoly',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='high-order damping coefficients',
+                 array_extent=('nactuator', 'mjNPOLY'),
+             ),
+             StructFieldDecl(
+                 name='actuator_armature',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='armature added to target (joint, tendon)',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_group',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='group for visibility',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_user',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='user data',
+                 array_extent=('nactuator', 'nuser_actuator'),
+             ),
+             StructFieldDecl(
+                 name='actuator_plugin',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='plugin instance id; -1: not a plugin',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_forcelimited',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtBool'),
+                 ),
+                 doc='is force limited',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='actuator_forcerange',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='range of forces',
+                 array_extent=('nactuator', 2),
+             ),
+             StructFieldDecl(
+                 name='actuator_ctrllimited',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtBool'),
+                 ),
+                 doc='is control limited',
                  array_extent=('nu',),
              ),
              StructFieldDecl(
@@ -4472,36 +4716,12 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nu', 2),
              ),
              StructFieldDecl(
-                 name='actuator_forcerange',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='range of forces',
-                 array_extent=('nu', 2),
-             ),
-             StructFieldDecl(
-                 name='actuator_actrange',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='range of activations',
-                 array_extent=('nu', 2),
-             ),
-             StructFieldDecl(
                  name='actuator_gear',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='scale length and transmitted force',
-                 array_extent=('nu', 6),
-             ),
-             StructFieldDecl(
-                 name='actuator_cranklength',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='crank length for slider-crank',
-                 array_extent=('nu',),
+                 array_extent=('nout', 6),
              ),
              StructFieldDecl(
                  name='actuator_acc0',
@@ -4509,7 +4729,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='acceleration from unit force in qpos0',
-                 array_extent=('nu',),
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='actuator_length0',
@@ -4517,7 +4737,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='actuator length in qpos0',
-                 array_extent=('nu',),
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='actuator_lengthrange',
@@ -4525,23 +4745,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='feasible actuator length range',
-                 array_extent=('nu', 2),
-             ),
-             StructFieldDecl(
-                 name='actuator_user',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='user data',
-                 array_extent=('nu', 'nuser_actuator'),
-             ),
-             StructFieldDecl(
-                 name='actuator_plugin',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='plugin instance id; -1: not a plugin',
-                 array_extent=('nu',),
+                 array_extent=('nout', 2),
              ),
              StructFieldDecl(
                  name='sensor_type',
@@ -4872,6 +5076,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nkey', 'nu'),
              ),
              StructFieldDecl(
+                 name='key_plastic',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='key plastic state',
+                 array_extent=('nkey', 'nplastic'),
+             ),
+             StructFieldDecl(
                  name='name_bodyadr',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -5005,7 +5217,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='actuator name pointers',
-                 array_extent=('nu',),
+                 array_extent=('nactuator',),
              ),
              StructFieldDecl(
                  name='name_sensoradr',
@@ -5076,7 +5288,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='char'),
                  ),
-                 doc='paths to assets, 0-terminated',
+                 doc='resolved paths to assets, 0-terminated',
                  array_extent=('npaths',),
              ),
              StructFieldDecl(
@@ -5290,17 +5502,22 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='constraint solver impedance',
              ),
              StructFieldDecl(
+                 name='adhesion',
+                 type=ValueType(name='mjtNum'),
+                 doc='adhesive force along the contact normal',
+             ),
+             StructFieldDecl(
+                 name='surfacevel',
+                 type=ArrayType(
+                     inner_type=ValueType(name='mjtNum'),
+                     extents=(3,),
+                 ),
+                 doc='surface velocity (geom[1] - geom[0]): tangent1, 2, spin',
+             ),
+             StructFieldDecl(
                  name='mu',
                  type=ValueType(name='mjtNum'),
                  doc='friction of regularized cone, set by mj_makeConstraint',
-             ),
-             StructFieldDecl(
-                 name='H',
-                 type=ArrayType(
-                     inner_type=ValueType(name='mjtNum'),
-                     extents=(36,),
-                 ),
-                 doc='cone Hessian, set by mj_constraintUpdate',
              ),
              StructFieldDecl(
                  name='dim',
@@ -5403,7 +5620,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='improvement',
                  type=ValueType(name='mjtNum'),
-                 doc='cost reduction, scaled by 1/trace(M(qpos0))',
+                 doc='cost reduction, scaled by 1/trace(M)',
              ),
              StructFieldDecl(
                  name='gradient',
@@ -5581,6 +5798,46 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of non-zeros in constraint Jacobian',
              ),
              StructFieldDecl(
+                 name='efm_active',
+                 type=ValueType(name='int'),
+                 doc='effective metric M+K: 0 off, 1 on, 2 on with general flex CSR',  # pylint: disable=line-too-long
+             ),
+             StructFieldDecl(
+                 name='nefmK',
+                 type=ValueType(name='int'),
+                 doc='number of non-zeros in effective-stiffness CSR',
+             ),
+             StructFieldDecl(
+                 name='nefmcon',
+                 type=ValueType(name='int'),
+                 doc='packed length of the contact rank-1 rows',
+             ),
+             StructFieldDecl(
+                 name='nefmconK',
+                 type=ValueType(name='int'),
+                 doc='size of efm_conK (packed aggregated contact CSR)',
+             ),
+             StructFieldDecl(
+                 name='nefmT',
+                 type=ValueType(name='int'),
+                 doc='number of tendons with terms in the metric',
+             ),
+             StructFieldDecl(
+                 name='nefmA',
+                 type=ValueType(name='int'),
+                 doc='number of actuators with terms in the metric',
+             ),
+             StructFieldDecl(
+                 name='nefmdof',
+                 type=ValueType(name='int'),
+                 doc='number of covered vertex triples in the effective metric',
+             ),
+             StructFieldDecl(
+                 name='nefmL',
+                 type=ValueType(name='int'),
+                 doc='size of efm_L (packed Cholesky factor or island lists)',
+             ),
+             StructFieldDecl(
                  name='nY',
                  type=ValueType(name='int'),
                  doc='number of non-zeros in constraint inverse inertia square root',  # pylint: disable=line-too-long
@@ -5698,6 +5955,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='history buffer',
                  array_extent=('nhistory',),
+             ),
+             StructFieldDecl(
+                 name='plastic',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='plastic state',
+                 array_extent=('nplastic',),
              ),
              StructFieldDecl(
                  name='qacc_warmstart',
@@ -5852,6 +6117,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nbody', 3),
              ),
              StructFieldDecl(
+                 name='xiquat',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='Cartesian orientation of body inertia',
+                 array_extent=('nbody', 4),
+             ),
+             StructFieldDecl(
                  name='ximat',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -5884,6 +6157,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('ngeom', 3),
              ),
              StructFieldDecl(
+                 name='geom_xquat',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='Cartesian geom orientation',
+                 array_extent=('ngeom', 4),
+             ),
+             StructFieldDecl(
                  name='geom_xmat',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -5898,6 +6179,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='Cartesian site position',
                  array_extent=('nsite', 3),
+             ),
+             StructFieldDecl(
+                 name='site_xquat',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='Cartesian site orientation',
+                 array_extent=('nsite', 4),
              ),
              StructFieldDecl(
                  name='site_xmat',
@@ -5980,6 +6269,38 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexelem', 6),
              ),
              StructFieldDecl(
+                 name='flexelem_krot',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='corotated element stiffness (implicit only)',
+                 array_extent=('nflexstiffness',),
+             ),
+             StructFieldDecl(
+                 name='flex_hessian_valid',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtBool'),
+                 ),
+                 doc='Cartesian stretch Hessian cache is current',
+                 array_extent=('nflex',),
+             ),
+             StructFieldDecl(
+                 name='flexvert_hessian',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='symmetric diagonal Hessian blocks',
+                 array_extent=('nflexvert', 6),
+             ),
+             StructFieldDecl(
+                 name='flexedge_hessian',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='oriented off-diagonal Hessian blocks',
+                 array_extent=('nflexedge', 9),
+             ),
+             StructFieldDecl(
                  name='flexedge_J',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -5996,28 +6317,28 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexedge',),
              ),
              StructFieldDecl(
-                 name='flexvert_J',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='flex vertex Jacobian',
-                 array_extent=('nJfv', 2),
-             ),
-             StructFieldDecl(
-                 name='flexvert_length',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='flex vertex lengths',
-                 array_extent=('nflexvert', 2),
-             ),
-             StructFieldDecl(
                  name='bvh_aabb_dyn',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='global bounding box (center, size)',
                  array_extent=('nbvhdynamic', 6),
+             ),
+             StructFieldDecl(
+                 name='flexvert_lambda',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='weighted sum of flex contact multipliers',
+                 array_extent=('nflexvert',),
+             ),
+             StructFieldDecl(
+                 name='flexvert_conage',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='flex contact age: <0 loaded, >0 steps since',
+                 array_extent=('nflexvert',),
              ),
              StructFieldDecl(
                  name='ten_wrapadr',
@@ -6072,8 +6393,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='actuator lengths',
-                 array_extent=('nu',),
+                 doc='actuator lengths, one per force output',
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='moment_rownnz',
@@ -6081,7 +6402,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='number of non-zeros in actuator_moment row',
-                 array_extent=('nu',),
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='moment_rowadr',
@@ -6089,7 +6410,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='int'),
                  ),
                  doc='row start address in colind array',
-                 array_extent=('nu',),
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='moment_colind',
@@ -6116,19 +6437,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nbody', 10),
              ),
              StructFieldDecl(
-                 name='qM',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='inertia (sparse)',
-                 array_extent=('nM',),
-             ),
-             StructFieldDecl(
                  name='M',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='reduced inertia (compressed sparse row)',
+                 doc='inertia (sparse)',
                  array_extent=('nC',),
              ),
              StructFieldDecl(
@@ -6216,8 +6529,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='actuator velocities',
-                 array_extent=('nu',),
+                 doc='actuator velocities, one per force output',
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='cvel',
@@ -6276,6 +6589,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nv',),
              ),
              StructFieldDecl(
+                 name='qfrc_adhesion',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='passive contact adhesion force',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
                  name='qfrc_passive',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -6328,7 +6649,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='sparse LU of (qM - dt*qDeriv)',
+                 doc='sparse LU of (M - dt*qDeriv)',
                  array_extent=('nD',),
              ),
              StructFieldDecl(
@@ -6337,14 +6658,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjtNum'),
                  ),
                  doc='actuator force in actuation space',
-                 array_extent=('nu',),
+                 array_extent=('nout',),
              ),
              StructFieldDecl(
                  name='qfrc_actuator',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='actuator force',
+                 doc='actuator force in joint space',
                  array_extent=('nv',),
              ),
              StructFieldDecl(
@@ -6368,7 +6689,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
                  ),
-                 doc='constraint force',
+                 doc='constraint force (flag ipc: incl. flex contact)',
                  array_extent=('nv',),
              ),
              StructFieldDecl(
@@ -6812,6 +7133,174 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nefc',),
              ),
              StructFieldDecl(
+                 name='efm_c',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='smooth-force shift h*K*qvel',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_diag',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='effective-metric diagonal h*D + h^2*K',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_ck',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='diagonal stiffness h*k, for the smooth shift',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_sdiag',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='diagonal additions to M in the backbone',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_fluid',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc="fluid drag blocks in M's sparsity pattern",
+                 array_extent=('nC',),
+             ),
+             StructFieldDecl(
+                 name='efm_tid',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='ids of tendons with terms in the metric',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
+                 name='efm_ts',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='tendon metric scale h^2*k + h*b, tid indexed',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
+                 name='efm_tk',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='tendon stiffness h*k for shift, tid indexed',
+                 array_extent=('ntendon',),
+             ),
+             StructFieldDecl(
+                 name='efm_aid',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='ids of actuators with terms in the metric',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='efm_as',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='actuator metric scale h^2*gp + h*gv, aid indexed',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='efm_ak',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='actuator stiffness h*gp, aid indexed',
+                 array_extent=('nactuator',),
+             ),
+             StructFieldDecl(
+                 name='efm_ca',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='actuation-stage smooth-force shift',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_K_rownnz',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='effective-stiffness CSR row nonzeros',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_K_rowadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='effective-stiffness CSR row addresses',
+                 array_extent=('nv',),
+             ),
+             StructFieldDecl(
+                 name='efm_K_colind',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='effective-stiffness CSR column indices',
+                 array_extent=('nefmK',),
+             ),
+             StructFieldDecl(
+                 name='efm_K_val',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='effective-stiffness CSR values',
+                 array_extent=('nefmK',),
+             ),
+             StructFieldDecl(
+                 name='efm_dofid',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='block k -> dof address of its vertex triple',
+                 array_extent=('nefmdof',),
+             ),
+             StructFieldDecl(
+                 name='efm_con_ind',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='contact rows, packed [nnz, conid, colind...]',
+                 array_extent=('nefmcon',),
+             ),
+             StructFieldDecl(
+                 name='efm_con_val',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='contact rows, packed [scale, force, val...]',
+                 array_extent=('nefmcon',),
+             ),
+             StructFieldDecl(
+                 name='efm_conK',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='packed aggregated contact lower-triangle CSR',
+                 array_extent=('nefmconK',),
+             ),
+             StructFieldDecl(
+                 name='efm_L',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtNum'),
+                 ),
+                 doc='packed Cholesky factor of M+K or island lists',
+                 array_extent=('nefmL',),
+             ),
+             StructFieldDecl(
                  name='efc_b',
                  type=PointerType(
                      inner_type=ValueType(name='mjtNum'),
@@ -6898,7 +7387,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
          fields=(
              StructFieldDecl(
                  name='autolimits',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='infer "limited" attribute based on range',
              ),
              StructFieldDecl(
@@ -6914,21 +7403,21 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='settotalmass',
                  type=ValueType(name='double'),
-                 doc='rescale masses and inertias; <=0: ignore',
+                 doc='(deprecated) rescale masses and inertias; <=0: ignore',
              ),
              StructFieldDecl(
                  name='balanceinertia',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='automatically impose A + B >= C rule',
              ),
              StructFieldDecl(
                  name='fitaabb',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='meshfit to aabb instead of inertia box',
              ),
              StructFieldDecl(
                  name='degree',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='angles in radians or degrees',
              ),
              StructFieldDecl(
@@ -6941,23 +7430,23 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='discardvisual',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='discard visual geoms in parser',
              ),
              StructFieldDecl(
                  name='usethread',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='use multiple threads to speed up compiler',
              ),
              StructFieldDecl(
                  name='fusestatic',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='fuse static bodies with parent',
              ),
              StructFieldDecl(
                  name='inertiafromgeom',
-                 type=ValueType(name='int'),
-                 doc='use geom inertias (mjtInertiaFromGeom)',
+                 type=ValueType(name='mjtInertiaFromGeom'),
+                 doc='use geom inertias',
              ),
              StructFieldDecl(
                  name='inertiagrouprange',
@@ -6969,18 +7458,33 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='saveinertial',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='save explicit inertial clause for all bodies to XML',
              ),
              StructFieldDecl(
+                 name='savecompiled',
+                 type=ValueType(name='mjtBool'),
+                 doc='save values as compiled, not as written in the spec',
+             ),
+             StructFieldDecl(
+                 name='savecanonical',
+                 type=ValueType(name='mjtBool'),
+                 doc='save quaternions and radians, not the notation of the spec',  # pylint: disable=line-too-long
+             ),
+             StructFieldDecl(
                  name='alignfree',
-                 type=ValueType(name='int'),
+                 type=ValueType(name='mjtBool'),
                  doc='align free joints with inertial frame',
              ),
              StructFieldDecl(
                  name='conflict',
-                 type=ValueType(name='int'),
-                 doc='conflict resolution for attach (mjtConflict)',
+                 type=ValueType(name='mjtConflict'),
+                 doc='conflict resolution for attach',
+             ),
+             StructFieldDecl(
+                 name='passthrough',
+                 type=ValueType(name='mjtPassthrough'),
+                 doc='assets left by reference (bitmask)',
              ),
              StructFieldDecl(
                  name='LRopt',
@@ -7091,7 +7595,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='strippath',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='automatically strip paths from mesh files',
              ),
              StructFieldDecl(
@@ -7200,7 +7704,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='hasImplicitPluginElem',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='already encountered an implicit plugin sensor/actuator',
              ),
              StructFieldDecl(
@@ -7282,7 +7786,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='active',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='is the plugin active',
              ),
              StructFieldDecl(
@@ -7378,7 +7882,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='mocap',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='is this a mocap body',
              ),
              StructFieldDecl(
@@ -7392,6 +7896,16 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='sleep policy',
              ),
              StructFieldDecl(
+                 name='simple',
+                 type=ValueType(name='mjtByte'),
+                 doc='simple body optimization (0: false, 1: auto)',
+             ),
+             StructFieldDecl(
+                 name='fuse',
+                 type=ValueType(name='mjtByte'),
+                 doc='fuse with parent when static (0: false, 1: auto)',
+             ),
+             StructFieldDecl(
                  name='userdata',
                  type=PointerType(
                      inner_type=ValueType(name='mjDoubleVec'),
@@ -7400,7 +7914,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='explicitinertial',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='whether to save the body with explicit inertial clause',
              ),
              StructFieldDecl(
@@ -7458,6 +7972,24 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='alternative orientation',
              ),
              StructFieldDecl(
+                 name='scale',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(3,),
+                 ),
+                 doc="scale of the frame's contents",
+             ),
+             StructFieldDecl(
+                 name='scaling',
+                 type=ValueType(name='mjtScaling'),
+                 doc='physical policy of the scale',
+             ),
+             StructFieldDecl(
+                 name='massscale',
+                 type=ValueType(name='double'),
+                 doc='mass factor of the contents; 0: ratio of volumes',
+             ),
+             StructFieldDecl(
                  name='info',
                  type=PointerType(
                      inner_type=ValueType(name='mjString'),
@@ -7506,8 +8038,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='align',
-                 type=ValueType(name='int'),
-                 doc='align free joint with body com (mjtAlignFree)',
+                 type=ValueType(name='mjtAlignFree'),
+                 doc='align free joint with body com',
              ),
              StructFieldDecl(
                  name='stiffness',
@@ -7523,6 +8055,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='spring reference value: qpos_spring',
              ),
              StructFieldDecl(
+                 name='springyield',
+                 type=ValueType(name='double'),
+                 doc='plastic yield threshold (0: elastic)',
+             ),
+             StructFieldDecl(
                  name='springdamper',
                  type=ArrayType(
                      inner_type=ValueType(name='double'),
@@ -7532,8 +8069,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='limited',
-                 type=ValueType(name='int'),
-                 doc='does joint have limits (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='does joint have limits',
              ),
              StructFieldDecl(
                  name='range',
@@ -7566,8 +8103,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='actfrclimited',
-                 type=ValueType(name='int'),
-                 doc='are actuator forces on joint limited (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='are actuator forces on joint limited',
              ),
              StructFieldDecl(
                  name='actfrcrange',
@@ -7618,7 +8155,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='actgravcomp',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='is gravcomp force applied via actuators',
              ),
              StructFieldDecl(
@@ -7720,11 +8257,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='one-sided friction coefficients: slide, roll, spin',
              ),
              StructFieldDecl(
-                 name='solmix',
-                 type=ValueType(name='double'),
-                 doc='solver mixing for contact pairs',
-             ),
-             StructFieldDecl(
                  name='solref',
                  type=ArrayType(
                      inner_type=ValueType(name='mjtNum'),
@@ -7749,6 +8281,19 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='gap',
                  type=ValueType(name='double'),
                  doc='additional contact detection buffer',
+             ),
+             StructFieldDecl(
+                 name='surfacevel',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(6,),
+                 ),
+                 doc='surface velocity in local frame: linear, angular',
+             ),
+             StructFieldDecl(
+                 name='adhesion',
+                 type=ValueType(name='double'),
+                 doc='adhesive force of contacts',
              ),
              StructFieldDecl(
                  name='mass',
@@ -7797,6 +8342,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='group',
                  type=ValueType(name='int'),
                  doc='group',
+             ),
+             StructFieldDecl(
+                 name='castshadow',
+                 type=ValueType(name='mjtBool'),
+                 doc='does geom cast shadows',
              ),
              StructFieldDecl(
                  name='hfieldname',
@@ -7911,6 +8461,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      extents=(4,),
                  ),
                  doc='rgba when material is omitted',
+             ),
+             StructFieldDecl(
+                 name='meshname',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjString'),
+                 ),
+                 doc='mesh attached to site',
              ),
              StructFieldDecl(
                  name='userdata',
@@ -8050,6 +8607,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='principal point (pixel)',
              ),
              StructFieldDecl(
+                 name='distortion',
+                 type=ArrayType(
+                     inner_type=ValueType(name='float'),
+                     extents=(8,),
+                 ),
+                 doc='lens distortion coefficients',
+             ),
+             StructFieldDecl(
                  name='userdata',
                  type=PointerType(
                      inner_type=ValueType(name='mjDoubleVec'),
@@ -8107,7 +8672,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='active',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='is light active',
              ),
              StructFieldDecl(
@@ -8124,7 +8689,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='castshadow',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='does light cast shadows',
              ),
              StructFieldDecl(
@@ -8154,6 +8719,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='cutoff',
                  type=ValueType(name='float'),
                  doc='OpenGL cutoff',
+             ),
+             StructFieldDecl(
+                 name='softness',
+                 type=ValueType(name='float'),
+                 doc='spotlight edge softness',
              ),
              StructFieldDecl(
                  name='exponent',
@@ -8189,7 +8759,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=PointerType(
                      inner_type=ValueType(name='mjString'),
                  ),
-                 doc='message appended to compiler errorsx',
+                 doc='message appended to compiler errors',
              ),
          ),
      )),
@@ -8232,11 +8802,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      extents=(3,),
                  ),
                  doc='one-sided friction coefficients: slide, roll, spin',
-             ),
-             StructFieldDecl(
-                 name='solmix',
-                 type=ValueType(name='double'),
-                 doc='solver mixing for contact pairs',
              ),
              StructFieldDecl(
                  name='solref',
@@ -8283,18 +8848,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='vertex bounding box half sizes in qpos0',
              ),
              StructFieldDecl(
-                 name='internal',
-                 type=ValueType(name='mjtByte'),
-                 doc='enable internal collisions',
-             ),
-             StructFieldDecl(
                  name='flatskin',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='render flex skin with flat shading',
              ),
              StructFieldDecl(
                  name='selfcollide',
-                 type=ValueType(name='int'),
+                 type=ValueType(name='mjtFlexSelf'),
                  doc='mode for flex self collision',
              ),
              StructFieldDecl(
@@ -8333,7 +8893,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='material',
                  type=PointerType(
-                     inner_type=ValueType(name='mjString'),
+                     inner_type=ValueType(name='mjStringVec'),
                  ),
                  doc='name of material used for rendering',
              ),
@@ -8348,6 +8908,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc="Poisson's ratio",
              ),
              StructFieldDecl(
+                 name='shear',
+                 type=ValueType(name='double'),
+                 doc='1D torsion shear modulus; 0: young / (2 (1 + poisson))',
+             ),
+             StructFieldDecl(
                  name='damping',
                  type=ValueType(name='double'),
                  doc="Rayleigh's damping",
@@ -8358,9 +8923,35 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='thickness (2D only)',
              ),
              StructFieldDecl(
+                 name='stressyield',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(2,),
+                 ),
+                 doc='yield strain thresholds (stretch, bend); 0: elastic',
+             ),
+             StructFieldDecl(
                  name='elastic2d',
                  type=ValueType(name='int'),
                  doc='2D passive forces; 0: none, 1: bending, 2: stretching, 3: both',  # pylint: disable=line-too-long
+             ),
+             StructFieldDecl(
+                 name='elastic3d',
+                 type=ValueType(name='int'),
+                 doc='experimental 3D material (mjSpec only); 0: Saint Venant-Kirchhoff, 1: Stable Neo-Hookean',  # pylint: disable=line-too-long
+             ),
+             StructFieldDecl(
+                 name='section',
+                 type=ValueType(name='mjtFlexSection'),
+                 doc='1D cross-section (mjtFlexSection)',
+             ),
+             StructFieldDecl(
+                 name='sectionsize',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(2,),
+                 ),
+                 doc='1D box cross-section half-sizes',
              ),
              StructFieldDecl(
                  name='cellcount',
@@ -8490,12 +9081,12 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='smoothnormal',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='do not exclude large-angle faces from normals',
              ),
              StructFieldDecl(
                  name='needsdf',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='compute sdf from mesh',
              ),
              StructFieldDecl(
@@ -8544,6 +9135,20 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjIntVec'),
                  ),
                  doc='user texcoord indices',
+             ),
+             StructFieldDecl(
+                 name='usernode',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjDoubleVec'),
+                 ),
+                 doc='user volume node coordinates',
+             ),
+             StructFieldDecl(
+                 name='usertet',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjIntVec'),
+                 ),
+                 doc='user tetrahedral cell indices',
              ),
              StructFieldDecl(
                  name='plugin',
@@ -8764,13 +9369,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='builtin',
-                 type=ValueType(name='int'),
-                 doc='builtin type (mjtBuiltin)',
+                 type=ValueType(name='mjtBuiltin'),
+                 doc='builtin type',
              ),
              StructFieldDecl(
                  name='mark',
-                 type=ValueType(name='int'),
-                 doc='mark type (mjtMark)',
+                 type=ValueType(name='mjtMark'),
+                 doc='mark type',
              ),
              StructFieldDecl(
                  name='rgb1',
@@ -8862,13 +9467,18 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='hflip',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='horizontal flip',
              ),
              StructFieldDecl(
                  name='vflip',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='vertical flip',
+             ),
+             StructFieldDecl(
+                 name='embed',
+                 type=ValueType(name='mjtEmbed'),
+                 doc='pixels in the model, or the file by reference',
              ),
              StructFieldDecl(
                  name='info',
@@ -8900,7 +9510,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='texuniform',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='make texture cube uniform',
              ),
              StructFieldDecl(
@@ -9024,6 +9634,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='additional contact detection buffer',
              ),
              StructFieldDecl(
+                 name='adhesion',
+                 type=ValueType(name='double'),
+                 doc='adhesive force of contacts',
+             ),
+             StructFieldDecl(
                  name='friction',
                  type=ArrayType(
                      inner_type=ValueType(name='double'),
@@ -9096,13 +9711,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='data',
                  type=ArrayType(
                      inner_type=ValueType(name='double'),
-                     extents=(11,),
+                     extents=(12,),
                  ),
                  doc='type-dependent data',
              ),
              StructFieldDecl(
                  name='active',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='is equality initially active',
              ),
              StructFieldDecl(
@@ -9178,6 +9793,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='spring resting length; {-1, -1}: use qpos_spring',
              ),
              StructFieldDecl(
+                 name='springyield',
+                 type=ValueType(name='double'),
+                 doc='plastic yield threshold (0: elastic)',
+             ),
+             StructFieldDecl(
                  name='damping',
                  type=ArrayType(
                      inner_type=ValueType(name='double'),
@@ -9213,12 +9833,12 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='limited',
-                 type=ValueType(name='int'),
-                 doc='does tendon have limits (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='does tendon have limits',
              ),
              StructFieldDecl(
                  name='actfrclimited',
-                 type=ValueType(name='int'),
+                 type=ValueType(name='mjtLimited'),
                  doc='does tendon have actuator force limits',
              ),
              StructFieldDecl(
@@ -9317,6 +9937,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='wrap type',
              ),
              StructFieldDecl(
+                 name='turns',
+                 type=ValueType(name='double'),
+                 doc='turns wound on a cylinder in qpos0; nan: ordinary wrap',
+             ),
+             StructFieldDecl(
                  name='info',
                  type=PointerType(
                      inner_type=ValueType(name='mjString'),
@@ -9336,6 +9961,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjsElement'),
                  ),
                  doc='element type',
+             ),
+             StructFieldDecl(
+                 name='type',
+                 type=ValueType(name='mjtActuator'),
+                 doc='element the actuator is written with',
              ),
              StructFieldDecl(
                  name='gaintype',
@@ -9382,8 +10012,29 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of activation variables',
              ),
              StructFieldDecl(
+                 name='ctrlspec',
+                 type=ValueType(name='int'),
+                 doc='input signature, scoped by gaintype; 0: type default',
+             ),
+             StructFieldDecl(
+                 name='velrange',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(2,),
+                 ),
+                 doc='range of the velocity-setpoint input (pid)',
+             ),
+             StructFieldDecl(
+                 name='ffrange',
+                 type=ArrayType(
+                     inner_type=ValueType(name='double'),
+                     extents=(2,),
+                 ),
+                 doc='range of the feedforward input (pid)',
+             ),
+             StructFieldDecl(
                  name='actearly',
-                 type=ValueType(name='mjtByte'),
+                 type=ValueType(name='mjtBool'),
                  doc='apply next activations to qfrc',
              ),
              StructFieldDecl(
@@ -9453,8 +10104,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='ctrllimited',
-                 type=ValueType(name='int'),
-                 doc='are control limits defined (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='are control limits defined',
              ),
              StructFieldDecl(
                  name='ctrlrange',
@@ -9466,8 +10117,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='forcelimited',
-                 type=ValueType(name='int'),
-                 doc='are force limits defined (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='are force limits defined',
              ),
              StructFieldDecl(
                  name='forcerange',
@@ -9479,8 +10130,8 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
              StructFieldDecl(
                  name='actlimited',
-                 type=ValueType(name='int'),
-                 doc='are activation limits defined (mjtLimited)',
+                 type=ValueType(name='mjtLimited'),
+                 doc='are activation limits defined',
              ),
              StructFieldDecl(
                  name='actrange',
@@ -9812,6 +10463,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='ctrl',
              ),
              StructFieldDecl(
+                 name='plastic',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjDoubleVec'),
+                 ),
+                 doc='plastic',
+             ),
+             StructFieldDecl(
                  name='info',
                  type=PointerType(
                      inner_type=ValueType(name='mjString'),
@@ -9880,6 +10538,13 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='mjsMesh'),
                  ),
                  doc='mesh defaults',
+             ),
+             StructFieldDecl(
+                 name='texture',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjsTexture'),
+                 ),
+                 doc='texture defaults',
              ),
              StructFieldDecl(
                  name='material',
@@ -10104,7 +10769,20 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='orthographic',
                  type=ValueType(name='int'),
-                 doc='0: perspective; 1: orthographic',
+                 doc='0: perspective/fisheye; 1: orthographic',
+             ),
+             StructFieldDecl(
+                 name='projection',
+                 type=ValueType(name='int'),
+                 doc='camera projection (mjtProjection)',
+             ),
+             StructFieldDecl(
+                 name='distortion',
+                 type=ArrayType(
+                     inner_type=ValueType(name='float'),
+                     extents=(8,),
+                 ),
+                 doc='lens distortion coefficients',
              ),
          ),
      )),
@@ -10121,7 +10799,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='dataid',
                  type=ValueType(name='int'),
-                 doc='mesh, hfield or plane id; -1: none; mesh: 2*id or 2*id+1 (hull)',  # pylint: disable=line-too-long
+                 doc='mesh, hfield or plane id; -1: none; mesh: 2*id or 2*id+1 (hull); multi-material flex: material slice index',  # pylint: disable=line-too-long
              ),
              StructFieldDecl(
                  name='objtype',
@@ -10144,6 +10822,16 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='material id; -1: no textured material',
              ),
              StructFieldDecl(
+                 name='texid',
+                 type=ValueType(name='int'),
+                 doc='texture id; -1: none',
+             ),
+             StructFieldDecl(
+                 name='texuniform',
+                 type=ValueType(name='int'),
+                 doc='uniform cube mapping',
+             ),
+             StructFieldDecl(
                  name='texcoord',
                  type=ValueType(name='int'),
                  doc='mesh or flex geom has texture coordinates',
@@ -10159,7 +10847,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                      inner_type=ValueType(name='float'),
                      extents=(3,),
                  ),
-                 doc='size parameters',
+                 doc='size parameters; multi-material flex: (radius, face offset, face count)',  # pylint: disable=line-too-long
              ),
              StructFieldDecl(
                  name='pos',
@@ -10204,6 +10892,19 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='reflectance',
                  type=ValueType(name='float'),
                  doc='reflectance coef',
+             ),
+             StructFieldDecl(
+                 name='texrepeat',
+                 type=ArrayType(
+                     inner_type=ValueType(name='float'),
+                     extents=(2,),
+                 ),
+                 doc='texture repetition for 2d mapping',
+             ),
+             StructFieldDecl(
+                 name='castshadow',
+                 type=ValueType(name='mjtByte'),
+                 doc='does geom cast shadows',
              ),
              StructFieldDecl(
                  name='label',
@@ -10333,6 +11034,11 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  type=ValueType(name='float'),
                  doc='range of effectiveness',
              ),
+             StructFieldDecl(
+                 name='softness',
+                 type=ValueType(name='float'),
+                 doc='spotlight edge softness',
+             ),
          ),
      )),
     ('mjvOption',
@@ -10423,6 +11129,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='flex_layer',
                  type=ValueType(name='int'),
                  doc='element layer to be visualized for 3D flex',
+             ),
+             StructFieldDecl(
+                 name='offset',
+                 type=ArrayType(
+                     inner_type=ValueType(name='float'),
+                     extents=(3,),
+                 ),
+                 doc='offset added to rendered positions',
              ),
          ),
      )),
@@ -10660,7 +11374,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='flags',
                  type=ArrayType(
                      inner_type=ValueType(name='mjtByte'),
-                     extents=(11,),
+                     extents=(12,),
                  ),
                  doc='rendering flags (indexed by mjtRndFlag)',
              ),
@@ -10998,18 +11712,32 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              ),
          ),
      )),
+    ('mjrRendererInfo',
+     StructDecl(
+         name='mjrRendererInfo',
+         declname='struct mjrRendererInfo_',
+         fields=(
+             StructFieldDecl(
+                 name='renderer',
+                 type=PointerType(
+                     inner_type=ValueType(name='char', is_const=True),
+                 ),
+                 doc='renderer family: classic, filament, noop',
+             ),
+             StructFieldDecl(
+                 name='backend',
+                 type=PointerType(
+                     inner_type=ValueType(name='char', is_const=True),
+                 ),
+                 doc='graphics backend: opengl, vulkan; empty if uninitialized',
+             ),
+         ),
+     )),
     ('mjrVertexAttribute',
      StructDecl(
          name='mjrVertexAttribute',
          declname='struct mjrVertexAttribute_',
          fields=(
-             StructFieldDecl(
-                 name='bytes',
-                 type=PointerType(
-                     inner_type=ValueType(name='void', is_const=True),
-                 ),
-                 doc='vertex data',
-             ),
              StructFieldDecl(
                  name='usage',
                  type=ValueType(name='int'),

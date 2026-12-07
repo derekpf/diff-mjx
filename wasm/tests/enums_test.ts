@@ -22,7 +22,7 @@ let mujoco: MainModule;
 describe('Enums', () => {
   beforeAll(async () => {
     mujoco = await loadMujoco();
-  });
+  }, 60_000);
 
   it('mjtDisableBit should exist', () => {
     expect(mujoco.mjtDisableBit).toBeDefined();
@@ -70,6 +70,12 @@ describe('Enums', () => {
 
   it('mjtCone should exist', () => {
     expect(mujoco.mjtCone).toBeDefined();
+  });
+
+  it('mjtSolMix should exist', () => {
+    expect(mujoco.mjtSolMix).toBeDefined();
+    expect(mujoco.mjtSolMix.mjSOLMIX_AVERAGE.value).toBe(0);
+    expect(mujoco.mjtSolMix.mjSOLMIX_SERIES.value).toBe(1);
   });
 
   it('mjtJacobian should exist', () => {
@@ -148,6 +154,14 @@ describe('Enums', () => {
     expect(mujoco.mjtFlexSelf).toBeDefined();
   });
 
+  it('mjtFricMix should exist', () => {
+    expect(mujoco.mjtFricMix).toBeDefined();
+    expect(mujoco.mjtFricMix.mjFRICMIX_MAX.value).toBe(0);
+    expect(mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC.value).toBe(1);
+    expect(mujoco.mjtFricMix.mjFRICMIX_MIN.value).toBe(2);
+    expect((mujoco.mjtFricMix as Record<string, unknown>)['mjFRICMIX_AVG']).toBeUndefined();
+  });
+
   it('mjtSDFType should exist', () => {
     expect(mujoco.mjtSDFType).toBeDefined();
   });
@@ -186,6 +200,10 @@ describe('Enums', () => {
 
   it('mjtMeshBuiltin should exist', () => {
     expect(mujoco.mjtMeshBuiltin).toBeDefined();
+  });
+
+  it('mjtFlexSection should exist', () => {
+    expect(mujoco.mjtFlexSection).toBeDefined();
   });
 
   it('mjtBuiltin should exist', () => {

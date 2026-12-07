@@ -14,16 +14,21 @@
 
 // Tests for engine/engine_util_errmem.c.
 
+#include "src/engine/engine_util_errmem.h"
+
+#include <sys/stat.h>
+
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>  // NOLINT
 #include <string>
+#include <system_error>  // NOLINT
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
 #include "src/engine/engine_crossplatform.h"  // IWYU pragma: keep
-#include "src/engine/engine_util_errmem.h"
 
 extern "C" {
 MJAPI mjfLogHandler _mjPRIVATE_setTlsLogHandler(mjfLogHandler handler);
@@ -53,13 +58,13 @@ static thread_local std::jmp_buf capture_jmp_buf;
 // log handler that captures messages
 void CapturingHandler(const mjLogMessage* msg) {
   captured_msgs.push_back({
-    .level = msg->level,
-    .topic = msg->topic,
-    .subject = msg->subject,
-    .func = msg->func ? msg->func : "",
-    .file = msg->file ? msg->file : "",
-    .line = msg->line,
-    .body = msg->body ? msg->body : "",
+      .level = msg->level,
+      .topic = msg->topic,
+      .subject = msg->subject,
+      .func = msg->func ? msg->func : "",
+      .file = msg->file ? msg->file : "",
+      .line = msg->line,
+      .body = msg->body ? msg->body : "",
   });
   // longjmp on error to prevent exit()
   if (msg->level == mjLOG_ERROR && capture_longjmp) {
@@ -133,7 +138,6 @@ TEST(LogHandlerTest, WarningRecursionGuard) {
 
   EXPECT_EQ(call_count, 1);
 }
-
 
 // ========================= TLS handler override tests =======================
 
@@ -396,9 +400,7 @@ TEST(LegacyCompatTest, LegacyWarningHandlerViaDefault) {
 
   auto old_tls = _mjPRIVATE_setTlsLogHandler(nullptr);
   auto old_global = mju_setLogHandler(nullptr);  // default handler
-  mju_user_warning = [](const char* msg) {
-    legacy_msg = msg;
-  };
+  mju_user_warning = [](const char* msg) { legacy_msg = msg; };
 
   mju_warning("legacy warn %s", "bar");
 
@@ -410,8 +412,6 @@ TEST(LegacyCompatTest, LegacyWarningHandlerViaDefault) {
 }
 
 // ========================= truncation tests (from original) =================
-
-
 
 TEST(TruncationTest, MjuErrorInternal) {
   ScopedCapture cap;
@@ -469,18 +469,14 @@ TEST(BaseNameTest, WindowsPath) {
   EXPECT_STREQ(BaseName("C:\\path\\to\\file.c"), "file.c");
 }
 
-TEST(BaseNameTest, NoSeparator) {
-  EXPECT_STREQ(BaseName("file.c"), "file.c");
-}
+TEST(BaseNameTest, NoSeparator) { EXPECT_STREQ(BaseName("file.c"), "file.c"); }
 
 TEST(BaseNameTest, MixedSeparators) {
   EXPECT_STREQ(BaseName("/mixed\\path/file.c"), "file.c");
   EXPECT_STREQ(BaseName("C:\\mixed/path\\file.c"), "file.c");
 }
 
-TEST(BaseNameTest, EmptyString) {
-  EXPECT_STREQ(BaseName(""), "");
-}
+TEST(BaseNameTest, EmptyString) { EXPECT_STREQ(BaseName(""), ""); }
 
 // ========================= default handler topic filtering ==================
 
@@ -566,6 +562,20 @@ TEST(TimingDiagnosticsTest, EmitsOnReset) {
   EXPECT_FALSE(tmsg->body.empty());
   EXPECT_NE(tmsg->body.find("total"), std::string::npos);
 
+  // mj_resetDataKeyframe also emits diagnostics
+  d->timer[mjTIMER_STEP].number = 50;
+  d->timer[mjTIMER_STEP].duration = 0.005;
+  mj_resetDataKeyframe(m, d, -1);
+  int ntiming = 0;
+  for (const auto& msg : cap.msgs()) {
+    if (msg.level == mjLOG_INFO && msg.topic == mjTOPIC_TIME_STP) {
+      ntiming++;
+      tmsg = &msg;
+    }
+  }
+  EXPECT_EQ(ntiming, 2);
+  EXPECT_NE(tmsg->subject.find("50 steps"), std::string::npos);
+
   mj_deleteData(d);
   mj_deleteModel(m);
   mj_freeLastXML();
@@ -611,6 +621,88 @@ TEST(InitFromEnvEdgeTest, WhitespaceHandling) {
   unsetenv("MUJOCO_LOG_TOPICS");
   mju_clearHandlers();
   mju_setLogConfig(orig);
+}
+
+TEST(MjuFopenTest, AsciiPath) {
+  std::filesystem::path filepath =
+      std::filesystem::path(::testing::TempDir()) / "mju_fopen_ascii_test.txt";
+  const char* content = "hello mujoco";
+
+  // write
+  FILE* fp = mju_fopen(filepath.string().c_str(), "w");
+  ASSERT_NE(fp, nullptr);
+  fputs(content, fp);
+  fclose(fp);
+
+  // read back
+  fp = mju_fopen(filepath.string().c_str(), "r");
+  ASSERT_NE(fp, nullptr);
+  char buf[64] = {0};
+  fgets(buf, sizeof(buf), fp);
+  fclose(fp);
+
+  EXPECT_STREQ(buf, content);
+
+  struct stat file_stat;
+  EXPECT_EQ(mju_stat(filepath.string().c_str(), &file_stat), 0);
+
+  std::filesystem::remove(filepath);
+}
+
+TEST(MjuFopenTest, NonexistentFileReturnsNull) {
+  std::filesystem::path filepath = std::filesystem::path(::testing::TempDir()) /
+                                   "mju_fopen_nonexistent_12345.txt";
+  // make sure it doesn't exist
+  std::filesystem::remove(filepath);
+
+  FILE* fp = mju_fopen(filepath.string().c_str(), "r");
+  EXPECT_EQ(fp, nullptr);
+
+  struct stat file_stat;
+  EXPECT_NE(mju_stat(filepath.string().c_str(), &file_stat), 0);
+}
+
+// helper: get UTF-8 string from a filesystem path
+static std::string PathToUtf8(const std::filesystem::path& p) {
+  auto u8str = p.u8string();
+  return std::string(reinterpret_cast<const char*>(u8str.data()), u8str.size());
+}
+
+TEST(MjuFopenTest, Utf8Path) {
+  // create a temp directory with non-ASCII characters (Japanese)
+  std::filesystem::path utf8_dir =
+      std::filesystem::path(::testing::TempDir()) / u8"mju_fopen_テスト";
+
+  std::error_code ec;
+  std::filesystem::create_directories(utf8_dir, ec);
+  if (ec) {
+    GTEST_SKIP() << "Could not create directory with UTF-8 name: "
+                 << ec.message();
+  }
+
+  std::filesystem::path filepath = utf8_dir / u8"テスト_file.txt";
+  std::string filepath_u8 = PathToUtf8(filepath);
+  const char* content = "utf8 content test";
+
+  // write using mju_fopen
+  FILE* fp = mju_fopen(filepath_u8.c_str(), "w");
+  ASSERT_NE(fp, nullptr) << "mju_fopen failed to create file with UTF-8 path";
+  fputs(content, fp);
+  fclose(fp);
+
+  // read back using mju_fopen
+  fp = mju_fopen(filepath_u8.c_str(), "r");
+  ASSERT_NE(fp, nullptr) << "mju_fopen failed to open existing UTF-8 path";
+  char buf[64] = {0};
+  fgets(buf, sizeof(buf), fp);
+  fclose(fp);
+
+  EXPECT_STREQ(buf, content);
+
+  struct stat file_stat;
+  EXPECT_EQ(mju_stat(filepath_u8.c_str(), &file_stat), 0);
+
+  std::filesystem::remove_all(utf8_dir);
 }
 
 }  // namespace

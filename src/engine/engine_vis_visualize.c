@@ -24,6 +24,7 @@
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjvisualize.h>
 #include "engine/engine_array_safety.h"
+#include "engine/engine_core_smooth.h"
 #include "engine/engine_core_util.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_name.h"
@@ -51,6 +52,20 @@ static void f2f(float* dest, const float* src, int n) {
 }
 
 
+// return whether visualization option has a non-zero offset
+static int hasOffset(const mjvOption* opt) {
+  return opt->offset[0] || opt->offset[1] || opt->offset[2];
+}
+
+
+// add visualization option offset to position
+static void addOffset(float pos[3], const mjvOption* opt) {
+  pos[0] += opt->offset[0];
+  pos[1] += opt->offset[1];
+  pos[2] += opt->offset[2];
+}
+
+
 // make text label
 static void makeLabel(const mjModel* m, mjtObj type, int id, char* label) {
   const char* typestr = mju_type2Str(type);
@@ -73,7 +88,7 @@ static void makeLabel(const mjModel* m, mjtObj type, int id, char* label) {
 
 
 // convert HSV to RGB
-void hsv2rgb(float *RGB, float H, float S, float V) {
+void mjv_hsv2rgb(float *RGB, float H, float S, float V) {
   float R, G, B;
 
   if (S <= 0) {
@@ -131,7 +146,7 @@ static void islandColor(float rgba[4], int h, int awake) {
     saturation *= 0.7;
   }
 
-  hsv2rgb(rgba, hue, saturation, value);
+  mjv_hsv2rgb(rgba, hue, saturation, value);
   rgba[3] = 1;
 }
 
@@ -153,9 +168,9 @@ static void mixcolor(float rgba[4], const float ref[4], int flg1, int flg2) {
 }
 
 
-// a body is static if it is welded to the world and is not a mocap body or descendant thereof
+// a body is static if it is welded to the world (mocap subtrees are their own weld)
 static int bodycategory(const mjModel* m, int bodyid) {
-  if (m->body_weldid[bodyid] == 0 && m->body_mocapid[m->body_rootid[bodyid]] == -1) {
+  if (m->body_weldid[bodyid] == 0) {
     return mjCAT_STATIC;
   } else {
     return mjCAT_DYNAMIC;
@@ -241,6 +256,10 @@ static void setMaterial(const mjModel* m, mjvGeom* geom, int matid, const float*
   // set texture
   if (flags[mjVIS_TEXTURE] && matid >= 0) {
     geom->matid = matid;
+    geom->texid = m->mat_texid[matid*mjNTEXROLE + mjTEXROLE_RGB];
+    geom->texuniform = m->mat_texuniform[matid];
+    geom->texrepeat[0] = m->mat_texrepeat[2*matid];
+    geom->texrepeat[1] = m->mat_texrepeat[2*matid+1];
   }
 
   // scale alpha for dynamic geoms only
@@ -333,13 +352,19 @@ void mjv_initGeom(mjvGeom* geom, int type, const mjtNum* size,
       geom->size[2] = (float)size[1];
       break;
 
+    case mjGEOM_DISC:
+      geom->size[0] = (float)size[0];
+      geom->size[1] = (float)size[1];
+      geom->size[2] = 0.0f;
+      break;
+
     default:
       mju_n2f(geom->size, size, 3);
     }
   } else {
     geom->size[0] = 0.1f;
-    geom->size[1] = 0.1f;
-    geom->size[2] = 0.1f;
+    geom->size[1] = (type == mjGEOM_DISC) ? 0.0f : 0.1f;
+    geom->size[2] = (type == mjGEOM_DISC) ? 0.0f : 0.1f;
   }
 
   // set pos
@@ -379,11 +404,16 @@ void mjv_initGeom(mjvGeom* geom, int type, const mjtNum* size,
   // set defaults that cannot be assigned via this function
   geom->dataid       = -1;
   geom->matid        = -1;
+  geom->texid        = -1;
+  geom->texuniform   = 0;
+  geom->texrepeat[0] = 0;
+  geom->texrepeat[1] = 0;
   geom->texcoord     = 0;
   geom->emission     = 0;
   geom->specular     = 0.5;
   geom->shininess    = 0.5;
   geom->reflectance  = 0;
+  geom->castshadow   = 1;
   geom->label[0]     = 0;
   geom->modelrbound  = 0;
 }
@@ -469,13 +499,26 @@ void mjv_cameraFrame(mjtNum headpos[3], mjtNum forward[3], mjtNum up[3], mjtNum 
         right[2] = 0;
       }
       if (headpos) {
-        mju_addScl3(headpos, cam->lookat, forward, -cam->distance);
+        if (cam->type == mjCAMERA_TRACKING && cam->trackbodyid >= 0) {
+          if (!d) {
+            mjERROR("data pointer is NULL");
+          }
+          mju_addScl3(headpos, d->subtree_com + 3*cam->trackbodyid, forward, -cam->distance);
+        } else {
+          mju_addScl3(headpos, cam->lookat, forward, -cam->distance);
+        }
       }
       break;
     }
 
     case mjCAMERA_FIXED: {
       const int cid = cam->fixedcamid;
+      if (cid < 0) {
+        mjERROR("fixed camera id is outside valid range");
+      }
+      if (!d) {
+        mjERROR("data pointer is NULL");
+      }
       const mjtNum* mat = d->cam_xmat + 9*cid;
       if (forward) {
         forward[0] = -mat[2];
@@ -516,7 +559,7 @@ void mjv_cameraFrustum(float zver[2], float zhor[2], float zclip[2], const mjMod
   switch (cam->type) {
   case mjCAMERA_FREE:
   case mjCAMERA_TRACKING:
-    orthographic = m->vis.global.orthographic;
+    orthographic = cam->orthographic;
     fovy = m->vis.global.fovy;
     break;
 
@@ -543,7 +586,14 @@ void mjv_cameraFrustum(float zver[2], float zhor[2], float zclip[2], const mjMod
   const float znear = m->vis.map.znear * m->stat.extent;
 
   if (orthographic) {
-    if (zver) zver[0] = zver[1] = fovy / 2;
+    if (zver) {
+      if (cam->type == mjCAMERA_FIXED) {
+        zver[0] = zver[1] = fovy / 2;
+      } else {
+        // match the height of the perspective view at the lookat point
+        zver[0] = zver[1] = cam->distance * mju_tan(fovy * mjPI/360.0);
+      }
+    }
     if (zhor) zhor[0] = zhor[1] = 0.0f;
   } else if (intrinsic) {
     getFrustum(zver, zhor, znear, intrinsic, sensorsize);
@@ -556,6 +606,23 @@ void mjv_cameraFrustum(float zver[2], float zhor[2], float zclip[2], const mjMod
     zclip[0] = znear;
     zclip[1] = m->vis.map.zfar * m->stat.extent;
   }
+}
+
+
+// moves the eye of an orthographic free or tracking camera behind the model, extends zfar to match
+void mjv_orthographicEye(mjtNum headpos[3], float zclip[2], const mjModel* m,
+                         const mjtNum lookat[3], const mjtNum forward[3]) {
+  // put the eye one extent behind the model's bounding sphere, wherever the lookat point is, so
+  // that zooming in does not clip the model at the near plane; the sphere comes from the model
+  // statistics, so geometry that moves far from both its center and the lookat point can still end
+  // up behind the eye
+  mjtNum offset[3];
+  mju_sub3(offset, lookat, m->stat.center);
+  mjtNum eye_distance = mju_norm3(offset) + 2.0*m->stat.extent;
+  mju_addScl3(headpos, lookat, forward, -eye_distance);
+
+  // keep the far side of the model in front of the far plane
+  zclip[1] = mjMAX(zclip[1], (float)(2.0*eye_distance));
 }
 
 
@@ -656,7 +723,48 @@ static void addContactGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
         mjSNPRINTF(thisgeom->label, "%s | %s", contactlabel[0], contactlabel[1]);
       }
 
+      float contactrgba[4];
+      f2f(contactrgba, thisgeom->rgba, 4);
       releaseGeom(&thisgeom, scn);
+
+      // surface velocity: relative to static side, or symmetric if both move
+      if (efc_adr >= 0 && con->dim > 1 && (con->surfacevel[0] || con->surfacevel[1])) {
+        const mjtNum kVelocityMap = 0.5;  // units of time: arrow length = velocity * kVelocityMap
+        mjtNum vw[3];
+        mju_scl3(vw, con->frame + 3, -con->surfacevel[0]);
+        mju_addToScl3(vw, con->frame + 6, -con->surfacevel[1]);
+        if (mju_norm3(vw) >= mjMINVAL) {
+          int movable[2] = {0, 0};
+          for (int k=0; k < 2; k++) {
+            if (con->geom[k] >= 0) {
+              movable[k] = (m->body_treeid[m->geom_bodyid[con->geom[k]]] >= 0);
+            } else {
+              int body[mjMAXFLEXINTERPW];
+              int nb = mj_contactBodyWeight(m, d, con, k, body, NULL);
+              for (int j=0; j < nb; j++) {
+                if (m->body_treeid[body[j]] >= 0) {
+                  movable[k] = 1;
+                  break;
+                }
+              }
+            }
+          }
+          if (movable[0] && !movable[1]) {
+            mju_scl3(vw, vw, -1);
+          }
+
+          mjtNum to[3];
+          mju_addScl3(to, con->pos, vw, kVelocityMap);
+          thisgeom = acquireGeom(scn, i, category, objtype);
+          if (!thisgeom) {
+            return;
+          }
+          int arrow = (movable[0] == movable[1]) ? mjGEOM_ARROW2 : mjGEOM_ARROW;
+          mjv_connector(thisgeom, arrow, m->vis.scale.forcewidth * scl, con->pos, to);
+          f2f(thisgeom->rgba, contactrgba, 4);
+          releaseGeom(&thisgeom, scn);
+        }
+      }
     }
 
     // mat = contact frame rotation matrix (normal along x)
@@ -745,6 +853,99 @@ static void addContactGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
 }
 
 
+// compute material id of the element that owns each shell fragment of flex f
+static void flexShellMatid(const mjModel* m, mjData* d, int f, int* shell_matid) {
+  int dim = m->flex_dim[f];
+  int vertnum = m->flex_vertnum[f];
+  int elemadr = m->flex_elemadr[f];
+  int elemnum = m->flex_elemnum[f];
+  int shellnum = m->flex_shellnum[f];
+  const int* elemdata = m->flex_elem + m->flex_elemdataadr[f];
+  const int* shelldata = m->flex_shell + m->flex_shelldataadr[f];
+
+  // build vertex-to-element adjacency (CSR) for O(nelem + nshell) lookup
+  mj_markStack(d);
+  int* v_cnt = mjSTACKALLOC(d, vertnum, int);
+  int* v_adr = mjSTACKALLOC(d, vertnum, int);
+  int* v_elem = mjSTACKALLOC(d, (dim+1)*elemnum, int);
+  mju_zeroInt(v_cnt, vertnum);
+  for (int i=0; i < (dim+1)*elemnum; i++) {
+    v_cnt[elemdata[i]]++;
+  }
+  v_adr[0] = 0;
+  for (int v=0; v < vertnum-1; v++) {
+    v_adr[v+1] = v_adr[v] + v_cnt[v];
+  }
+  mju_zeroInt(v_cnt, vertnum);
+  for (int e=0; e < elemnum; e++) {
+    const int* edata = elemdata + e*(dim+1);
+    for (int j=0; j < dim+1; j++) {
+      int v = edata[j];
+      v_elem[v_adr[v] + v_cnt[v]++] = e;
+    }
+  }
+
+  // find owning element of each shell fragment among elements incident to sdata[0]
+  int first = m->flex_matid[elemadr];
+  for (int s=0; s < shellnum; s++) {
+    const int* sdata = shelldata + s*dim;
+    int v0 = sdata[0];
+    int matid = first;
+    for (int idx=0; idx < v_cnt[v0]; idx++) {
+      int e = v_elem[v_adr[v0] + idx];
+      const int* edata = elemdata + e*(dim+1);
+      int match = 1;
+      for (int k=1; k < dim; k++) {
+        int found = 0;
+        for (int j=0; j < dim+1; j++) {
+          if (edata[j] == sdata[k]) {
+            found = 1;
+            break;
+          }
+        }
+        if (!found) {
+          match = 0;
+          break;
+        }
+      }
+      if (match) {
+        matid = m->flex_matid[elemadr+e];
+        break;
+      }
+    }
+    shell_matid[s] = matid;
+  }
+  mj_freeStack(d);
+}
+
+
+// collect unique material ids used by flex f in order of first appearance
+static int flexUniqueMatids(const mjModel* m, int f, const mjvOption* opt, int* matids, int maxmat) {
+  int elemadr = m->flex_elemadr[f];
+  int elemnum = m->flex_elemnum[f];
+  if (elemnum <= 0 || opt->flags[mjVIS_ISLAND]) {
+    matids[0] = elemnum > 0 ? m->flex_matid[elemadr] : -1;
+    return 1;
+  }
+
+  int nmat = 0;
+  for (int e=0; e < elemnum; e++) {
+    int matid = m->flex_matid[elemadr+e];
+    int found = 0;
+    for (int k=0; k < nmat; k++) {
+      if (matids[k] == matid) {
+        found = 1;
+        break;
+      }
+    }
+    if (!found && nmat < maxmat) {
+      matids[nmat++] = matid;
+    }
+  }
+  return nmat ? nmat : 1;
+}
+
+
 static void addFlexGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
                          const mjvPerturb* pert, int catmask, mjvScene* scn) {
   const int category = mjCAT_DYNAMIC;
@@ -756,85 +957,101 @@ static void addFlexGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     return;
   }
 
+  mj_markStack(d);
+  int maxmat = m->nmat + 1;
+  int* matids = mjSTACKALLOC(d, maxmat, int);
+
   for (int i=0; i < m->nflex; i++) {
     if (!vopt->flexgroup[mjMAX(0, mjMIN(mjNGROUP-1, m->flex_group[i]))]) {
       continue;
     }
 
-    mjvGeom* thisgeom = acquireGeom(scn, i, category, mjOBJ_FLEX);
-    if (!thisgeom) {
-      return;
-    }
+    int nmat = flexUniqueMatids(m, i, vopt, matids, maxmat);
+    for (int k=0; k < nmat; k++) {
+      mjvGeom* thisgeom = acquireGeom(scn, i, category, mjOBJ_FLEX);
+      if (!thisgeom) {
+        mj_freeStack(d);
+        return;
+      }
 
-    // construct geom, pos = first vertex
-    mjv_initGeom(thisgeom, mjGEOM_FLEX, NULL,
-                  d->flexvert_xpos + 3*m->flex_vertadr[i], NULL, NULL);
-    thisgeom->size[0] = m->flex_radius[i];
-    setMaterial(m, thisgeom, m->flex_matid[i], m->flex_rgba+4*i, vopt->flags);
+      // construct geom, pos = first vertex
+      // for multi-material flexes, dataid is the slice index and size[1..2] hold
+      // the face offset and face count populated in mjv_updateActiveFlex
+      mjv_initGeom(thisgeom, mjGEOM_FLEX, NULL,
+                    d->flexvert_xpos + 3*m->flex_vertadr[i], NULL, NULL);
+      thisgeom->dataid = (nmat > 1) ? k : -1;
+      thisgeom->size[0] = m->flex_radius[i];
+      if (nmat > 1) {
+        thisgeom->size[1] = 0;
+        thisgeom->size[2] = 0;
+      }
+      setMaterial(m, thisgeom, matids[k], m->flex_rgba+4*i, vopt->flags);
 
-    // override if visualizing islands
-    if (vopt->flags[mjVIS_ISLAND]) {
-      // find first dynamic body in flex
-      int bodyid = -1;
-      if (m->flex_interp[i]) {
-        int nodeadr = m->flex_nodeadr[i];
-        for (int j=0; j < m->flex_nodenum[i] && bodyid < 0; j++) {
-          int b = m->flex_nodebodyid[nodeadr+j];
-          if (m->body_treeid[b] >= 0) bodyid = b;
+      // override if visualizing islands
+      if (vopt->flags[mjVIS_ISLAND]) {
+        // find first dynamic body in flex
+        int bodyid = -1;
+        if (m->flex_interp[i]) {
+          int nodeadr = m->flex_nodeadr[i];
+          for (int j=0; j < m->flex_nodenum[i] && bodyid < 0; j++) {
+            int b = m->flex_nodebodyid[nodeadr+j];
+            if (m->body_treeid[b] >= 0) bodyid = b;
+          }
+        } else {
+          int vertadr = m->flex_vertadr[i];
+          for (int j=0; j < m->flex_vertnum[i] && bodyid < 0; j++) {
+            int b = m->flex_vertbodyid[vertadr+j];
+            if (m->body_treeid[b] >= 0) bodyid = b;
+          }
         }
+
+        if (bodyid >= 0) {
+          // strip material
+          thisgeom->matid = -1;
+
+          int weld_id = m->body_weldid[bodyid];
+          int dof = m->body_dofadr[weld_id];
+          int island = d->nisland ? d->dof_island[dof] : -1;
+          int h = island >= 0 ? d->island_dofadr[island] : -1;
+          int awake = d->body_awake[bodyid];
+
+          // if sleep is enabled, color by first tree dof
+          if (h == -1 && mjENABLED(mjENBL_SLEEP)) {
+            int tree = m->dof_treeid[dof];
+            if (!awake) tree = mj_sleepCycle(d->tree_asleep, m->ntree, tree);
+            h = m->tree_dofadr[tree];
+          }
+
+          islandColor(thisgeom->rgba, h, awake);
+        }
+      }
+
+      // set texcoord
+      if (m->flex_texcoordadr[i] >= 0) {
+        thisgeom->texcoord = 1;
       } else {
-        int vertadr = m->flex_vertadr[i];
-        for (int j=0; j < m->flex_vertnum[i] && bodyid < 0; j++) {
-          int b = m->flex_vertbodyid[vertadr+j];
-          if (m->body_treeid[b] >= 0) bodyid = b;
-        }
-      }
-
-      if (bodyid >= 0) {
-        // strip material
         thisgeom->matid = -1;
-
-        int weld_id = m->body_weldid[bodyid];
-        int dof = m->body_dofadr[weld_id];
-        int island = d->nisland ? d->dof_island[dof] : -1;
-        int h = island >= 0 ? d->island_dofadr[island] : -1;
-        int awake = d->body_awake[bodyid];
-
-        // if sleep is enabled, color by first tree dof
-        if (h == -1 && mjENABLED(mjENBL_SLEEP)) {
-          int tree = m->dof_treeid[dof];
-          if (!awake) tree = mj_sleepCycle(d->tree_asleep, m->ntree, tree);
-          h = m->tree_dofadr[tree];
-        }
-
-        islandColor(thisgeom->rgba, h, awake);
       }
-    }
 
-    // set texcoord
-    if (m->flex_texcoordadr[i] >= 0) {
-      thisgeom->texcoord = 1;
-    } else {
-      thisgeom->matid = -1;
-    }
+      // glow flex if selected
+      if (pert->flexselect == i) {
+        markselected(&m->vis, thisgeom);
+      }
 
-    // glow flex if selected
-    if (pert->flexselect == i) {
-      markselected(&m->vis, thisgeom);
-    }
+      // skip if alpha is 0
+      if (thisgeom->rgba[3] == 0) {
+        continue;
+      }
 
-    // skip if alpha is 0
-    if (thisgeom->rgba[3] == 0) {
-      continue;
-    }
+      // vopt->label (only on first part of multi-material flex)
+      if (vopt->label == mjLABEL_FLEX && k == 0) {
+        makeLabel(m, mjOBJ_FLEX, i, thisgeom->label);
+      }
 
-    // vopt->label
-    if (vopt->label == mjLABEL_FLEX) {
-      makeLabel(m, mjOBJ_FLEX, i, thisgeom->label);
+      releaseGeom(&thisgeom, scn);
     }
-
-    releaseGeom(&thisgeom, scn);
   }
+  mj_freeStack(d);
 }
 
 
@@ -920,8 +1137,9 @@ static void addGeomGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
                   d->geom_xpos+3*i, d->geom_xmat+9*i, NULL);
     thisgeom->dataid = m->geom_dataid[i];
 
-    // copy rbound from model
+    // copy rbound and castshadow from model
     thisgeom->modelrbound = (float)m->geom_rbound[i];
+    thisgeom->castshadow = m->geom_castshadow[i];
 
     // set material properties
     float* rgba = m->geom_rgba+4*i;
@@ -1057,8 +1275,29 @@ static void addSiteGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     }
 
     // construct geom
-    mjv_initGeom(thisgeom, m->site_type[i], m->site_size+3*i,
-                  d->site_xpos+3*i, d->site_xmat+9*i, NULL);
+    const mjtNum* pos = d->site_xpos+3*i;
+    const mjtNum* mat = d->site_xmat+9*i;
+    mjtNum meshpos[3], meshmat[9];
+    if (m->site_type[i] == mjGEOM_MESH && m->site_dataid[i] >= 0) {
+      int meshid = m->site_dataid[i];
+      mjtNum xquat[4];
+      mju_mulMatVec3(meshpos, mat, m->mesh_pos+3*meshid);
+      mju_addTo3(meshpos, pos);
+      mju_mulQuat(xquat, d->site_xquat+4*i, m->mesh_quat+4*meshid);
+      mju_quat2Mat(meshmat, xquat);
+      pos = meshpos;
+      mat = meshmat;
+    }
+
+    mjv_initGeom(thisgeom, m->site_type[i], m->site_size+3*i, pos, mat, NULL);
+    thisgeom->dataid = m->site_dataid[i];
+
+    // set texcoord
+    if (m->site_type[i] == mjGEOM_MESH &&
+        m->site_dataid[i] >= 0 &&
+        m->mesh_texcoordadr[m->site_dataid[i]] >= 0) {
+      thisgeom->texcoord = 1;
+    }
 
     // set material if given
     setMaterial(m, thisgeom, m->site_matid[i], m->site_rgba+4*i, vopt->flags);
@@ -1078,6 +1317,14 @@ static void addSiteGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
       makeLabel(m, mjOBJ_SITE, i, thisgeom->label);
     }
 
+    // mesh: 2*i is original, 2*i+1 is convex hull
+    if (m->site_type[i] == mjGEOM_MESH) {
+      thisgeom->dataid *= 2;
+      if (m->mesh_graphadr[m->site_dataid[i]] >= 0 && vopt->flags[mjVIS_CONVEXHULL]) {
+        thisgeom->dataid += 1;
+      }
+    }
+
     releaseGeom(&thisgeom, scn);
   }
 }
@@ -1086,12 +1333,18 @@ static void addSiteGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
 int mjv_isCatenary(const mjModel* m, const mjData* d, int i, mjtNum* length) {
   int has_stiffness = m->tendon_stiffness[i] ||
                       !mju_isZero(m->tendon_stiffnesspoly+mjNPOLY*i, mjNPOLY);
+  const mjtNum* lengthspring = m->tendon_plasticadr[i] >= 0 ?
+                               d->plastic + m->tendon_plasticadr[i] :
+                               m->tendon_lengthspring + 2*i;
 
-  // tendon has a deadband spring
-  int limitedspring =
-    has_stiffness                         &&    // positive stiffness
-    m->tendon_lengthspring[2*i] == 0      &&    // range lower-bound is 0
-    m->tendon_lengthspring[2*i+1] > 0;          // range upper-bound is positive
+  // cable: spatial tendon with spring range [0, L], L > 0 (damper does not act while slack)
+  int is_cable =
+    m->tendon_type[i] == mjTENDON_SPATIAL &&    // spatial tendon
+    lengthspring[0] == 0                  &&    // range lower-bound is 0
+    lengthspring[1] > 0;                        // range upper-bound is positive
+
+  // tendon is a cable with positive stiffness
+  int limitedspring = has_stiffness && is_cable;
 
   // tendon has a simple length constraint, but is currently not limited
   mjtNum ten_length = d->ten_length[i];
@@ -1111,12 +1364,12 @@ int mjv_isCatenary(const mjModel* m, const mjData* d, int i, mjtNum* length) {
     mju_norm3(m->opt.gravity) > mjMINVAL  &&    // gravity strictly nonzero
     m->tendon_num[i] == 2                 &&    // only two sites on the tendon
     (limitedspring != limitedconstraint)  &&    // either spring or constraint length limits
-    !has_damping                          &&    // no damping
+    (is_cable || !has_damping)            &&    // no slack damping
     m->tendon_frictionloss[i] == 0;             // no frictionloss
 
   // no actuator
   if (draw_catenary) {
-    for (int j=0; j < m->nu; j++) {
+    for (int j=0; j < m->nactuator; j++) {
       if (m->actuator_trntype[j] == mjTRN_TENDON && m->actuator_trnid[2*j] == i) {
         draw_catenary = 0;
         break;
@@ -1129,11 +1382,194 @@ int mjv_isCatenary(const mjModel* m, const mjData* d, int i, mjtNum* length) {
     if (limitedconstraint) {
       *length = m->tendon_range[2*i+1];
     } else {
-      *length = m->tendon_lengthspring[2*i+1];
+      *length = lengthspring[1];
     }
   }
 
   return draw_catenary;
+}
+
+
+// points along geodesic on sphere or cylinder, returns number of points
+int mjv_geodesic(mjtNum* pts, int npts, const mjtNum xpos[3], const mjtNum xmat[9],
+                 mjtNum radius, int type, const mjtNum wpnt[12]) {
+  const mjtNum* x1 = wpnt + 0;  // incoming site before wrapping geom
+  const mjtNum* p1 = wpnt + 3;  // entry tangent point on geom surface
+  const mjtNum* p2 = wpnt + 6;  // exit tangent point on geom surface
+  const mjtNum* x2 = wpnt + 9;  // outgoing site after wrapping geom
+
+  // coincident endpoints: skip segment
+  if (mju_dist3(p1, p2) < mjMINVAL) {
+    return 0;
+  }
+  if (npts <= 2 || radius < mjMINVAL) {
+    mju_copy3(pts+0, p1);
+    mju_copy3(pts+3, p2);
+    return 2;
+  }
+
+  // radial vectors from geom center
+  mjtNum r1[3], r2[3], w[3] = {0, 0, 0};
+  mju_sub3(r1, p1, xpos);
+  mju_sub3(r2, p2, xpos);
+
+  // cylinder: project radial vectors perpendicular to cylinder axis
+  mjtNum z1 = 0, z2 = 0;
+  if (type == mjGEOM_CYLINDER) {
+    w[0] = xmat[2];
+    w[1] = xmat[5];
+    w[2] = xmat[8];
+    z1 = mju_dot3(w, r1);
+    z2 = mju_dot3(w, r2);
+    mju_addToScl3(r1, w, -z1);
+    mju_addToScl3(r2, w, -z2);
+  }
+
+  // first basis vector u = normalize(r1)
+  mjtNum u[3];
+  mju_copy3(u, r1);
+  if (mju_normalize3(u) < mjMINVAL) {
+    mju_copy3(pts+0, p1);
+    mju_copy3(pts+3, p2);
+    return 2;
+  }
+
+  // incoming and outgoing tangent vectors: t1 = p1 - x1, t2 = x2 - p2
+  mjtNum t1[3], t2[3], n1[3], n2[3], normal[3];
+  mju_sub3(t1, p1, x1);
+  mju_sub3(t2, x2, p2);
+  mju_cross(n1, r1, t1);
+  mju_cross(n2, r2, t2);
+  mju_add3(normal, n1, n2);
+
+  // determine orbit normal
+  if (type == mjGEOM_CYLINDER) {
+    mjtNum dot = mju_dot3(w, normal);
+    if (mju_abs(dot) < mjMINVAL) {
+      mju_cross(normal, r1, r2);
+      dot = mju_dot3(w, normal);
+    }
+    mju_scl3(normal, w, dot >= 0 ? 1 : -1);
+  } else {
+    if (mju_normalize3(normal) < mjMINVAL) {
+      mju_cross(normal, r1, r2);
+      if (mju_normalize3(normal) < mjMINVAL) {
+        mju_copy3(pts+0, p1);
+        mju_copy3(pts+3, p2);
+        return 2;
+      }
+    }
+  }
+
+  // second basis vector v = normalize(normal x u)
+  mjtNum v[3];
+  mju_cross(v, normal, u);
+  if (mju_normalize3(v) < mjMINVAL) {
+    mju_copy3(pts+0, p1);
+    mju_copy3(pts+3, p2);
+    return 2;
+  }
+
+  // wrap angle in [0, 2*pi)
+  mjtNum angle = mju_atan2(mju_dot3(v, r2), mju_dot3(u, r2));
+  if (angle < -1e-6) {
+    angle += 2*mjPI;
+  } else if (angle < 0) {
+    angle = 0;
+  }
+
+  // number of segments proportional to wrap angle
+  int nsegments = mjMIN(npts-1, mjMAX(1, mju_round((npts-1) * angle / mjPI)));
+
+  // start point
+  mju_copy3(pts+0, p1);
+
+  // interior points along geodesic arc
+  for (int k=1; k < nsegments; k++) {
+    mjtNum t = (mjtNum)k / nsegments;
+    mjtNum theta = t * angle;
+    mju_copy3(pts+3*k, xpos);
+    mju_addToScl3(pts+3*k, u, radius*mju_cos(theta));
+    mju_addToScl3(pts+3*k, v, radius*mju_sin(theta));
+    mju_addToScl3(pts+3*k, w, z1 + t*(z2 - z1));
+  }
+
+  // end point
+  mju_copy3(pts+3*nsegments, p2);
+
+  return nsegments + 1;
+}
+
+
+// points along the turns of a spool wrap of tendon i, from the wrap point at address adr of the
+// path in mjData to the next; returns number of points, 0 if the wrap is not a spool wrap
+int mjv_spool(const mjModel* m, const mjData* d, int i, int adr, mjtNum* pts, int npts) {
+  int wrapadr = m->tendon_adr[i], wrapend = wrapadr + m->tendon_num[i];
+  int p = d->ten_wrapadr[i], pend = p + d->ten_wrapnum[i];
+
+  // walk the wrap objects in lockstep with the path computed by mj_tendon, up to adr
+  for (; wrapadr < wrapend && p < adr; wrapadr++) {
+    int type = m->wrap_type[wrapadr];
+    if (type == mjWRAP_PULLEY || type == mjWRAP_SITE) {
+      p++;
+    } else if (p < pend && d->wrap_obj[p] == m->wrap_objid[wrapadr]) {
+      p += 2;
+    }
+  }
+
+  // not the first wrap point of a spool wrap: nothing to do
+  if (p != adr || wrapadr >= wrapend || m->wrap_type[wrapadr] != mjWRAP_SPOOL ||
+      d->wrap_obj[adr] != m->wrap_objid[wrapadr] || !pts || npts < 2) {
+    return 0;
+  }
+
+  // arc from the anchor, the wrap points and the reference point
+  int geomid = m->wrap_objid[wrapadr];
+  const mjtNum* xpos = d->geom_xpos + 3*geomid;
+  const mjtNum* xmat = d->geom_xmat + 9*geomid;
+  mjtNum radius = m->geom_size[3*geomid];
+  const mjtNum* ref = m->wrap_type[wrapadr+1] == mjWRAP_SITE
+                          ? d->site_xpos + 3*m->wrap_objid[wrapadr+1]
+                          : d->geom_xpos + 3*m->wrap_objid[wrapadr+1];
+  const mjtNum* x[4] = {d->site_xpos + 3*m->wrap_objid[wrapadr-1], d->wrap_xpos + 3*adr,
+                        d->wrap_xpos + 3*adr + 3, ref};
+  mjtNum loc[4][3];
+  for (int k=0; k < 4; k++) {
+    mjtNum dif[3];
+    mju_sub3(dif, x[k], xpos);
+    mju_mulMatTVec3(loc[k], xmat, dif);
+  }
+  mjtNum wind = mj_spoolChainWind(m, d, wrapadr, loc[0], loc[3]);
+  mjtNum arc = mj_spoolChainArc(wind, loc[0], loc[1], loc[2], loc[3]);
+
+  // segments per turn: from the quality setting, reduced down to 16 if the turns do not fit;
+  // whole turns are left out if they do not fit at 16 segments per turn
+  mjtNum turns = mju_abs(arc) / (2*mjPI);
+  mjtNum maxturns = (npts - 1) / 16.0;
+  if (turns > maxturns) {
+    mjtNum nskip = mju_min(mju_ceil(turns - maxturns), mju_floor(turns));
+    turns -= nskip;
+    arc -= (arc > 0 ? 1 : -1) * 2*mjPI*nskip;
+  }
+  mjtNum nslice = turns > mjMINVAL ? mju_min(m->vis.quality.numslices, (npts-1) / turns) : 1;
+  int nsegments = mjMAX(1, mjMIN(npts-1, (int)mju_ceil(turns*nslice)));
+
+  // points along the helix: the angle and the height are linear along it
+  mjtNum angle = mju_atan2(loc[1][1], loc[1][0]);
+  for (int k=1; k < nsegments; k++) {
+    mjtNum t = (mjtNum)k / nsegments;
+    mjtNum vec[3] = {radius*mju_cos(angle + t*arc),
+                     radius*mju_sin(angle + t*arc),
+                     loc[1][2] + t*(loc[2][2] - loc[1][2])};
+    mju_mulMatVec3(pts+3*k, xmat, vec);
+    mju_addTo3(pts+3*k, xpos);
+  }
+
+  // start and end points
+  mju_copy3(pts, d->wrap_xpos + 3*adr);
+  mju_copy3(pts+3*nsegments, d->wrap_xpos + 3*adr + 3);
+
+  return nsegments + 1;
 }
 
 
@@ -1156,55 +1592,67 @@ static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* 
     mjtNum length;
     int draw_catenary = mjv_isCatenary(m, d, i, &length);
 
-    // conditions not met: draw straight lines
+    // conditions not met: draw straight lines or wrapped geodesics
     if (!draw_catenary) {
       for (int j=d->ten_wrapadr[i]; j < d->ten_wrapadr[i]+d->ten_wrapnum[i]-1; j++) {
         if (d->wrap_obj[j] != -2 && d->wrap_obj[j+1] != -2) {
-          mjvGeom* thisgeom = acquireGeom(scn, i, category, mjOBJ_TENDON);
-          if (!thisgeom) {
-            return;
-          }
+          mjtNum pts[3*mjMAXSPOOL];
+          int npoints;
+          // same geom: arc, otherwise straight (e.g. between geoms in a chain)
+          if (d->wrap_obj[j] >= 0 && d->wrap_obj[j+1] == d->wrap_obj[j]) {
+            int ngeodesic = mjMIN(m->vis.quality.numslices + 1, mjMAXCURVE);
+            int gid = d->wrap_obj[j];
 
-          // determine width: smaller for segments inside wrapping objects
-          mjtNum width;
-          if (d->wrap_obj[j] >= 0 && d->wrap_obj[j+1] >= 0) {
-            width = 0.5 * m->tendon_width[i];
+            // spool: all turns, otherwise geodesic
+            npoints = mjv_spool(m, d, i, j, pts, mjMAXSPOOL);
+            if (!npoints) {
+              npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
+                                     m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*j-3);
+            }
           } else {
-            width = m->tendon_width[i];
+            mju_copy3(pts+0, d->wrap_xpos+3*j);
+            mju_copy3(pts+3, d->wrap_xpos+3*j+3);
+            npoints = 2;
           }
 
-          // construct geom
-          mjv_connector(thisgeom, mjGEOM_CAPSULE, width, d->wrap_xpos+3*j, d->wrap_xpos+3*j+3);
-
-          // set material properties
-          int tendon_matid = m->tendon_matid[i];
-          float rgba[4];
-          f2f(rgba, m->tendon_rgba+4*i, 4);
-
-          // if tendon has no material and the color is the default gray, re-color it using limit impedance
-          if (tendon_matid == -1 && rgba[0] == 0.5 && rgba[1] == 0.5 && rgba[2] == 0.5 && rgba[3] == 1) {
-            // loop over limit constraints, get impedance if this tendon is limited
-            mjtNum imp = 0;
-            int efc_start = d->ne + d->nf;
-            int efc_end = efc_start + d->nl;
-            for (int k=efc_start; k < efc_end; k++) {
-              if (d->efc_type[k] == mjCNSTR_LIMIT_TENDON && d->efc_id[k] == i) {
-                imp = d->efc_KBIP[4*k + 2];
-              }
+          for (int s=0; s < npoints-1; s++) {
+            mjvGeom* thisgeom = acquireGeom(scn, i, category, mjOBJ_TENDON);
+            if (!thisgeom) {
+              return;
             }
 
-            // use impedance to mix tendon and constraint colors
-            rgba[0] = (1-imp) * rgba[0] + imp * m->vis.rgba.constraint[0];
-            rgba[1] = (1-imp) * rgba[1] + imp * m->vis.rgba.constraint[1];
-            rgba[2] = (1-imp) * rgba[2] + imp * m->vis.rgba.constraint[2];
-          }
+            // construct geom
+            mjv_connector(thisgeom, mjGEOM_CAPSULE, m->tendon_width[i], pts+3*s, pts+3*s+3);
 
-          setMaterial(m, thisgeom, tendon_matid, rgba, vopt->flags);
+            // set material properties
+            int tendon_matid = m->tendon_matid[i];
+            float rgba[4];
+            f2f(rgba, m->tendon_rgba+4*i, 4);
 
-          // override if visualizing islands
-          if (vopt->flags[mjVIS_ISLAND]) {
-            // strip material
-            thisgeom->matid = -1;
+            // if tendon has no material and the color is the default gray, re-color it using limit impedance
+            if (tendon_matid == -1 && rgba[0] == 0.5 && rgba[1] == 0.5 && rgba[2] == 0.5 && rgba[3] == 1) {
+              // loop over limit constraints, get impedance if this tendon is limited
+              mjtNum imp = 0;
+              int efc_start = d->ne + d->nf;
+              int efc_end = efc_start + d->nl;
+              for (int k=efc_start; k < efc_end; k++) {
+                if (d->efc_type[k] == mjCNSTR_LIMIT_TENDON && d->efc_id[k] == i) {
+                  imp = d->efc_KBIP[4*k + 2];
+                }
+              }
+
+              // use impedance to mix tendon and constraint colors
+              rgba[0] = (1-imp) * rgba[0] + imp * m->vis.rgba.constraint[0];
+              rgba[1] = (1-imp) * rgba[1] + imp * m->vis.rgba.constraint[1];
+              rgba[2] = (1-imp) * rgba[2] + imp * m->vis.rgba.constraint[2];
+            }
+
+            setMaterial(m, thisgeom, tendon_matid, rgba, vopt->flags);
+
+            // override if visualizing islands
+            if (vopt->flags[mjVIS_ISLAND]) {
+              // strip material
+              thisgeom->matid = -1;
 
               // set hue with first island dof, if constrained
               int h = -1;
@@ -1214,12 +1662,13 @@ static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* 
               islandColor(thisgeom->rgba, h, 1);
             }
 
-          // vopt->label: only the first segment
-          if (vopt->label == mjLABEL_TENDON && j == d->ten_wrapadr[i]) {
-            makeLabel(m, mjOBJ_TENDON, i, thisgeom->label);
-          }
+            // vopt->label: only the first segment
+            if (vopt->label == mjLABEL_TENDON && j == d->ten_wrapadr[i] && s == 0) {
+              makeLabel(m, mjOBJ_TENDON, i, thisgeom->label);
+            }
 
-          releaseGeom(&thisgeom, scn);
+            releaseGeom(&thisgeom, scn);
+          }
         }
       }
     }
@@ -1231,9 +1680,9 @@ static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* 
       mju_copy3(x0, d->wrap_xpos + 3*d->ten_wrapadr[i]);
       mju_copy3(x1, d->wrap_xpos + 3*d->ten_wrapadr[i] + 3);
 
-      // get number of points along catenary path (capped at 100)
-      int ncatenary = mjMIN(m->vis.quality.numslices + 1, 100);
-      mjtNum catenary[300];
+      // get number of points along catenary path (capped at mjMAXCURVE)
+      int ncatenary = mjMIN(m->vis.quality.numslices + 1, mjMAXCURVE);
+      mjtNum catenary[3*mjMAXCURVE];
 
       // points along catenary path
       int npoints = mjv_catenary(x0, x1, m->opt.gravity, length, catenary, ncatenary);
@@ -1252,7 +1701,7 @@ static void addSpatialTendonGeoms(const mjModel* m, mjData* d, const mjvOption* 
         setMaterial(m, thisgeom, m->tendon_matid[i], m->tendon_rgba+4*i, vopt->flags);
 
         // vopt->label: only the first segment
-        if (vopt->label == mjLABEL_TENDON && npoints/2) {
+        if (vopt->label == mjLABEL_TENDON && j == 0) {
           makeLabel(m, mjOBJ_TENDON, i, thisgeom->label);
         }
 
@@ -1271,7 +1720,7 @@ static void addSliderCrankGeoms(const mjModel* m, mjData* d, const mjvOption* vo
   }
 
   const float scl = m->stat.meansize;
-  for (int i=0; i < m->nu; i++) {
+  for (int i=0; i < m->nactuator; i++) {
     if (m->actuator_trntype[i] == mjTRN_SLIDERCRANK) {
       // get data
       int j = m->actuator_trnid[2*i];                 // crank
@@ -1483,6 +1932,7 @@ static void addFlexBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
     }
 
     // control points box
+    mj_markStack(d);
     mjtNum* xpos = mjSTACKALLOC(d, 3*m->flex_nodenum[f], mjtNum);
     int nstart = m->flex_nodeadr[f];
     int* bodyid = m->flex_nodebodyid + m->flex_nodeadr[f];
@@ -1539,6 +1989,7 @@ static void addFlexBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
             if (!shell_mode || nb_boundary) {
               mjvGeom* thisgeom = acquireGeom(scn, i, mjCAT_DECOR, mjOBJ_UNKNOWN);
               if (!thisgeom) {
+                mj_freeStack(d);
                 return;
               }
               mjv_connector(thisgeom, mjGEOM_LINE, 3, xpos+offset, xpos+offset1);
@@ -1552,6 +2003,7 @@ static void addFlexBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
             if (!shell_mode || nb_boundary) {
               mjvGeom* thisgeom = acquireGeom(scn, i, mjCAT_DECOR, mjOBJ_UNKNOWN);
               if (!thisgeom) {
+                mj_freeStack(d);
                 return;
               }
               mjv_connector(thisgeom, mjGEOM_LINE, 3, xpos+offset, xpos+offset2);
@@ -1565,6 +2017,7 @@ static void addFlexBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
             if (!shell_mode || nb_boundary) {
               mjvGeom* thisgeom = acquireGeom(scn, i, mjCAT_DECOR, mjOBJ_UNKNOWN);
               if (!thisgeom) {
+                mj_freeStack(d);
                 return;
               }
               mjv_connector(thisgeom, mjGEOM_LINE, 3, xpos+offset, xpos+offset3);
@@ -1574,6 +2027,7 @@ static void addFlexBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
         }
       }
     }
+    mj_freeStack(d);
   }
 }
 
@@ -1585,7 +2039,8 @@ static void addMeshBvhGeoms(const mjModel* m, mjData* d, const mjvOption* vopt, 
   for (int geomid = 0; geomid < m->ngeom; geomid++) {
     int meshid = m->geom_dataid[geomid];
     // skip if not a mesh or if there is an octree
-    if (meshid == -1 || m->geom_type[geomid] == mjGEOM_SDF || m->mesh_octadr[meshid] >= 0) {
+    if (meshid == -1 || m->geom_type[geomid] == mjGEOM_HFIELD ||
+        m->geom_type[geomid] == mjGEOM_SDF || m->mesh_octadr[meshid] >= 0) {
       continue;
     }
 
@@ -1682,8 +2137,6 @@ static void addTactileSensorGeoms(const mjModel* m, mjData* d, const mjvOption* 
       int geom_id = m->sensor_refid[id];
       mjtNum* geom_pos = d->geom_xpos + 3*geom_id;
       mjtNum* geom_mat = d->geom_xmat + 9*geom_id;
-      mjtNum geom_quat[4];
-      mju_mat2Quat(geom_quat, geom_mat);
 
       // get sensor data
       mjtNum* sensordata = d->sensordata + m->sensor_adr[id];
@@ -2077,7 +2530,7 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
   }
 
   const float scl = m->stat.meansize;
-  for (int i=0; i < m->nu; i++) {
+  for (int i=0; i < m->nactuator; i++) {
     if (!vopt->actuatorgroup[mjMAX(0, mjMIN(mjNGROUP-1, m->actuator_group[i]))]) {
       continue;
     }
@@ -2088,9 +2541,9 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     // determine extended range
     mjtNum rng[3] = {-1, 0, +1};
     mjtNum rmin = -1, rmax = 1, act = 0;
-    if (m->actuator_ctrllimited[i]) {
-      rmin = m->actuator_ctrlrange[2*i];
-      rmax = m->actuator_ctrlrange[2*i+1];
+    if (m->actuator_ctrllimited[m->actuator_ctrladr[i]]) {
+      rmin = m->actuator_ctrlrange[2*m->actuator_ctrladr[i]];
+      rmax = m->actuator_ctrlrange[2*m->actuator_ctrladr[i]+1];
     } else if (vopt->flags[mjVIS_ACTIVATION] && m->actuator_actlimited[i]) {
       rmin = m->actuator_actrange[2*i];
       rmax = m->actuator_actrange[2*i+1];
@@ -2121,7 +2574,7 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     if (vopt->flags[mjVIS_ACTIVATION] && m->actuator_dyntype[i]) {
       act = mju_clip(d->act[m->actuator_actadr[i] + m->actuator_actnum[i] - 1], rng[0], rng[2]);
     } else {
-      act = mju_clip(d->ctrl[i], rng[0], rng[2]);
+      act = mju_clip(d->ctrl[m->actuator_ctrladr[i]], rng[0], rng[2]);
     }
 
     // compute interpolants
@@ -2162,12 +2615,28 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
         // inflate sizes by 5%
         mju_scl3(sz, m->site_size+3*j, 1.05);
 
+        const mjtNum* pos = d->site_xpos+3*j;
+        const mjtNum* mat = d->site_xmat+9*j;
+        mjtNum meshpos[3], meshmat[9];
+        if (m->site_type[j] == mjGEOM_MESH && m->site_dataid[j] >= 0) {
+          int meshid = m->site_dataid[j];
+          mjtNum xquat[4];
+          mju_mulMatVec3(meshpos, mat, m->mesh_pos+3*meshid);
+          mju_addTo3(meshpos, pos);
+          mju_mulQuat(xquat, d->site_xquat+4*j, m->mesh_quat+4*meshid);
+          mju_quat2Mat(meshmat, xquat);
+          pos = meshpos;
+          mat = meshmat;
+        }
+
         // make geom
-        mjv_initGeom(thisgeom,
-                      m->site_type[j], sz,
-                      d->site_xpos + 3*j,
-                      d->site_xmat + 9*j,
-                      thisgeom->rgba);
+        mjv_initGeom(thisgeom, m->site_type[j], sz, pos, mat, thisgeom->rgba);
+        if (m->site_type[j] == mjGEOM_MESH && m->site_dataid[j] >= 0) {
+          thisgeom->dataid = 2 * m->site_dataid[j];
+          if (m->mesh_graphadr[m->site_dataid[j]] >= 0 && vopt->flags[mjVIS_CONVEXHULL]) {
+            thisgeom->dataid += 1;
+          }
+        }
       } else if (m->jnt_type[j] == mjJNT_HINGE || m->jnt_type[j] == mjJNT_SLIDE) {
         // set length(1) and width(0) of the connectors
         sz[1] = m->vis.scale.actuatorlength * scl;
@@ -2242,37 +2711,48 @@ static void addActuatorGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     else if (m->actuator_trntype[i] == mjTRN_TENDON && d->ten_wrapnum[j]) {
       for (int k=d->ten_wrapadr[j]; k < d->ten_wrapadr[j]+d->ten_wrapnum[j]-1; k++) {
         if (d->wrap_obj[k] != -2 && d->wrap_obj[k+1] != -2) {
-          mjvGeom* thisgeom = acquireGeom(scn, i, mjCAT_DECOR, mjOBJ_ACTUATOR);
-          if (!thisgeom) {
-            return;
-          }
+          mjtNum pts[3*mjMAXSPOOL];
+          int npoints;
+          // same geom: arc, otherwise straight (e.g. between geoms in a chain)
+          if (d->wrap_obj[k] >= 0 && d->wrap_obj[k+1] == d->wrap_obj[k]) {
+            int ngeodesic = mjMIN(m->vis.quality.numslices + 1, mjMAXCURVE);
+            int gid = d->wrap_obj[k];
 
-          // determine width: smaller for segments inside wrapping objects
-          mjtNum width;
-          if (d->wrap_obj[k] >= 0 && d->wrap_obj[k+1] >= 0) {
-            width = 0.5 * m->tendon_width[j];
+            // spool: all turns, otherwise geodesic
+            npoints = mjv_spool(m, d, j, k, pts, mjMAXSPOOL);
+            if (!npoints) {
+              npoints = mjv_geodesic(pts, ngeodesic, d->geom_xpos+3*gid, d->geom_xmat+9*gid,
+                                     m->geom_size[3*gid], m->geom_type[gid], d->wrap_xpos+3*k-3);
+            }
           } else {
-            width = m->tendon_width[j];
+            mju_copy3(pts+0, d->wrap_xpos+3*k);
+            mju_copy3(pts+3, d->wrap_xpos+3*k+3);
+            npoints = 2;
           }
 
-          // increase width for actuator
-          width *= m->vis.map.actuatortendon;
+          mjtNum width = m->tendon_width[j] * m->vis.map.actuatortendon;
+          for (int s=0; s < npoints-1; s++) {
+            mjvGeom* thisgeom = acquireGeom(scn, i, mjCAT_DECOR, mjOBJ_ACTUATOR);
+            if (!thisgeom) {
+              return;
+            }
 
-          // construct geom
-          mjv_connector(thisgeom, mjGEOM_CAPSULE, width, d->wrap_xpos+3*k, d->wrap_xpos+3*k+3);
+            // construct geom
+            mjv_connector(thisgeom, mjGEOM_CAPSULE, width, pts+3*s, pts+3*s+3);
 
-          // set material if given
-          setMaterial(m, thisgeom, m->tendon_matid[j], m->tendon_rgba+4*j, vopt->flags);
+            // set material if given
+            setMaterial(m, thisgeom, m->tendon_matid[j], m->tendon_rgba+4*j, vopt->flags);
 
-          // set interpolated color
-          f2f(thisgeom->rgba, rgba, 4);
+            // set interpolated color
+            f2f(thisgeom->rgba, rgba, 4);
 
-          // vopt->label: only the first segment
-          if (vopt->label == mjLABEL_ACTUATOR && k == d->ten_wrapadr[j]) {
-            makeLabel(m, mjOBJ_ACTUATOR, i, thisgeom->label);
+            // vopt->label: only the first segment
+            if (vopt->label == mjLABEL_ACTUATOR && k == d->ten_wrapadr[j] && s == 0) {
+              makeLabel(m, mjOBJ_ACTUATOR, i, thisgeom->label);
+            }
+
+            releaseGeom(&thisgeom, scn);
           }
-
-          releaseGeom(&thisgeom, scn);
         }
       }
     }
@@ -2831,6 +3311,8 @@ void mjv_addGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
     catmask &= (~mjCAT_STATIC);
   }
 
+  int ngeom_start = scn->ngeom;
+
   addFlexGeoms(m, d, vopt, pert, catmask, scn);
   addSkinGeoms(m, d, vopt, pert, catmask, scn);
   addGeomGeoms(m, d, vopt, pert, catmask, scn);
@@ -2839,33 +3321,38 @@ void mjv_addGeoms(const mjModel* m, mjData* d, const mjvOption* vopt,
   addSliderCrankGeoms(m, d, vopt, catmask, scn);
 
   // remaining functions only add decor elements
-  if (!(catmask & mjCAT_DECOR)) {
-    return;
+  if (catmask & mjCAT_DECOR) {
+    addGeomFrameGeoms(m, d, vopt, catmask, scn);
+    addSiteFrameGeoms(m, d, vopt, catmask, scn);
+    addBodyBvhGeoms(m, d, vopt, scn);
+    addFlexBvhGeoms(m, d, vopt, scn);
+    addMeshBvhGeoms(m, d, vopt, scn);
+    addMeshOctreeGeoms(m, d, vopt, scn);
+    addTactileSensorGeoms(m, d, vopt, scn);
+    addInertiaGeoms(m, d, vopt, pert, catmask, scn);
+    addPerturbGeoms(m, d, vopt, pert, scn);
+    addWorldBodyFrameGeoms(m, d, vopt, catmask, scn);
+    addSelectionPointGeoms(m, d, vopt, pert, scn);
+    addBodyLabelGeoms(m, d, vopt, pert, catmask, scn);
+    addJointGeoms(m, d, vopt, scn);
+    addActuatorGeoms(m, d, vopt, scn);
+    addIslandLabelGeoms(m, d, vopt, scn);
+    addCameraGeoms(m, d, vopt, scn);
+    addLightGeoms(m, d, vopt, scn);
+    addCenterOfMassGeoms(m, d, vopt, scn);
+    addAutoConnectGeoms(m, d, vopt, scn);
+    addRangefinderGeoms(m, d, vopt, scn);
+    addExternalPerturbGeoms(m, d, vopt, scn);
+    addConstraintGeoms(m, d, vopt, scn);
+    addContactGeoms(m, d, vopt, scn, catmask);
   }
 
-  addGeomFrameGeoms(m, d, vopt, catmask, scn);
-  addSiteFrameGeoms(m, d, vopt, catmask, scn);
-  addBodyBvhGeoms(m, d, vopt, scn);
-  addFlexBvhGeoms(m, d, vopt, scn);
-  addMeshBvhGeoms(m, d, vopt, scn);
-  addMeshOctreeGeoms(m, d, vopt, scn);
-  addTactileSensorGeoms(m, d, vopt, scn);
-  addInertiaGeoms(m, d, vopt, pert, catmask, scn);
-  addPerturbGeoms(m, d, vopt, pert, scn);
-  addWorldBodyFrameGeoms(m, d, vopt, catmask, scn);
-  addSelectionPointGeoms(m, d, vopt, pert, scn);
-  addBodyLabelGeoms(m, d, vopt, pert, catmask, scn);
-  addJointGeoms(m, d, vopt, scn);
-  addActuatorGeoms(m, d, vopt, scn);
-  addIslandLabelGeoms(m, d, vopt, scn);
-  addCameraGeoms(m, d, vopt, scn);
-  addLightGeoms(m, d, vopt, scn);
-  addCenterOfMassGeoms(m, d, vopt, scn);
-  addAutoConnectGeoms(m, d, vopt, scn);
-  addRangefinderGeoms(m, d, vopt, scn);
-  addExternalPerturbGeoms(m, d, vopt, scn);
-  addConstraintGeoms(m, d, vopt, scn);
-  addContactGeoms(m, d, vopt, scn, catmask);
+  // apply offset to newly added geoms
+  if (hasOffset(vopt)) {
+    for (int i=ngeom_start; i < scn->ngeom; i++) {
+      addOffset(scn->geoms[i].pos, vopt);
+    }
+  }
 }
 
 
@@ -2926,6 +3413,7 @@ void mjv_makeLights(const mjModel* m, const mjData* d, mjvScene* scn) {
         f2f(thislight->attenuation, m->light_attenuation+3*i, 3);
         thislight->exponent = m->light_exponent[i];
         thislight->cutoff = m->light_cutoff[i];
+        thislight->softness = m->light_softness[i];
       }
 
       // copy colors
@@ -2962,36 +3450,44 @@ void mjv_updateCamera(const mjModel* m, const mjData* d, mjvCamera* cam, mjvScen
     mju_copy3(cam->lookat, d->subtree_com + 3*bid);
   }
 
-  // get camera frame
-  mjtNum headpos[3], forward[3], up[3], right[3];
-  mjv_cameraFrame(headpos, forward, up, right, d, cam);
-
-  // get camera frustum
+  // get camera frustum; for a fixed camera this validates fixedcamid
   float zver[2], zhor[2], zclip[2] = {0, 0};
   mjv_cameraFrustum(zver, zhor, zclip, m, cam);
 
-  // get ipd, orthographic
-  int cid, orthographic = 0;
+  // get camera frame (fixedcamid already validated by mjv_cameraFrustum above)
+  mjtNum headpos[3], forward[3], up[3], right[3];
+  mjv_cameraFrame(headpos, forward, up, right, d, cam);
+
+  // get ipd, projection, lens distortion
+  int orthographic = 0;
+  int projection = mjPROJ_PERSPECTIVE;
+  const float* distortion = NULL;
   mjtNum ipd;
 
   switch (cam->type) {
   case mjCAMERA_FREE:
   case mjCAMERA_TRACKING:
     ipd = m->vis.global.ipd;
-    orthographic = m->vis.global.orthographic;
+    orthographic = cam->orthographic;
+    projection = orthographic ? mjPROJ_ORTHOGRAPHIC : mjPROJ_PERSPECTIVE;
     break;
-  case mjCAMERA_FIXED:
-    // get id, check range
-    cid = cam->fixedcamid;
-    if (cid < 0 || cid >= m->ncam) {
-      mjERROR("fixed camera id is outside valid range");
-    }
+  case mjCAMERA_FIXED: {
+    // fixedcamid range already validated by mjv_cameraFrustum
+    int cid = cam->fixedcamid;
     ipd = m->cam_ipd[cid];
-    orthographic = m->cam_projection[cid] == mjPROJ_ORTHOGRAPHIC;
+    projection = m->cam_projection[cid];
+    orthographic = projection == mjPROJ_ORTHOGRAPHIC;
+    distortion = m->cam_distortion + mjNDISTCOEF*cid;
     break;
+  }
 
   default:
     mjERROR("unknown camera type");
+  }
+
+  // move the eye of an orthographic free or tracking camera behind the model
+  if (orthographic && (cam->type == mjCAMERA_FREE || cam->type == mjCAMERA_TRACKING)) {
+    mjv_orthographicEye(headpos, zclip, m, cam->lookat, forward);
   }
 
   // compute GL cameras
@@ -3003,8 +3499,12 @@ void mjv_updateCamera(const mjModel* m, const mjData* d, mjvCamera* cam, mjvScen
       scn->camera[view].up[i] = (float)up[i];
     }
 
-    // set orthographic
+    // set orthographic, projection, and lens distortion
     scn->camera[view].orthographic = orthographic;
+    scn->camera[view].projection = projection;
+    for (int i=0; i < mjNDISTCOEF; i++) {
+      scn->camera[view].distortion[i] = distortion ? distortion[i] : 0;
+    }
 
     // set symmetric frustum using intrinsic camera matrix
     scn->camera[view].frustum_top = zver[0];
@@ -3095,9 +3595,9 @@ static void makeSmooth(float* _face, float* _normal, mjtNum radius, mjtByte flg_
 
     // set all vertex normals equal to face normal
     for (int k=0; k < 3; k++){
-      normal[3*k+0] = (float) (sign*nrm[0]);
-      normal[3*k+1] = (float) (sign*nrm[1]);
-      normal[3*k+2] = (float) (sign*nrm[2]);
+      normal[3*k+0] = (float) nrm[0];
+      normal[3*k+1] = (float) nrm[1];
+      normal[3*k+2] = (float) nrm[2];
     }
   }
 
@@ -3170,6 +3670,124 @@ static void copyTex(float* dst, const float* src, int nface, int i0, int i1, int
 }
 
 
+// emit one triangle of a 1D box-section rod element
+static void makeRodBoxTri(float* _face, float* _normal, int nface,
+                          const mjtNum p0[3], const mjtNum p1[3], const mjtNum p2[3],
+                          const mjtNum n0[3], const mjtNum n1[3], const mjtNum n2[3]) {
+  float* face = _face + 9*nface;
+  float* normal = _normal + 9*nface;
+  const mjtNum* pts[3] = {p0, p1, p2};
+  const mjtNum* nrms[3] = {n0, n1, n2};
+  for (int k=0; k < 3; k++) {
+    face[3*k+0] = (float) pts[k][0];
+    face[3*k+1] = (float) pts[k][1];
+    face[3*k+2] = (float) pts[k][2];
+    normal[3*k+0] = (float) nrms[k][0];
+    normal[3*k+1] = (float) nrms[k][1];
+    normal[3*k+2] = (float) nrms[k][2];
+  }
+}
+
+
+// construct 12 faces (4 sides + 2 caps) for one 1D box-section rod element
+static int makeRodBoxElem(float* face, float* normal, float* texdst, const float* texsrc,
+                          int nface, const mjtNum* vertxpos, const int* elem,
+                          int nelem, int e, const mjtNum* elem_mat, const mjtNum box[2],
+                          int smooth) {
+  const int* edata = elem + 2*e;
+  int i0 = edata[0], i1 = edata[1];
+  const mjtNum* x0 = vertxpos + 3*i0;
+  const mjtNum* x1 = vertxpos + 3*i1;
+  const mjtNum* Re = elem_mat + 9*e;
+  mjtNum m1e[3] = {Re[0], Re[3], Re[6]};
+  mjtNum m2e[3] = {Re[1], Re[4], Re[7]};
+  mjtNum te[3]  = {Re[2], Re[5], Re[8]};
+  mjtNum nte[3] = {-te[0], -te[1], -te[2]};
+
+  // cross-section axes at start and end of element (mitered at shared vertices when smooth)
+  mjtNum u0[3] = {m1e[0], m1e[1], m1e[2]};
+  mjtNum w0[3] = {m2e[0], m2e[1], m2e[2]};
+  mjtNum u1[3] = {m1e[0], m1e[1], m1e[2]};
+  mjtNum w1[3] = {m2e[0], m2e[1], m2e[2]};
+  if (smooth) {
+    if (e > 0 && elem[2*(e-1)+1] == i0) {
+      const mjtNum* Rp = elem_mat + 9*(e-1);
+      mjtNum up[3] = {m1e[0] + Rp[0], m1e[1] + Rp[3], m1e[2] + Rp[6]};
+      mjtNum wp[3] = {m2e[0] + Rp[1], m2e[1] + Rp[4], m2e[2] + Rp[7]};
+      if (mju_normalize3(up) > mjMINVAL && mju_normalize3(wp) > mjMINVAL) {
+        mju_copy3(u0, up);
+        mju_copy3(w0, wp);
+      }
+    }
+    if (e + 1 < nelem && elem[2*(e+1)] == i1) {
+      const mjtNum* Rn = elem_mat + 9*(e+1);
+      mjtNum un[3] = {m1e[0] + Rn[0], m1e[1] + Rn[3], m1e[2] + Rn[6]};
+      mjtNum wn[3] = {m2e[0] + Rn[1], m2e[1] + Rn[4], m2e[2] + Rn[7]};
+      if (mju_normalize3(un) > mjMINVAL && mju_normalize3(wn) > mjMINVAL) {
+        mju_copy3(u1, un);
+        mju_copy3(w1, wn);
+      }
+    }
+  }
+
+  // 4 corners at start and end: (+a,-b), (+a,+b), (-a,+b), (-a,-b)
+  mjtNum a = box[0], b = box[1];
+  const mjtNum sa[4] = {+a, +a, -a, -a};
+  const mjtNum sb[4] = {-b, +b, +b, -b};
+  mjtNum c0[4][3], c1[4][3];
+  for (int j=0; j < 4; j++) {
+    for (int d=0; d < 3; d++) {
+      c0[j][d] = x0[d] + sa[j]*u0[d] + sb[j]*w0[d];
+      c1[j][d] = x1[d] + sa[j]*u1[d] + sb[j]*w1[d];
+    }
+  }
+
+  // outward normals for the 4 sides at start and end: +u, +w, -u, -w
+  mjtNum n0[4][3] = {
+    { u0[0],  u0[1],  u0[2]},
+    { w0[0],  w0[1],  w0[2]},
+    {-u0[0], -u0[1], -u0[2]},
+    {-w0[0], -w0[1], -w0[2]}
+  };
+  mjtNum n1[4][3] = {
+    { u1[0],  u1[1],  u1[2]},
+    { w1[0],  w1[1],  w1[2]},
+    {-u1[0], -u1[1], -u1[2]},
+    {-w1[0], -w1[1], -w1[2]}
+  };
+
+  // 4 side quads (8 triangles)
+  for (int j=0; j < 4; j++) {
+    int jn = (j + 1) & 3;
+    makeRodBoxTri(face, normal, nface, c0[j], c0[jn], c1[jn], n0[j], n0[j], n1[j]);
+    copyTex(texdst, texsrc, nface, i0, i0, i1);
+    nface++;
+
+    makeRodBoxTri(face, normal, nface, c0[j], c1[jn], c1[j], n0[j], n1[j], n1[j]);
+    copyTex(texdst, texsrc, nface, i0, i1, i1);
+    nface++;
+  }
+
+  // start cap (2 triangles)
+  makeRodBoxTri(face, normal, nface, c0[0], c0[3], c0[2], nte, nte, nte);
+  copyTex(texdst, texsrc, nface, i0, i0, i0);
+  nface++;
+  makeRodBoxTri(face, normal, nface, c0[0], c0[2], c0[1], nte, nte, nte);
+  copyTex(texdst, texsrc, nface, i0, i0, i0);
+  nface++;
+
+  // end cap (2 triangles)
+  makeRodBoxTri(face, normal, nface, c1[0], c1[1], c1[2], te, te, te);
+  copyTex(texdst, texsrc, nface, i1, i1, i1);
+  nface++;
+  makeRodBoxTri(face, normal, nface, c1[0], c1[2], c1[3], te, te, te);
+  copyTex(texdst, texsrc, nface, i1, i1, i1);
+  nface++;
+
+  return nface;
+}
+
+
 // update visible flexes only
 void mjv_updateActiveFlex(const mjModel* m, mjData* d, mjvScene* scn, const mjvOption* opt) {
   // save flex visualization flags in scene (needed by renderer)
@@ -3182,8 +3800,19 @@ void mjv_updateActiveFlex(const mjModel* m, mjData* d, mjvScene* scn, const mjvO
   for (int v=0; v < 3*m->nflexvert; v++) {
     scn->flexvert[v] = (float) d->flexvert_xpos[v];
   }
+  if (hasOffset(opt)) {
+    for (int v=0; v < m->nflexvert; v++) {
+      addOffset(scn->flexvert + 3*v, opt);
+    }
+  }
 
   // construct faces
+  mj_markStack(d);
+  int maxmat = m->nmat + 1;
+  int* matids = mjSTACKALLOC(d, maxmat, int);
+  int* group_offset = mjSTACKALLOC(d, maxmat, int);
+  int* group_count = mjSTACKALLOC(d, maxmat, int);
+
   for (int f=0; f < m->nflex; f++) {
     int dim = m->flex_dim[f];
     mjtNum radius = m->flex_radius[f];
@@ -3195,56 +3824,107 @@ void mjv_updateActiveFlex(const mjModel* m, mjData* d, mjvScene* scn, const mjvO
                     scn->flextexcoord + 6*scn->flexfaceadr[f] : NULL;
     const float* texsrc = m->flex_texcoordadr[f] >= 0 ?
                           m->flex_texcoord + 2*m->flex_texcoordadr[f] : NULL;
+    int nmat = flexUniqueMatids(m, f, opt, matids, maxmat);
 
-    // 1D, or face and skin disabled: no faces
-    if (dim == 1 || (!opt->flags[mjVIS_FLEXFACE] && !opt->flags[mjVIS_FLEXSKIN])) {
+    // face and skin disabled: no faces
+    if (!opt->flags[mjVIS_FLEXFACE] && !opt->flags[mjVIS_FLEXSKIN]) {
       scn->flexfaceused[f] = 0;
+      for (int k=0; k < nmat; k++) {
+        group_offset[k] = 0;
+        group_count[k] = 0;
+      }
+    }
+
+    // 1D: oriented box faces when section="box", no faces otherwise
+    else if (dim == 1) {
+      mjtNum box[2];
+      int nelem = m->flex_elemnum[f];
+      if (nelem > 0 && scn->flexfacenum[f] >= 12*nelem && mj_rodBoxSize(m, f, box)) {
+        mj_markStack(d);
+        mjtNum* elem_mat = mjSTACKALLOC(d, 9*nelem, mjtNum);
+        int nface = 0;
+        if (mj_rodBoxEdge(m, d, f, elem_mat, box)) {
+          const int* elem = m->flex_elem + m->flex_elemdataadr[f];
+          int smooth = opt->flags[mjVIS_FLEXSKIN] && !flg_flat;
+          for (int k=0; k < nmat; k++) {
+            group_offset[k] = nface;
+            for (int e=0; e < nelem; e++) {
+              if (nmat > 1 && m->flex_matid[m->flex_elemadr[f]+e] != matids[k]) {
+                continue;
+              }
+              nface = makeRodBoxElem(face, normal, texdst, texsrc, nface,
+                                     vertxpos, elem, nelem, e, elem_mat, box, smooth);
+            }
+            group_count[k] = nface - group_offset[k];
+          }
+        } else {
+          for (int k=0; k < nmat; k++) {
+            group_offset[k] = 0;
+            group_count[k] = 0;
+          }
+        }
+        scn->flexfaceused[f] = nface;
+        mj_freeStack(d);
+      } else {
+        scn->flexfaceused[f] = 0;
+        for (int k=0; k < nmat; k++) {
+          group_offset[k] = 0;
+          group_count[k] = 0;
+        }
+      }
     }
 
     // 2D or 3D face: faces from elements, flat normals, texture
     else if (!opt->flags[mjVIS_FLEXSKIN]) {
       int nface = 0;
-      for (int e=0; e < m->flex_elemnum[f]; e++) {
-        // in 3D, show only elements in selected layer
-        if (dim == 2 || m->flex_elemlayer[m->flex_elemadr[f]+e] == opt->flex_layer) {
-          // get element data
-          const int* edata = m->flex_elem + m->flex_elemdataadr[f] + e*(dim+1);
-          const int* tdata = m->flex_elemtexcoord + m->flex_elemdataadr[f] + e*(dim+1);
-
-          // triangles: two faces per element
-          if (dim == 2) {
-            makeFace(face, normal, radius, vertxpos, nface, edata[0], edata[1], edata[2]);
-            copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
-            nface++;
-
-            makeFace(face, normal, radius, vertxpos, nface, edata[0], edata[2], edata[1]);
-            copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[1]);
-            nface++;
+      for (int k=0; k < nmat; k++) {
+        group_offset[k] = nface;
+        for (int e=0; e < m->flex_elemnum[f]; e++) {
+          if (nmat > 1 && m->flex_matid[m->flex_elemadr[f]+e] != matids[k]) {
+            continue;
           }
+          // in 3D, show only elements in selected layer
+          if (dim == 2 || m->flex_elemlayer[m->flex_elemadr[f]+e] == opt->flex_layer) {
+            // get element data
+            const int* edata = m->flex_elem + m->flex_elemdataadr[f] + e*(dim+1);
+            const int* tdata = m->flex_elemtexcoord + m->flex_elemdataadr[f] + e*(dim+1);
 
-          // tetrahedra: four faces per element
-          else {
-            makeFace(face, normal, radius, vertxpos,
-                     nface, edata[0], edata[1], edata[2]);
-            copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
-            nface++;
+            // triangles: two faces per element
+            if (dim == 2) {
+              makeFace(face, normal, radius, vertxpos, nface, edata[0], edata[1], edata[2]);
+              copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
+              nface++;
 
-            makeFace(face, normal, radius, vertxpos,
-                     nface, edata[0], edata[2], edata[3]);
-            copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[3]);
-            nface++;
+              makeFace(face, normal, radius, vertxpos, nface, edata[0], edata[2], edata[1]);
+              copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[1]);
+              nface++;
+            }
 
-            makeFace(face, normal, radius, vertxpos,
-                     nface, edata[0], edata[3], edata[1]);
-            copyTex(texdst, texsrc, nface, tdata[0], tdata[3], tdata[1]);
-            nface++;
+            // tetrahedra: four faces per element
+            else {
+              makeFace(face, normal, radius, vertxpos,
+                       nface, edata[0], edata[1], edata[2]);
+              copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
+              nface++;
 
-            makeFace(face, normal, radius, vertxpos,
-                     nface, edata[1], edata[3], edata[2]);
-            copyTex(texdst, texsrc, nface, tdata[1], tdata[3], tdata[2]);
-            nface++;
+              makeFace(face, normal, radius, vertxpos,
+                       nface, edata[0], edata[2], edata[3]);
+              copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[3]);
+              nface++;
+
+              makeFace(face, normal, radius, vertxpos,
+                       nface, edata[0], edata[3], edata[1]);
+              copyTex(texdst, texsrc, nface, tdata[0], tdata[3], tdata[1]);
+              nface++;
+
+              makeFace(face, normal, radius, vertxpos,
+                       nface, edata[1], edata[3], edata[2]);
+              copyTex(texdst, texsrc, nface, tdata[1], tdata[3], tdata[2]);
+              nface++;
+            }
           }
         }
+        group_count[k] = nface - group_offset[k];
       }
 
       // save face count
@@ -3276,44 +3956,61 @@ void mjv_updateActiveFlex(const mjModel* m, mjData* d, mjvScene* scn, const mjvO
         mju_normalize3(vertnorm+3*i);
       }
 
-      // create faces, offset along smoothed vertex normals, and texcoord
-      int nface = 0;
-      if (dim == 2) {
-        for (int e=0; e < m->flex_elemnum[f]; e++) {
-          const int* edata = m->flex_elem + m->flex_elemdataadr[f] + e*(dim+1);
-          const int* tdata = m->flex_elemtexcoord + m->flex_elemdataadr[f] + e*(dim+1);
-          makeSmooth(face, normal, radius, flg_flat, vertnorm, vertxpos,
-                     nface, edata[0], edata[1], edata[2]);
-          copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
-          nface++;
-          makeSmooth(face, normal, -radius, flg_flat, vertnorm, vertxpos,
-                     nface, edata[0], edata[2], edata[1]);
-          copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[1]);
-          nface++;
-        }
-      } else {
-        for (int s=0; s < m->flex_shellnum[f]; s++) {
-          const int* sdata = m->flex_shell + m->flex_shelldataadr[f] + s*dim;
-          makeSmooth(face, normal, radius, flg_flat, vertnorm, vertxpos,
-                     nface, sdata[0], sdata[1], sdata[2]);
-          copyTex(texdst, texsrc, nface, sdata[0], sdata[1], sdata[2]);
-          nface++;
-        }
+      // precompute shell fragment material ids once per multi-material flex
+      int* shell_matid = NULL;
+      if (nmat > 1 && m->flex_shellnum[f] > 0) {
+        shell_matid = mjSTACKALLOC(d, m->flex_shellnum[f], int);
+        flexShellMatid(m, d, f, shell_matid);
       }
 
-      // 2D: close sides using shell fragments
-      if (dim == 2) {
-        for (int s=0; s < m->flex_shellnum[f]; s++) {
-          const int* sdata = m->flex_shell + m->flex_shelldataadr[f] + s*dim;
-          makeSide(face, normal, radius, vertnorm, vertxpos,
-                   nface, sdata[0], sdata[1]);
-          copyTex(texdst, texsrc, nface, sdata[0], sdata[1], sdata[1]);
-          nface++;
-          makeSide(face, normal, -radius, vertnorm, vertxpos,
-                   nface, sdata[1], sdata[0]);
-          copyTex(texdst, texsrc, nface, sdata[1], sdata[0], sdata[0]);
-          nface++;
+      // create faces, offset along smoothed vertex normals, and texcoord
+      int nface = 0;
+      for (int k=0; k < nmat; k++) {
+        group_offset[k] = nface;
+        if (dim == 2) {
+          for (int e=0; e < m->flex_elemnum[f]; e++) {
+            if (nmat > 1 && m->flex_matid[m->flex_elemadr[f]+e] != matids[k]) {
+              continue;
+            }
+            const int* edata = m->flex_elem + m->flex_elemdataadr[f] + e*(dim+1);
+            const int* tdata = m->flex_elemtexcoord + m->flex_elemdataadr[f] + e*(dim+1);
+            makeSmooth(face, normal, radius, flg_flat, vertnorm, vertxpos,
+                       nface, edata[0], edata[1], edata[2]);
+            copyTex(texdst, texsrc, nface, tdata[0], tdata[1], tdata[2]);
+            nface++;
+            makeSmooth(face, normal, -radius, flg_flat, vertnorm, vertxpos,
+                       nface, edata[0], edata[2], edata[1]);
+            copyTex(texdst, texsrc, nface, tdata[0], tdata[2], tdata[1]);
+            nface++;
+          }
+          // 2D: close sides using shell fragments
+          for (int s=0; s < m->flex_shellnum[f]; s++) {
+            if (nmat > 1 && shell_matid[s] != matids[k]) {
+              continue;
+            }
+            const int* sdata = m->flex_shell + m->flex_shelldataadr[f] + s*dim;
+            makeSide(face, normal, radius, vertnorm, vertxpos,
+                     nface, sdata[0], sdata[1]);
+            copyTex(texdst, texsrc, nface, sdata[0], sdata[1], sdata[1]);
+            nface++;
+            makeSide(face, normal, -radius, vertnorm, vertxpos,
+                     nface, sdata[1], sdata[0]);
+            copyTex(texdst, texsrc, nface, sdata[1], sdata[0], sdata[0]);
+            nface++;
+          }
+        } else {
+          for (int s=0; s < m->flex_shellnum[f]; s++) {
+            if (nmat > 1 && shell_matid[s] != matids[k]) {
+              continue;
+            }
+            const int* sdata = m->flex_shell + m->flex_shelldataadr[f] + s*dim;
+            makeSmooth(face, normal, radius, flg_flat, vertnorm, vertxpos,
+                       nface, sdata[0], sdata[1], sdata[2]);
+            copyTex(texdst, texsrc, nface, sdata[0], sdata[1], sdata[2]);
+            nface++;
+          }
         }
+        group_count[k] = nface - group_offset[k];
       }
 
       // save face count
@@ -3325,7 +4022,28 @@ void mjv_updateActiveFlex(const mjModel* m, mjData* d, mjvScene* scn, const mjvO
     if (scn->flexfaceused[f] > scn->flexfacenum[f]) {
       mju_error("too many flex faces in mjv_updateActiveFlex");
     }
+
+    // apply offset to face vertices
+    if (hasOffset(opt)) {
+      int nvert = 3 * scn->flexfaceused[f];
+      for (int v=0; v < nvert; v++) {
+        addOffset(face + 3*v, opt);
+      }
+    }
+
+    // record per-material face offset and count on multi-material flex geoms
+    if (nmat > 1) {
+      for (int g=0; g < scn->ngeom; g++) {
+        mjvGeom* geom = scn->geoms + g;
+        if (geom->type == mjGEOM_FLEX && geom->objid == f &&
+            geom->dataid >= 0 && geom->dataid < nmat) {
+          geom->size[1] = (float)group_offset[geom->dataid];
+          geom->size[2] = (float)group_count[geom->dataid];
+        }
+      }
+    }
   }
+  mj_freeStack(d);
 }
 
 
@@ -3461,6 +4179,13 @@ void mjv_updateActiveSkin(const mjModel* m, const mjData* d, mjvScene* scn, cons
           scn->skinvert[3*k+2] += inflate*scn->skinnormal[3*k+2];
         }
       }
+
+      // apply offset
+      if (hasOffset(opt)) {
+        for (int k=vertadr; k < vertadr+vertnum; k++) {
+          addOffset(scn->skinvert + 3*k, opt);
+        }
+      }
     }
   }
 }
@@ -3486,6 +4211,11 @@ void mjv_updateScene(const mjModel* m, mjData* d, const mjvOption* opt,
         plugin->visualize(m, d, opt, scn, i);
       }
     }
+    if (hasOffset(opt)) {
+      for (int i=0; i < scn->ngeom; i++) {
+        addOffset(scn->geoms[i].pos, opt);
+      }
+    }
   }
 
   // add all categories
@@ -3494,8 +4224,15 @@ void mjv_updateScene(const mjModel* m, mjData* d, const mjvOption* opt,
   // update camera
   mjv_updateCamera(m, d, cam, scn);
 
-  // add lights
+  // add lights; offset is applied here because mjv_makeLights takes no options
   mjv_makeLights(m, d, scn);
+  if (hasOffset(opt)) {
+    for (int i=0; i < scn->nlight; i++) {
+      if (!scn->lights[i].headlight) {
+        addOffset(scn->lights[i].pos, opt);
+      }
+    }
+  }
 
   // update flexes
   if (opt->flags[mjVIS_FLEXVERT] || opt->flags[mjVIS_FLEXEDGE] ||
@@ -3522,9 +4259,19 @@ static inline mjtNum cosh_sinh(mjtNum x, mjtNum* sinh) {
 }
 
 
-// returns intercept of the catenary equation
+// returns intercept of the catenary equation, or 0 if degenerate (nearly straight)
 static inline mjtNum catenary_intercept(mjtNum v, mjtNum h, mjtNum length) {
-  return 1/mju_sqrt(mju_sqrt(length*length - v*v)/h - 1);
+  mjtNum disc = length*length - v*v;
+  if (!(disc > 0)) {
+    return 0;
+  }
+  mjtNum arg = mju_sqrt(disc)/h - 1;
+#ifdef mjUSESINGLE
+  const mjtNum min_arg = 1e-4;
+#else
+  const mjtNum min_arg = 1e-9;
+#endif
+  return arg > min_arg ? 1/mju_sqrt(arg) : 0;
 }
 
 
@@ -3548,6 +4295,9 @@ static const mjtNum tolerance = 1e-9;
 //   https://math.stackexchange.com/a/1002996
 static inline mjtNum solve_catenary(mjtNum v, mjtNum h, mjtNum length) {
   mjtNum intercept = catenary_intercept(v, h, length);
+  if (!(intercept > 0)) {
+    return 0;
+  }
 
   // initial guess using linear approximation to catenary_residual
   mjtNum b = intercept / mju_sqrt(24);
@@ -3586,10 +4336,14 @@ static inline mjtNum solve_catenary(mjtNum v, mjtNum h, mjtNum length) {
 // points along catenary of given length between x0 and x1, returns number of points
 int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3], mjtNum length,
                  mjtNum* catenary, int ncatenary) {
+  if (!catenary || ncatenary < 2) {
+    return 0;
+  }
+
   mjtNum dist = mju_dist3(x0, x1);
 
-  // tendon is stretched longer than length: draw straight line
-  if (dist > length) {
+  // tendon is stretched to or beyond length: draw straight line
+  if (dist >= length) {
     // copy start and end points
     mju_copy3(catenary+0, x0);
     mju_copy3(catenary+3, x1);
@@ -3627,6 +4381,10 @@ int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3]
 
     // near vertical tendon, use hanging bead approximation: 3 points
     if (length > 100*h) {
+      if (ncatenary < 3) {
+        return 0;
+      }
+
       // solve for location of bead hanging on tendon
       mjtNum d_up = -0.5*(mju_sqrt(length*length - h*h) - v);  // down from x0
       mjtNum d_across = h*d_up / (2*d_up - v);                 // across from x0
@@ -3649,6 +4407,13 @@ int mjv_catenary(const mjtNum x0[3], const mjtNum x1[3], const mjtNum gravity[3]
     else {
       // b*h: scaled catenary flatness
       mjtNum bh = solve_catenary(v, h, length) * h;
+
+      // degenerate (nearly straight): draw straight line
+      if (!(bh > 0)) {
+        mju_copy3(catenary+0, x0);
+        mju_copy3(catenary+3, x1);
+        return 2;
+      }
 
       // horizontal and vertical offsets
       mjtNum h_offset = -0.5 * (mju_log((length+v) / (length-v)) * bh - h);

@@ -15,12 +15,7 @@
 #ifndef MUJOCO_SRC_RENDER_FILAMENT_CORE_MESH_H_
 #define MUJOCO_SRC_RENDER_FILAMENT_CORE_MESH_H_
 
-#include <array>
-#include <functional>
-#include <memory>
-#include <mutex>
 #include <optional>
-#include <vector>
 
 #include <filament/Box.h>
 #include <filament/Engine.h>
@@ -29,22 +24,35 @@
 #include <filament/VertexBuffer.h>
 #include <math/vec4.h>
 #include <mujoco/mjrfilament.h>
-#include "render/filament/core/types.h"
+#include "render/filament/core/releaser.h"
+#include "render/filament/private/types.h"
 
 namespace mujoco {
 
 // Owns a filament Vertex and Index buffer representing a geometry mesh.
 class Mesh : public mjrfMesh {
  public:
+  // Validates the given mesh config, emitting mju_warning on failure.
+  static bool ValidateConfig(const mjrfMeshConfig& config);
+
   // Creates a Mesh from the given MeshData.
-  Mesh(filament::Engine* engine, const mjrfMeshData& data);
+  Mesh(filament::Engine* engine, const mjrfMeshConfig& config);
   ~Mesh();
 
   Mesh(const Mesh&) = delete;
   Mesh& operator=(const Mesh&) = delete;
 
+  // Uploads the given MeshData to the mesh.
+  void Upload(const mjrfMeshData& data);
+
   // Returns the filament IndexBuffer for the mesh.
   filament::IndexBuffer* GetFilamentIndexBuffer() const;
+
+  // Returns the filament IndexBuffer of line indices for wireframe rendering,
+  // or nullptr for non-triangle meshes. Each triangle contributes its three
+  // edges, so a triangle index range [offset, count) maps to the line index
+  // range [2*offset, 2*count).
+  filament::IndexBuffer* GetWireframeIndexBuffer() const;
 
   // Returns the filament VertexBuffer for the mesh.
   filament::VertexBuffer* GetFilamentVertexBuffer() const;
@@ -67,31 +75,26 @@ class Mesh : public mjrfMesh {
   }
 
  private:
-  void BuildVertexBuffer(const mjrfMeshData& data);
-  void BuildIndexBuffer(const mjrfMeshData& data);
+  void InitVertexBuffer();
+  void InitIndexBuffer();
+
+  void UpdateVertexBuffer(const mjrfMeshData& data, Releaser& releaser);
+  void UpdateIndexBuffer(const mjrfMeshData& data, Releaser& releaser);
+  void UpdateWireframeIndexBuffer(const void* indices, Releaser& releaser);
   void UpdateBounds(const mjrfMeshData& data);
 
-  filament::math::float4* BuildOrientationsFromNormals(
-      int num_vertices, const mjrVertexAttribute& normals);
-
-  void ReleaseResources();
+  filament::math::float4* BuildOrientationsFromNormals(int num_vertices,
+                                                       const void* normals,
+                                                       Releaser& releaser);
 
   filament::Engine* engine_ = nullptr;
-  filament::IndexBuffer* index_buffer_ = nullptr;
-  filament::VertexBuffer* vertex_buffer_ = nullptr;
-  filament::RenderableManager::PrimitiveType type_ =
-      filament::RenderableManager::PrimitiveType::TRIANGLES;
-  std::optional<filament::Box> bounds_;
-  struct SharedState {
-    std::vector<std::function<void()>> callbacks;
-    std::mutex mutex;
-    bool called = false;
-  };
-  std::shared_ptr<SharedState> shared_state_;
-  std::array<filament::VertexAttribute, mjMAX_VERTEX_ATTRIBUTES> attributes_;
-  int num_attributes_ = 0;
-};
+  mjrfMeshConfig config_;
 
+  filament::IndexBuffer* index_buffer_ = nullptr;
+  filament::IndexBuffer* wireframe_index_buffer_ = nullptr;
+  filament::VertexBuffer* vertex_buffer_ = nullptr;
+  std::optional<filament::Box> bounds_;
+};
 }  // namespace mujoco
 
 #endif  // MUJOCO_SRC_RENDER_FILAMENT_CORE_MESH_H_

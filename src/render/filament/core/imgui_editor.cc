@@ -33,7 +33,8 @@
 #include <math/scalar.h>
 #include <math/vec3.h>
 #include <mujoco/mjrfilament.h>
-#include "render/filament/core/color_grading_options.h"
+#include "render/filament/core/imgui_editor.h"
+#include <mujoco/mujoco.h>
 #include "render/filament/core/scene_view.h"
 
 namespace mujoco {
@@ -73,9 +74,13 @@ bool IsModified(ImGuiID id, const T& current_value) {
 
 }  // namespace
 
-NameList EnumNames(ToneMapperType v) {
-  static const char* names[] = {"PBR Neutral", "ACES", "ACES Legacy", "Filmic",
-                                "Linear"};
+NameList EnumNames(mjrToneMapper v) {
+  static const char* names[] = {"Linear", "PBR Neutral", "ACES", "ACES Legacy", "Filmic"};
+  return names;
+}
+
+NameList EnumNames(mjrColorSpace v) {
+  static const char* names[] = {"Auto", "Linear", "sRGB"};
   return names;
 }
 
@@ -102,11 +107,6 @@ NameList EnumNames(filament::TemporalAntiAliasingOptions::BoxClipping v) {
 NameList EnumNames(filament::TemporalAntiAliasingOptions::JitterPattern v) {
   static const char* names[] = {"RGSS_X4", "UNIFORM_HELIX_X4", "HALTON_23_X8",
                                 "HALTON_23_X16", "HALTON_23_X32"};
-  return names;
-}
-
-NameList EnumNames(filament::ColorGrading::LutFormat v) {
-  static const char* names[] = {"Integer", "Float"};
   return names;
 }
 
@@ -187,6 +187,19 @@ bool Ui(std::string_view label, T* value, UiOpts<T> opts = {}) {
     static_assert(dependent_false<T>::value, "Unsupported type");
   }
 
+  // The Drag widgets above do not enforce bounds when only one of min/max is
+  // given, and typed input (ctrl+click) bypasses Slider bounds; clamp here.
+  if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
+    if (changed) {
+      if (opts.min.has_value()) {
+        *value = std::max(*value, *opts.min);
+      }
+      if (opts.max.has_value()) {
+        *value = std::min(*value, *opts.max);
+      }
+    }
+  }
+
   if (modified) {
     ImGui::PopStyleColor();
     ImGui::SetItemTooltip("RMB to revert change");
@@ -202,6 +215,27 @@ bool Ui(std::string_view label, T* value, UiOpts<T> opts = {}) {
   }
 
   return changed;
+}
+
+template <typename T, int N>
+bool UiArr(std::string_view label, T (&arr)[N]) {
+  if constexpr (N == 3) {
+    float3 val(arr[0], arr[1], arr[2]);
+    const bool changed = Ui(label, &val);
+    for (int i = 0; i < N; ++i) {
+      arr[i] = val[i];
+    }
+    return changed;
+  } else if constexpr (N == 4) {
+    float4 val(arr[0], arr[1], arr[2], arr[3]);
+    const bool changed = Ui(label, &val);
+    for (int i = 0; i < N; ++i) {
+      arr[i] = val[i];
+    }
+    return changed;
+  } else {
+    static_assert(dependent_false<T>::value, "Unsupported array size");
+  }
 }
 
 void DrawAmbientOcclusionGui(SceneView* scene_view) {
@@ -405,12 +439,12 @@ void DrawBloomGui(SceneView* scene_view) {
 void DrawColorGradingGui(SceneView* scene_view) {
   auto opts = scene_view->GetColorGradingOptions();
 
+  mjrToneMapper tone_mapper = (mjrToneMapper)opts.tone_mapper;
+  mjrColorSpace output_color_space = (mjrColorSpace)opts.output_color_space;
+
   bool changed = false;
-  changed |= Ui("Tone Mapper", &opts.tone_mapper);
-  changed |= Ui("Lut Format", &opts.format);
-  changed |= Ui("Lut Dimension", &opts.dimension);
-  changed |= Ui("Luminance Scaling", &opts.luminance_scaling);
-  changed |= Ui("Gamut Mapping", &opts.gamut_mapping);
+  changed |= Ui("Tone Mapper", &tone_mapper);
+  changed |= Ui("Output Color Space", &output_color_space);
   changed |= Ui("Exposure", &opts.exposure, {.step = 0.01f, .fstep = 0.1f});
   changed |= Ui("Night Adaptation", &opts.night_adaptation,
                 {.step = 0.01f, .fstep = 0.1f});
@@ -420,42 +454,44 @@ void DrawColorGradingGui(SceneView* scene_view) {
   changed |=
       Ui("Temperature", &opts.temperature, {.step = 0.01f, .fstep = 0.1f});
   changed |= Ui("Tint", &opts.tint, {.step = 0.01f, .fstep = 0.1f});
-  changed |= Ui("Out Red", &opts.out_red);
-  changed |= Ui("Out Green", &opts.out_green);
-  changed |= Ui("Out Blue", &opts.out_blue);
-  changed |= Ui("Shadows", &opts.shadows);
-  changed |= Ui("Midtones", &opts.midtones);
-  changed |= Ui("Highlights", &opts.highlights);
-  changed |= Ui("Tonal Ranges", &opts.tonal_ranges);
-  changed |= Ui("Slope", &opts.slope);
-  changed |= Ui("Offset", &opts.offset);
-  changed |= Ui("Power", &opts.power);
-  changed |= Ui("Shadow Gamma", &opts.shadow_gamma);
-  changed |= Ui("Mid Point", &opts.mid_point);
-  changed |= Ui("Highlight Scale", &opts.highlight_scale);
+  changed |= UiArr("Out Red", opts.out_red);
+  changed |= UiArr("Out Green", opts.out_green);
+  changed |= UiArr("Out Blue", opts.out_blue);
+  changed |= UiArr("Shadows", opts.shadows);
+  changed |= UiArr("Midtones", opts.midtones);
+  changed |= UiArr("Highlights", opts.highlights);
+  changed |= UiArr("Tonal Ranges", opts.tonal_ranges);
+  changed |= UiArr("Slope", opts.slope);
+  changed |= UiArr("Offset", opts.offset);
+  changed |= UiArr("Power", opts.power);
+  changed |= UiArr("Shadow Gamma", opts.shadow_gamma);
+  changed |= UiArr("Mid Point", opts.mid_point);
+  changed |= UiArr("Highlight Scale", opts.highlight_scale);
 
   opts.contrast = std::clamp(opts.contrast, 0.0f, 2.0f);
   opts.vibrance = std::clamp(opts.vibrance, 0.0f, 2.0f);
   opts.saturation = std::clamp(opts.saturation, 0.0f, 2.0f);
   opts.temperature = std::clamp(opts.temperature, -1.0f, 1.0f);
   opts.tint = std::clamp(opts.tint, -1.0f, 1.0f);
-  opts.slope.x = std::max(0.000001f, opts.slope.x);
-  opts.slope.y = std::max(0.000001f, opts.slope.y);
-  opts.slope.z = std::max(0.000001f, opts.slope.z);
-  opts.power.x = std::max(0.000001f, opts.power.x);
-  opts.power.y = std::max(0.000001f, opts.power.y);
-  opts.power.z = std::max(0.000001f, opts.power.z);
-  opts.shadow_gamma.x = std::max(0.000001f, opts.shadow_gamma.x);
-  opts.shadow_gamma.y = std::max(0.000001f, opts.shadow_gamma.y);
-  opts.shadow_gamma.z = std::max(0.000001f, opts.shadow_gamma.z);
-  opts.mid_point.x = std::max(0.000001f, opts.mid_point.x);
-  opts.mid_point.y = std::max(0.000001f, opts.mid_point.y);
-  opts.mid_point.z = std::max(0.000001f, opts.mid_point.z);
-  if (opts.highlight_scale.x == 0.0f) opts.highlight_scale.x = 0.000001f;
-  if (opts.highlight_scale.y == 0.0f) opts.highlight_scale.y = 0.000001f;
-  if (opts.highlight_scale.z == 0.0f) opts.highlight_scale.z = 0.000001f;
+  opts.slope[0] = std::max(0.000001f, opts.slope[0]);
+  opts.slope[1] = std::max(0.000001f, opts.slope[1]);
+  opts.slope[2] = std::max(0.000001f, opts.slope[2]);
+  opts.power[0] = std::max(0.000001f, opts.power[0]);
+  opts.power[1] = std::max(0.000001f, opts.power[1]);
+  opts.power[2] = std::max(0.000001f, opts.power[2]);
+  opts.shadow_gamma[0] = std::max(0.000001f, opts.shadow_gamma[0]);
+  opts.shadow_gamma[1] = std::max(0.000001f, opts.shadow_gamma[1]);
+  opts.shadow_gamma[2] = std::max(0.000001f, opts.shadow_gamma[2]);
+  opts.mid_point[0] = std::max(0.000001f, opts.mid_point[0]);
+  opts.mid_point[1] = std::max(0.000001f, opts.mid_point[1]);
+  opts.mid_point[2] = std::max(0.000001f, opts.mid_point[2]);
+  if (opts.highlight_scale[0] == 0.0f) opts.highlight_scale[0] = 0.000001f;
+  if (opts.highlight_scale[1] == 0.0f) opts.highlight_scale[1] = 0.000001f;
+  if (opts.highlight_scale[2] == 0.0f) opts.highlight_scale[2] = 0.000001f;
 
   if (changed) {
+    opts.tone_mapper = tone_mapper;
+    opts.output_color_space = output_color_space;
     scene_view->SetColorGradingOptions(opts);
   }
 }
@@ -463,11 +499,14 @@ void DrawColorGradingGui(SceneView* scene_view) {
 void DrawDepthOfFieldGui(SceneView* scene_view) {
   filament::View* view = scene_view->GetDefaultRenderView();
   auto opts = view->getDepthOfFieldOptions();
+  float focus_distance = scene_view->GetFocusDistance();
   bool changed = false;
+
   changed |= Ui("Enabled", &opts.enabled);
   changed |= Ui("Filter", &opts.filter);
   changed |= Ui("Max. Aperture", &opts.maxApertureDiameter);
   changed |= Ui("Resolution", &opts.nativeResolution);
+  changed |= Ui("Focal Distance", &focus_distance);
   changed |= Ui("COC Scale", &opts.cocScale);
   changed |= Ui("COC Aspect Ratio", &opts.cocAspectRatio);
   changed |= Ui("Max COC (Foreground)", &opts.maxForegroundCOC);
@@ -477,6 +516,7 @@ void DrawDepthOfFieldGui(SceneView* scene_view) {
   changed |= Ui("Fast Gather Ring Count", &opts.fastGatherRingCount);
   if (changed) {
     view->setDepthOfFieldOptions(opts);
+    scene_view->SetFocusDistance(focus_distance);
   }
 }
 
@@ -507,6 +547,18 @@ void DrawFogGui(SceneView* scene_view) {
   if (changed) {
     opts.maximumOpacity = std::clamp(opts.maximumOpacity, 0.0f, 1.0f);
     view->setFogOptions(opts);
+  }
+}
+
+void DrawHazeGui(SceneView* scene_view) {
+  float ratio = scene_view->GetHazeRatio();
+  float4 color = scene_view->GetHazeColor();
+  bool changed = false;
+  changed |= Ui("Ratio", &ratio, {.min = 0.0f, .max = 1.0f});
+  changed |= ImGui::ColorEdit4("Color", &color.x);
+  if (changed) {
+    const float rgba[4] = {color.x, color.y, color.z, color.w};
+    scene_view->SetHaze(ratio, rgba);
   }
 }
 
@@ -565,7 +617,7 @@ void DrawIndirectLightGui(SceneView* scene_view) {
   float intensity = 10000.0f;
   if (ibl) {
     intensity = ibl->getIntensity();
-    if (Ui("Intensity", &intensity, {.step = 1000.0f, .fstep = 10000.0f})) {
+    if (Ui("Intensity", &intensity, {.min = 0.0f, .step = 1000.0f, .fstep = 10000.0f})) {
       ibl->setIntensity(intensity);
     }
   }
@@ -586,7 +638,7 @@ void DrawLightGui(filament::LightManager& lm,
     lm.setDirection(li, direction);
   }
   float intensity = lm.getIntensity(li);
-  if (Ui("Intensity", &intensity, {.step = 1000.0f, .fstep = 10000.0f})) {
+  if (Ui("Intensity", &intensity, {.min = 0.0f, .step = 1000.0f, .fstep = 10000.0f})) {
     lm.setIntensityCandela(li, intensity);
   }
   float falloff = lm.getFalloff(li);
@@ -641,12 +693,8 @@ void DrawLightGui(filament::LightManager& lm,
   }
 }
 
-}  // namespace mujoco
-
-extern "C" {
-
-void mjrf_DEBUG_drawImguiEditor(mjrfScene* scene) {
-  mujoco::SceneView* scene_view = mujoco::SceneView::downcast(scene);
+void DrawSceneEditor(mjrfScene* scene) {
+  SceneView* scene_view = SceneView::downcast(scene);
   filament::View* view = scene_view->GetDefaultRenderView();
   filament::Engine* engine = scene_view->GetEngine();
   filament::LightManager& lm = engine->getLightManager();
@@ -661,6 +709,10 @@ void mjrf_DEBUG_drawImguiEditor(mjrfScene* scene) {
   }
   if (ImGui::TreeNodeEx("Shadowing")) {
     mujoco::DrawShadowingGui(scene_view);
+    ImGui::TreePop();
+  }
+  if (ImGui::TreeNodeEx("Haze")) {
+    mujoco::DrawHazeGui(scene_view);
     ImGui::TreePop();
   }
   if (ImGui::TreeNodeEx("Post Processing")) {
@@ -735,4 +787,4 @@ void mjrf_DEBUG_drawImguiEditor(mjrfScene* scene) {
   }
 }
 
-}  // extern "C"
+}  // namespace mujoco

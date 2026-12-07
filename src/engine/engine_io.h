@@ -18,12 +18,10 @@
 #include <mujoco/mjdata.h>
 #include <mujoco/mjexport.h>
 #include <mujoco/mjmodel.h>
+#include <mujoco/mjtype.h>
 
 #ifdef __cplusplus
-#include <cstddef>
 extern "C" {
-#else
-#include <stddef.h>
 #endif
 
 // internal hash map size factor (2 corresponds to a load factor of 0.5)
@@ -46,24 +44,12 @@ void mj_defaultStatistic(mjStatistic* stat);
 
 //------------------------------- mjModel ----------------------------------------------------------
 
-// allocate mjModel
-void mj_makeModel(mjModel** dest,
-    mjtSize nq, mjtSize nv, mjtSize nu, mjtSize na, mjtSize nbody, mjtSize nbvh, mjtSize nbvhstatic,
-    mjtSize nbvhdynamic, mjtSize noct, mjtSize njnt, mjtSize ntree, mjtSize nM, mjtSize nB,
-    mjtSize nC, mjtSize nD, mjtSize ngeom, mjtSize nsite, mjtSize ncam, mjtSize nlight,
-    mjtSize nflex, mjtSize nflexnode, mjtSize nflexvert, mjtSize nflexedge, mjtSize nflexelem,
-    mjtSize nflexelemdata, mjtSize nflexstiffness, mjtSize nflexbending, mjtSize nflexelemedge,
-    mjtSize nflexshelldata, mjtSize nflexevpair, mjtSize nflextexcoord, mjtSize nJfe, mjtSize nJfv,
-    mjtSize nmesh, mjtSize nmeshvert, mjtSize nmeshnormal, mjtSize nmeshtexcoord, mjtSize nmeshface,
-    mjtSize nmeshgraph, mjtSize nmeshpoly, mjtSize nmeshpolyvert, mjtSize nmeshpolymap,
-    mjtSize nskin, mjtSize nskinvert, mjtSize nskintexvert, mjtSize nskinface, mjtSize nskinbone,
-    mjtSize nskinbonevert, mjtSize nhfield, mjtSize nhfielddata, mjtSize ntex, mjtSize ntexdata,
-    mjtSize nmat, mjtSize npair, mjtSize nexclude, mjtSize neq, mjtSize ntendon, mjtSize nJten,
-    mjtSize nwrap, mjtSize nsensor, mjtSize nnumeric, mjtSize nnumericdata, mjtSize ntext,
-    mjtSize ntextdata, mjtSize ntuple, mjtSize ntupledata, mjtSize nkey, mjtSize nmocap,
-    mjtSize nplugin, mjtSize npluginattr, mjtSize nuser_body, mjtSize nuser_jnt, mjtSize nuser_geom,
-    mjtSize nuser_site, mjtSize nuser_cam, mjtSize nuser_tendon, mjtSize nuser_actuator,
-    mjtSize nuser_sensor, mjtSize nnames, mjtSize npaths);
+// allocate mjModel with the sizes in MJMODEL_SIZES_LAYOUT of the given model,
+// the other fields of sizes are not used
+void mj_makeModel(mjModel** dest, const mjModel* sizes);
+
+// set pointers in mjModel buffer from its sizes
+void mj_setPtrModel(mjModel* m);
 
 // copy mjModel; allocate new if dest is NULL
 MJAPI mjModel* mj_copyModel(mjModel* dest, const mjModel* src);
@@ -72,10 +58,10 @@ MJAPI mjModel* mj_copyModel(mjModel* dest, const mjModel* src);
 MJAPI void mjv_copyModel(mjModel* dest, const mjModel* src);
 
 // save model to binary file
-MJAPI void mj_saveModel(const mjModel* m, const char* filename, void* buffer, int buffer_sz);
+MJAPI void mj_saveModel(const mjModel* m, const char* filename, void* buffer, mjtSize buffer_sz);
 
 // load model from binary buffer
-MJAPI mjModel* mj_loadModelBuffer(const void* buffer, int buffer_sz);
+MJAPI mjModel* mj_loadModelBuffer(const void* buffer, mjtSize buffer_sz);
 
 // deallocate model
 MJAPI void mj_deleteModel(mjModel* m);
@@ -122,6 +108,12 @@ MJAPI mjData* mj_copyData(mjData* dest, const mjModel* m, const mjData* src);
 // copy mjData, skip large arrays not required for abstract visualization
 MJAPI mjData* mjv_copyData(mjData* dest, const mjModel* m, const mjData* src);
 
+// set ctrl to neutral values: zero, except quaternion inputs which reset to the identity
+MJAPI void mj_resetCtrl(const mjModel* m, mjData* d);
+
+// initialize plastic state from model spring references
+void mj_resetPlastic(const mjModel* m, mjData* d);
+
 // set data to defaults
 MJAPI void mj_resetData(const mjModel* m, mjData* d);
 
@@ -131,8 +123,9 @@ MJAPI void mj_resetDataDebug(const mjModel* m, mjData* d, unsigned char debug_va
 // Reset data. If 0 <= key < nkey, set fields from specified keyframe.
 MJAPI void mj_resetDataKeyframe(const mjModel* m, mjData* d, int key);
 
-// init plugins
-MJAPI void mj_initPlugin(const mjModel* m, mjData* d);
+// init plugins; on failure, destroy the instances already initialized and return the id of the
+// failed instance, otherwise return -1
+MJAPI int mj_initPlugin(const mjModel* m, mjData* d);
 
 // deallocate data
 MJAPI void mj_deleteData(mjData* d);

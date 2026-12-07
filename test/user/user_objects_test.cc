@@ -16,10 +16,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -103,34 +108,6 @@ TEST_F(VfsTest, TexturePngWithVFS) {
   <mujoco>
     <asset>
       <texture name="texture" file="unknown_file.png" type="2d"/>
-      <material name="material" texture="texture"/>
-    </asset>
-
-    <worldbody>
-      <geom type="plane" material="material" size="4 4 4"/>
-    </worldbody>
-  </mujoco>
-  )";
-
-  char error[1024];
-  size_t error_sz = 1024;
-
-  // load VFS on the heap
-  auto vfs = std::make_unique<mjVFS>();
-  mj_defaultVFS(vfs.get());
-
-  // should fallback to OS filesystem
-  MjModelPtr model = LoadModelFromString(xml, error, error_sz, vfs.get());
-  EXPECT_THAT(model.get(), IsNull());
-  EXPECT_THAT(error, HasSubstr("Error opening file"));
-  mj_deleteVFS(vfs.get());
-}
-
-TEST_F(VfsTest, TextureCustomWithVFS) {
-  static constexpr char xml[] = R"(
-  <mujoco>
-    <asset>
-      <texture name="texture" file="unknown_file" type="2d"/>
       <material name="material" texture="texture"/>
     </asset>
 
@@ -247,35 +224,6 @@ TEST_F(ContentTypeTest, TexturePngWithContentType) {
   <mujoco>
     <asset>
       <texture name="texture" content_type="image/png" file="some_file" type="2d"/>
-      <material name="material" texture="texture"/>
-    </asset>
-
-    <worldbody>
-      <geom type="plane" material="material" size="4 4 4"/>
-    </worldbody>
-  </mujoco>
-  )";
-
-  char error[1024];
-  size_t error_sz = 1024;
-
-  // load VFS on the heap
-  auto vfs = std::make_unique<mjVFS>();
-  mj_defaultVFS(vfs.get());
-
-  // should try loading the file
-  MjModelPtr model = LoadModelFromString(xml, error, error_sz, vfs.get());
-  EXPECT_THAT(model.get(), IsNull());
-  EXPECT_THAT(error, HasSubstr("Error opening file"));
-  mj_deleteVFS(vfs.get());
-}
-
-TEST_F(ContentTypeTest, TextureCustomWithContentType) {
-  static constexpr char xml[] = R"(
-  <mujoco>
-    <asset>
-      <texture name="texture" content_type="image/vnd.mujoco.texture"
-              file="some_file" type="2d"/>
       <material name="material" texture="texture"/>
     </asset>
 
@@ -463,6 +411,77 @@ TEST_F(KeyframeTest, BadSize) {
   EXPECT_THAT(error, HasSubstr("invalid qpos size, expected 0, got 1"));
 }
 
+TEST_F(KeyframeTest, JointDefaultOverride) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <default>
+      <default class="cubelet">
+        <joint type="ball"/>
+        <geom type="box" size=".1 .1 .05"/>
+      </default>
+    </default>
+    <worldbody>
+      <body name="cube" pos="0 0 1" childclass="cubelet">
+        <freejoint/>
+        <geom/>
+        <body name="layer">
+          <joint name="turn" type="hinge" axis="1 0 0"/>
+          <geom pos="0 0 .2"/>
+        </body>
+      </body>
+    </worldbody>
+    <keyframe>
+      <key qpos="0 0 1 1 0 0 0 0.5"/>
+    </keyframe>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  EXPECT_EQ(model->nq, 8);
+  EXPECT_MJTNUM_EQ(model->key_qpos[7], 0.5);
+}
+
+// a vector which is shorter than the model is completed with the default
+// configuration, which for a free joint or a mocap body includes its frame
+TEST_F(KeyframeTest, ShortVectorTakesDefaults) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="slider">
+        <joint type="slide"/>
+        <geom size=".1"/>
+      </body>
+      <body name="target" mocap="true"/>
+      <frame pos="1 0 0" euler="0 0 90">
+        <body name="floating" pos="0 0 1">
+          <freejoint/>
+          <geom size=".1"/>
+        </body>
+        <body name="marker" mocap="true" pos="0 0 2"/>
+      </frame>
+    </worldbody>
+    <keyframe>
+      <key name="short" qpos="0.5" mpos="3 4 5" mquat="0 1 0 0"/>
+      <key name="default"/>
+    </keyframe>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_EQ(model->nq, 8);
+  ASSERT_EQ(model->nmocap, 2);
+
+  // the free joint and the second mocap body are as in the default keyframe
+  const mjtNum* qpos = model->key_qpos;
+  const mjtNum* mpos = model->key_mpos;
+  const mjtNum* mquat = model->key_mquat;
+  EXPECT_EQ(AsVector(qpos + 1, 7), AsVector(qpos + 8 + 1, 7));
+  EXPECT_EQ(AsVector(mpos + 3, 3), AsVector(mpos + 6 + 3, 3));
+  EXPECT_EQ(AsVector(mquat + 4, 4), AsVector(mquat + 8 + 4, 4));
+}
+
 // ------------- test relative frame sensor compilation-------------------------
 
 using RelativeFrameSensorParsingTest = MujocoTest;
@@ -554,7 +573,7 @@ TEST_F(RelativeFrameSensorParsingTest, BadRefType) {
   )";
   std::array<char, 1024> error;
   LoadModelFromString(xml, error.data(), error.size());
-  EXPECT_THAT(error.data(), HasSubstr("reference frame object must be"));
+  EXPECT_THAT(error.data(), HasSubstr("invalid keyword: 'light'"));
   EXPECT_THAT(error.data(), HasSubstr("line 8"));
 }
 
@@ -1210,6 +1229,140 @@ TEST_F(MjCGeomTest, BadMeshZeroMassDensityDoesntError) {
   EXPECT_EQ(model->body_mass[2], 0);
 }
 
+using MjCSiteTest = MujocoTest;
+
+TEST_F(MjCSiteTest, MeshSiteValid) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="box_mesh" vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  0.1 -0.1 0.1  0.1 0.1 0.1  -0.1 0.1 0.1"/>
+    </asset>
+    <worldbody>
+      <body>
+        <site name="mesh_site" type="mesh" mesh="box_mesh" pos="1 2 3"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->site_type[0], mjGEOM_MESH);
+  EXPECT_EQ(model->site_dataid[0], 0);
+}
+
+TEST_F(MjCSiteTest, MeshSiteMissingMesh) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <site name="mesh_site" type="mesh" mesh="nonexistent_mesh"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("not found in site"));
+}
+
+TEST_F(MjCSiteTest, MeshSiteFromtoDisallowed) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="box_mesh" vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  0.1 -0.1 0.1  0.1 0.1 0.1  -0.1 0.1 0.1"/>
+    </asset>
+    <worldbody>
+      <body>
+        <site name="mesh_site" type="mesh" mesh="box_mesh" fromto="0 0 0 1 1 1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(),
+              HasSubstr("fromto requires capsule, cylinder, box or ellipsoid"));
+}
+
+TEST_F(MjCSiteTest, NonMeshSiteWithMeshDisallowed) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="box_mesh"
+            vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  0.1 -0.1 0.1  0.1 0.1 0.1  -0.1 0.1 0.1"/>
+    </asset>
+    <worldbody>
+      <body>
+        <site name="sphere_site" type="sphere" mesh="box_mesh" size="0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(),
+              HasSubstr("mesh can only be specified for mesh sites"));
+}
+
+TEST_F(MjCSiteTest, MeshSiteMaterialInheritance) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <material name="mat" rgba="1 0 0 1"/>
+      <mesh name="box_mesh" material="mat"
+            vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  0.1 -0.1 0.1  0.1 0.1 0.1  -0.1 0.1 0.1"/>
+    </asset>
+    <worldbody>
+      <body>
+        <site name="mesh_site" type="mesh" mesh="box_mesh"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->site_matid[0], 0);
+}
+
+TEST_F(MjCGeomTest, FittedPrimitiveHasNoMeshDataid) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="blob"
+        vertex="0 0 .3  .2 0 0  0 .2 0  -.2 0 0  0 -.2 0  0 0 -.3"
+        face="0 1 2  0 2 3  0 3 4  0 4 1  5 2 1  5 3 2  5 4 3  5 1 4"/>
+    </asset>
+    <worldbody>
+      <body><geom type="sphere" mesh="blob"/></body>
+      <body><geom type="capsule" mesh="blob"/></body>
+      <body><geom type="ellipsoid" mesh="blob"/></body>
+      <body><geom type="cylinder" mesh="blob"/></body>
+      <body><geom type="box" mesh="blob"/></body>
+      <body><geom type="mesh" mesh="blob"/></body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  ASSERT_EQ(model->ngeom, 6);
+
+  // fitted primitives must not reference the mesh they were fitted to
+  for (int i = 0; i < 5; i++) {
+    EXPECT_NE(model->geom_type[i], mjGEOM_MESH);
+    EXPECT_EQ(model->geom_dataid[i], -1) << "geom " << i;
+  }
+
+  // an actual mesh geom still references its mesh
+  EXPECT_EQ(model->geom_type[5], mjGEOM_MESH);
+  EXPECT_EQ(model->geom_dataid[5], 0);
+}
+
 // ------------- test joints --------------------------------------------------
 
 using MjCJointTest = MujocoTest;
@@ -1287,6 +1440,156 @@ TEST_F(MjCJointTest, AlignFree) {
   mj_deleteSpec(s);
 }
 
+TEST_F(MjCJointTest, BodySimpleFalse) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="B1">
+        <joint type="slide"/>
+        <geom size=".1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  constexpr char xml_nosimple[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="B1" simple="false">
+        <joint type="slide"/>
+        <geom size=".1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+
+  // compile default model: body should be simple
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  int b = mj_name2id(m.get(), mjOBJ_BODY, "B1");
+  EXPECT_GT(m->body_simple[b], 0);
+  EXPECT_GT(m->dof_simplenum[0], 0);
+
+  // compile with simple="false": body should not be simple
+  MjModelPtr m_ns = LoadModelFromString(xml_nosimple, error, sizeof(error));
+  ASSERT_THAT(m_ns.get(), NotNull()) << error;
+  EXPECT_EQ(m_ns->body_simple[b], 0);
+  EXPECT_EQ(m_ns->dof_simplenum[0], 0);
+
+  // forward kinematics should produce identical results
+  MjDataPtr d = MakeData(m);
+  MjDataPtr d_ns = MakeData(m_ns);
+  d->qpos[0] = d_ns->qpos[0] = 0.5;
+  mj_forward(m.get(), d.get());
+  mj_forward(m_ns.get(), d_ns.get());
+  EXPECT_THAT(d_ns->xpos[3 * b + 0], MjNear(d->xpos[3 * b + 0], 1e-10, 1e-6));
+  EXPECT_THAT(d_ns->xpos[3 * b + 1], MjNear(d->xpos[3 * b + 1], 1e-10, 1e-6));
+  EXPECT_THAT(d_ns->xpos[3 * b + 2], MjNear(d->xpos[3 * b + 2], 1e-10, 1e-6));
+}
+
+// sliders on the same axis are coupled by the mass of their body, which is then
+// not simple
+TEST_F(MjCJointTest, RepeatedSlideAxisDemotesSimpleBody) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint type="slide" axis="0 0 1" armature="1"/>
+        <joint type="slide" axis="0 0 -1" armature="1"/>
+        <geom size=".1" mass="1"/>
+      </body>
+      <body pos="1 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <joint type="slide" axis="0 0 1"/>
+        <geom size=".1" mass="1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  EXPECT_EQ(m->body_simple[1], 0);
+  EXPECT_EQ(m->body_simple[2], 2);
+
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+
+  // M = [[mass + armature, -mass], [-mass, mass + armature]]
+  EXPECT_EQ(m->M_rownnz[1], 2);
+  mjtNum* M = d->M + m->M_rowadr[1];
+  EXPECT_THAT(M[0], MjNear(-1, 1e-14, 1e-6));
+  EXPECT_THAT(M[1], MjNear(2, 1e-14, 1e-6));
+
+  // free fall: the two sliders together accelerate by 2/3 of gravity
+  mjtNum acc = d->qacc[0] - d->qacc[1];
+  EXPECT_THAT(acc, MjNear(m->opt.gravity[2] * 2 / 3, 1e-14, 1e-5));
+}
+
+// the armature of a fixed tendon, or of an actuator on a tendon, couples the
+// dofs of a body which is then not simple
+TEST_F(MjCJointTest, TendonArmatureCouplingDemotesSimpleBody) {
+  constexpr char xml_fixed[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="j1" type="slide" axis="1 0 0"/>
+        <joint name="j2" type="slide" axis="0 1 0"/>
+        <geom size=".1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t" armature="1.5">
+        <joint joint="j1" coef="1"/>
+        <joint joint="j2" coef="1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+
+  constexpr char xml_actuator[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="j1" type="slide" axis="1 0 0"/>
+        <joint name="j2" type="slide" axis="0 1 0"/>
+        <geom size=".1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t">
+        <joint joint="j1" coef="1"/>
+        <joint joint="j2" coef="1"/>
+      </fixed>
+    </tendon>
+    <actuator>
+      <general tendon="t" gear="2" armature="0.5"/>
+    </actuator>
+  </mujoco>
+  )";
+
+  // off-diagonal entry: tendon armature, actuator armature times gear squared
+  for (auto [xml, coupling] :
+       {std::pair{xml_fixed, 1.5}, {xml_actuator, 2.0}}) {
+    char error[1024];
+    MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    EXPECT_EQ(m->body_simple[1], 0);
+    EXPECT_EQ(m->dof_simplenum[0], 0);
+    EXPECT_EQ(m->dof_simplenum[1], 0);
+    EXPECT_EQ(m->M_rownnz[1], 2);
+
+    MjDataPtr d = MakeData(m);
+    mj_forward(m.get(), d.get());
+    mjtNum M[4];
+    mj_fullM(m.get(), d.get(), M);
+    EXPECT_THAT(M[1], MjNear(coupling, 1e-12, 1e-6));
+    EXPECT_THAT(M[2], MjNear(coupling, 1e-12, 1e-6));
+  }
+}
+
 // ------------- test height fields --------------------------------------------
 
 using MjCHFieldTest = MujocoTest;
@@ -1314,6 +1617,50 @@ TEST_F(MjCHFieldTest, PngMap) {
   mj_deleteModel(model);
 }
 
+TEST_F(MjCHFieldTest, OverflowUserdata) {
+  mjSpec* spec = mj_makeSpec();
+  mjsHField* hf = mjs_addHField(spec);
+  mjs_setName(hf->element, "hf");
+  hf->nrow = 1073741825;  // 1073741825 * 4 wraps to 4 in 32-bit int
+  hf->ncol = 4;
+  hf->size[0] = hf->size[1] = hf->size[2] = hf->size[3] = 1.0;
+  const float elevation[4] = {0.0f, 1.0f, 2.0f, 3.0f};
+  mjs_setFloat(hf->userdata, elevation, 4);
+
+  EXPECT_THAT(mj_compile(spec, nullptr), IsNull());
+  EXPECT_THAT(mjs_getError(spec), HasSubstr("hfield nrow*ncol overflows int"));
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCHFieldTest, OverflowCustomFile) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <hfield name="hf" content_type="image/vnd.mujoco.hfield"
+              file="bad.hfield" size="1 1 1 1"/>
+    </asset>
+  </mujoco>
+  )";
+
+  // 8-byte header (nrow=1073741825, ncol=4) + 4 floats = 24 bytes
+  struct Payload {
+    int dims[2];
+    float data[4];
+  } payload = {{1073741825, 4}, {0.0f, 1.0f, 2.0f, 3.0f}};
+
+  auto vfs = std::make_unique<mjVFS>();
+  mj_defaultVFS(vfs.get());
+  ASSERT_EQ(mj_addBufferVFS(vfs.get(), "bad.hfield", &payload, sizeof(payload)),
+            0);
+
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(xml, error.data(), error.size(), vfs.get());
+  EXPECT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("hfield nrow*ncol overflows int"));
+  mj_deleteVFS(vfs.get());
+}
+
 // ------------- test textures -------------------------------------------------
 
 using MjCTextureTest = MujocoTest;
@@ -1330,6 +1677,136 @@ TEST_F(MjCTextureTest, TexturesLoad) {
   std::array<char, 1024> error;
   MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
   ASSERT_THAT(m.get(), NotNull()) << error.data();
+}
+
+TEST_F(MjCTextureTest, BuiltinMustHaveThreeChannels) {
+  for (int nchannel : {1, 4}) {
+    mjSpec* spec = mj_makeSpec();
+    mjsTexture* texture = mjs_addTexture(spec, nullptr);
+    mjs_setName(texture->element, "texture");
+    texture->type = mjTEXTURE_2D;
+    texture->builtin = mjBUILTIN_FLAT;
+    texture->width = 2;
+    texture->height = 1;
+    texture->nchannel = nchannel;
+    EXPECT_THAT(mj_compile(spec, nullptr), IsNull());
+    EXPECT_THAT(mjs_getError(spec),
+                HasSubstr("builtin textures must have 3 channels"));
+    mj_deleteSpec(spec);
+  }
+}
+
+TEST_F(MjCTextureTest, CubeFromFileMustHaveThreeChannels) {
+  // 1 x 1 RGB PNG file
+  static constexpr unsigned char pixel[] = {
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+      0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0xdf, 0xc0, 0x00,
+      0x00, 0x04, 0x01, 0x01, 0x80, 0xfb, 0xd7, 0xcb, 0xf1, 0x00, 0x00, 0x00,
+      0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+
+  // load VFS on the heap
+  auto vfs = std::make_unique<mjVFS>();
+  mj_defaultVFS(vfs.get());
+  mj_addBufferVFS(vfs.get(), "pixel.png", pixel, sizeof(pixel));
+  mj_addBufferVFS(vfs.get(), "blob.ktx", pixel, 1);
+
+  // a KTX file is loaded as a single-channel blob, whatever nchannel is
+  struct Case {
+    const char* file;
+    int nchannel;
+  };
+  const Case cases[] = {{"pixel.png", 1}, {"pixel.png", 4}, {"blob.ktx", 3}};
+  for (const Case& c : cases) {
+    for (bool separate : {false, true}) {
+      mjSpec* spec = mj_makeSpec();
+      mjsTexture* texture = mjs_addTexture(spec, nullptr);
+      mjs_setName(texture->element, "texture");
+      texture->type = mjTEXTURE_CUBE;
+      texture->nchannel = c.nchannel;
+      if (separate) {
+        mjs_setInStringVec(texture->cubefiles, 0, c.file);
+      } else {
+        mjs_setString(texture->file, c.file);
+      }
+      EXPECT_THAT(mj_compile(spec, vfs.get()), IsNull());
+      EXPECT_THAT(mjs_getError(spec), HasSubstr("must have 3 channels"));
+      mj_deleteSpec(spec);
+    }
+  }
+  mj_deleteVFS(vfs.get());
+}
+
+// the spec does not keep the pixels of its textures between compilations: a
+// file, a builtin and a buffer texture compile to the same tex_data every time,
+// with and without the asset cache
+TEST_F(MjCTextureTest, PixelsSameAfterRecompile) {
+  // 1 x 1 RGB PNG file
+  static constexpr unsigned char pixel[] = {
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+      0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xf8, 0xdf, 0xc0, 0x00,
+      0x00, 0x04, 0x01, 0x01, 0x80, 0xfb, 0xd7, 0xcb, 0xf1, 0x00, 0x00, 0x00,
+      0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+  static constexpr std::byte buffer[] = {
+      std::byte{1},  std::byte{2},  std::byte{3},  std::byte{11},
+      std::byte{12}, std::byte{13}, std::byte{21}, std::byte{22},
+      std::byte{23}, std::byte{31}, std::byte{32}, std::byte{33}};
+
+  auto vfs = std::make_unique<mjVFS>();
+  mj_defaultVFS(vfs.get());
+  mj_addBufferVFS(vfs.get(), "pixel.png", pixel, sizeof(pixel));
+
+  mjSpec* spec = mj_makeSpec();
+  mjsTexture* file = mjs_addTexture(spec, nullptr);
+  mjs_setName(file->element, "file");
+  file->type = mjTEXTURE_2D;
+  mjs_setString(file->file, "pixel.png");
+  mjsTexture* builtin = mjs_addTexture(spec, nullptr);
+  mjs_setName(builtin->element, "builtin");
+  builtin->type = mjTEXTURE_2D;
+  builtin->builtin = mjBUILTIN_CHECKER;
+  builtin->width = 4;
+  builtin->height = 4;
+  mjsTexture* buffered = mjs_addTexture(spec, nullptr);
+  mjs_setName(buffered->element, "buffer");
+  buffered->type = mjTEXTURE_2D;
+  buffered->width = 2;
+  buffered->height = 2;
+  buffered->nchannel = 3;
+  buffered->hflip = 1;
+  mjs_setBuffer(buffered->data, buffer, sizeof(buffer));
+
+  mjModel* m = mj_compile(spec, vfs.get());
+  ASSERT_THAT(m, NotNull()) << mjs_getError(spec);
+  ASSERT_EQ(m->ntex, 3);
+  ASSERT_EQ(m->ntexdata, 3 + 48 + 12);
+  std::vector<mjtByte> expected(m->tex_data, m->tex_data + m->ntexdata);
+  EXPECT_EQ(expected[0], 255);             // the pixel of the file is red
+  EXPECT_EQ(expected[m->tex_adr[2]], 11);  // the buffer is flipped
+
+  // recompile with a warm cache, then with a cold one, then compile again
+  for (int i = 0; i < 3; i++) {
+    if (i == 1) mj_clearCache(mj_getCache());
+    if (i < 2) {
+      ASSERT_EQ(mj_recompile(spec, vfs.get(), m, nullptr), 0)
+          << mjs_getError(spec);
+    } else {
+      mj_deleteModel(m);
+      m = mj_compile(spec, vfs.get());
+      ASSERT_THAT(m, NotNull()) << mjs_getError(spec);
+    }
+    ASSERT_EQ(m->ntexdata, expected.size()) << i;
+    EXPECT_EQ(std::vector<mjtByte>(m->tex_data, m->tex_data + m->ntexdata),
+              expected)
+        << i;
+  }
+
+  mj_deleteModel(m);
+  mj_deleteSpec(spec);
+  mj_deleteVFS(vfs.get());
 }
 
 // ------------- test quaternion normalization----------------------------------
@@ -1497,6 +1974,37 @@ TEST_F(CameraSpecTest, ParentTargeting) {
 // ------------- test actuator order -------------------------------------------
 
 using ActuatorTest = MujocoTest;
+
+// The dynamics read their inputs without checks.
+TEST_F(ActuatorTest, DynamicsRequireMatchingInputs) {
+  const std::string prefix = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="hinge"/>
+        <geom size="1"/>
+      </body>
+    </worldbody>
+    <actuator>
+      <general joint="hinge" gaintype="dcmotor" gainprm="2 0.05" )";
+  const std::string suffix = R"(/>
+    </actuator>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+
+  // integrator: one activation per input
+  std::string xml = prefix + R"(dyntype="integrator" input="pos vel")" + suffix;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  EXPECT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("one activation per input"));
+
+  // filter: reads the first input
+  xml = prefix + R"(dyntype="filter" dynprm="1" input="none")" + suffix;
+  model = LoadModelFromString(xml, error.data(), error.size());
+  EXPECT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("require an input"));
+}
 
 TEST_F(ActuatorTest, ActuatorOrderDoesntMatter) {
   static constexpr char xml1[] = R"(
@@ -1796,6 +2304,73 @@ TEST_F(ActDimTest, ZeroNotAllowedInStateful) {
   EXPECT_THAT(error.data(), HasSubstr("line 10"));
 }
 
+TEST_F(ActDimTest, DCMotorMustMatchParameters) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <geom size="1"/>
+        <joint name="hinge"/>
+      </body>
+    </worldbody>
+    <actuator>
+      <general joint="hinge" dyntype="dcmotor" gaintype="dcmotor"
+               biastype="dcmotor" actearly="true" gainprm="1 1"
+               dynprm="0 0 1 1"/>
+    </actuator>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  // unauthored actdim < 0 is inferred from enabled slots
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->na, 1);
+
+  // explicit mismatching actdim >= 0 is rejected
+  std::string bad_xml = xml;
+  bad_xml.replace(bad_xml.find("dynprm="), 0, "actdim=\"2\" ");
+  model = LoadModelFromString(bad_xml.c_str(), error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("DC motor parameters in actuator '' (id "
+                                      "= 0) require actdim 1, got 2"));
+
+  // DC motor gain or bias with another dynamics type must also match slots
+  static constexpr char bad_gain_xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <geom size="1"/>
+        <joint name="hinge"/>
+      </body>
+    </worldbody>
+    <actuator>
+      <general joint="hinge" dyntype="integrator" gaintype="dcmotor"
+               gainprm="1 1" dynprm="0"/>
+    </actuator>
+  </mujoco>
+  )";
+  model = LoadModelFromString(bad_gain_xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("require actdim 0, got 1"));
+
+  static constexpr char bad_bias_xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <geom size="1"/>
+        <joint name="hinge"/>
+      </body>
+    </worldbody>
+    <actuator>
+      <general joint="hinge" biastype="dcmotor" dynprm="0 0 0 0 0 1"/>
+    </actuator>
+  </mujoco>
+  )";
+  model = LoadModelFromString(bad_bias_xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("require actdim 1, got 0"));
+}
+
 // ------------- test nuser_xxx fields -----------------------------------------
 
 using UserDataTest = MujocoTest;
@@ -2064,9 +2639,111 @@ TEST_F(LimitedTest, ErrorIfForceLimitedMissingOnActuator) {
   EXPECT_THAT(error.data(), HasSubstr("line 11"));
 }
 
+TEST_F(LimitedTest, ErrorIfActuatorForceLimitedMissingOnJoint) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler autolimits="false"/>
+    <worldbody>
+      <body>
+        <joint user="1" actuatorfrcrange="0 1"/>
+        <geom size="1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("actuatorfrclimited"));
+  EXPECT_THAT(error.data(), HasSubstr("line 6"));
+}
+
 // ------------- tests for tendon ----------------------------------------------
 
 using TendonTest = MujocoTest;
+
+// model with one tendon (attributes and path given) and optional actuators
+static std::string CableModel(const std::string& tendon,
+                              const std::string& actuators = "") {
+  return R"(
+  <mujoco>
+    <worldbody>
+      <site name="a"/>
+      <body pos="1 0 0">
+        <joint name="j" type="slide"/>
+        <geom size=".1"/>
+        <site name="b"/>
+      </body>
+    </worldbody>
+    <tendon>
+      )" +
+         tendon + R"(
+    </tendon>
+    <actuator>
+      )" +
+         actuators + R"(
+    </actuator>
+  </mujoco>
+  )";
+}
+
+// a cable with zero stiffness has zero tension, so its damping has no effect
+TEST_F(TendonTest, ZeroStiffnessCableDampingWarns) {
+  const std::string path = R"(<site site="a"/><site site="b"/>)";
+  const std::vector<std::pair<std::string, std::string>> damped = {
+      {R"(<spatial name="c" springlength="0 .5" damping="2">)" + path +
+           "</spatial>",
+       ""},
+      {R"(<spatial name="c" springlength="0 .5" damping="0 1">)" + path +
+           "</spatial>",
+       ""},
+      {R"(<spatial name="c" springlength="0 .5">)" + path + "</spatial>",
+       R"(<general tendon="c" damping="3"/>)"},
+      {R"(<spatial name="c" springlength="0 .5">)" + path + "</spatial>",
+       R"(<general tendon="c" damping="0 0 1"/>)"},
+  };
+  for (const auto& [tendon, actuators] : damped) {
+    mock_warning_handler.ExpectWarnings("zero stiffness");
+    std::array<char, 1024> error;
+    MjModelPtr model = LoadModelFromString(CableModel(tendon, actuators),
+                                           error.data(), error.size());
+    ASSERT_THAT(model.get(), NotNull()) << error.data();
+    EXPECT_THAT(error.data(), HasSubstr("zero stiffness"))
+        << tendon << actuators;
+    EXPECT_THAT(error.data(), HasSubstr("Element name 'c'"))
+        << tendon << actuators;
+    testing::Mock::VerifyAndClearExpectations(&mock_warning_handler);
+  }
+}
+
+TEST_F(TendonTest, ZeroStiffnessCableWarningOnlyWhenDampingIsLost) {
+  const std::string path = R"(<site site="a"/><site site="b"/>)";
+  const std::vector<std::pair<std::string, std::string>> silent = {
+      // stiffness or polynomial stiffness
+      {R"(<spatial springlength="0 .5" stiffness="10" damping="2">)" + path +
+           "</spatial>",
+       ""},
+      {R"(<spatial springlength="0 .5" stiffness="0 10" damping="2">)" + path +
+           "</spatial>",
+       ""},
+      // not a cable
+      {R"(<spatial springlength=".1 .5" damping="2">)" + path + "</spatial>",
+       ""},
+      {R"(<spatial springlength="0 0" damping="2">)" + path + "</spatial>", ""},
+      {R"(<fixed springlength="0 .5" damping="2"><joint joint="j" coef="1"/></fixed>)",
+       ""},
+      // no damping
+      {R"(<spatial name="c" springlength="0 .5">)" + path + "</spatial>",
+       R"(<general tendon="c"/>)"},
+  };
+  for (const auto& [tendon, actuators] : silent) {
+    std::array<char, 1024> error;
+    MjModelPtr model = LoadModelFromString(CableModel(tendon, actuators),
+                                           error.data(), error.size());
+    ASSERT_THAT(model.get(), NotNull()) << error.data();
+    EXPECT_STREQ(error.data(), "") << tendon << actuators;
+  }
+}
 
 TEST_F(TendonTest, SiteBetweenPulleyNotAllowed) {
   static constexpr char xml[] = R"(
@@ -2090,6 +2767,954 @@ TEST_F(TendonTest, SiteBetweenPulleyNotAllowed) {
   EXPECT_THAT(model.get(), IsNull());
   EXPECT_THAT(error.data(), HasSubstr("needs a neighbor that is not a pulley"));
   EXPECT_THAT(error.data(), HasSubstr("line 9"));
+}
+
+TEST_F(TendonTest, PulleyZeroDivisorRejected) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="1" pos="0 0 0"/>
+      <site name="2" pos="0 0 1"/>
+      <site name="3" pos="1 0 0"/>
+      <site name="4" pos="1 0 1"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="1"/>
+        <site site="2"/>
+        <pulley divisor="0"/>
+        <site site="3"/>
+        <site site="4"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  EXPECT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("pulley divisor must be positive"));
+}
+
+TEST_F(TendonTest,
+       FixedTendonRejectsNegativeArmatureNonScalarAndDuplicateJoints) {
+  static constexpr char xml_neg_armature[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="j1" type="hinge"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t" armature="-1">
+        <joint joint="j1" coef="1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr m1 =
+      LoadModelFromString(xml_neg_armature, error.data(), error.size());
+  EXPECT_THAT(m1.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("tendon armature cannot be negative"));
+
+  static constexpr char xml_ball_joint[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="jball" type="ball"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t">
+        <joint joint="jball" coef="1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr m2 =
+      LoadModelFromString(xml_ball_joint, error.data(), error.size());
+  EXPECT_THAT(m2.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("must be slide or hinge"));
+
+  static constexpr char xml_dup_joint[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="j1" type="hinge"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t">
+        <joint joint="j1" coef="1"/>
+        <joint joint="j1" coef="2"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr m3 =
+      LoadModelFromString(xml_dup_joint, error.data(), error.size());
+  EXPECT_THAT(m3.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("is repeated"));
+
+  // Attached child with prefix: ball joint must not fall back to unprefixed
+  // hinge joint with the same base name during ResolveReferences.
+  static constexpr char xml_parent[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="parent_b">
+        <joint name="j1" type="hinge"/>
+        <geom size="0.1"/>
+      </body>
+      <frame name="mount"/>
+    </worldbody>
+  </mujoco>
+  )";
+  static constexpr char xml_child[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <joint name="j1" type="ball"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t">
+        <joint joint="j1" coef="1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  mjSpec* parent =
+      mj_parseXMLString(xml_parent, nullptr, error.data(), error.size());
+  ASSERT_THAT(parent, NotNull()) << error.data();
+  mjSpec* child =
+      mj_parseXMLString(xml_child, nullptr, error.data(), error.size());
+  ASSERT_THAT(child, NotNull()) << error.data();
+  mjsFrame* mount = mjs_findFrame(parent, "mount");
+  ASSERT_THAT(mount, NotNull());
+  ASSERT_THAT(mjs_attach(mount->element, child->element, "p_", ""), NotNull());
+  mjModel* m4 = mj_compile(parent, nullptr);
+  EXPECT_THAT(m4, IsNull());
+  EXPECT_THAT(mjs_getError(parent), HasSubstr("joint 'p_j1'"));
+  EXPECT_THAT(mjs_getError(parent), HasSubstr("must be slide or hinge"));
+  if (m4) {
+    mj_deleteModel(m4);
+  }
+  mj_deleteSpec(child);
+  mj_deleteSpec(parent);
+}
+
+// a two-cylinder chain; each test replaces one attribute or element to make it
+// invalid
+static constexpr char kChainXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="a" pos="-1 0 0"/>
+      <geom name="g1" type="cylinder" size=".1 .1"/>
+      <site name="s1" pos="0 .2 0"/>
+      <body name="link" pos="1 0 0">
+        <joint name="hinge" axis="0 0 1"/>
+        <geom name="g2" type="cylinder" size=".1 .1"/>
+        <site name="s2" pos="0 -.2 0"/>
+        <site name="b" pos="1 0 0"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+// replace the first occurrence of `from` in the chain model with `to`
+static std::string ChainXml(const std::string& from, const std::string& to) {
+  std::string xml = kChainXml;
+  size_t pos = xml.find(from);
+  EXPECT_NE(pos, std::string::npos) << from;
+  return xml.replace(pos, from.size(), to);
+}
+
+static std::string ChainError(const std::string& xml) {
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(xml.c_str(), error.data(), error.size());
+  EXPECT_THAT(model.get(), IsNull());
+  return error.data();
+}
+
+TEST_F(TendonTest, ChainRequiresCylinders) {
+  std::string xml =
+      ChainXml(R"(name="g2" type="cylinder")", R"(name="g2" type="sphere")");
+  EXPECT_THAT(
+      ChainError(xml),
+      HasSubstr("geom at pos 2 is in a wrapping chain, which only supports "
+                "cylinders"));
+}
+
+TEST_F(TendonTest, ChainRequiresSidesite) {
+  std::string xml = ChainXml(R"(sidesite="s2")", "");
+  EXPECT_THAT(
+      ChainError(xml),
+      HasSubstr("geom at pos 2 is in a wrapping chain and needs a sidesite"));
+}
+
+TEST_F(TendonTest, ChainSidesiteInside) {
+  std::string xml =
+      ChainXml(R"(name="s2" pos="0 -.2 0")", R"(name="s2" pos="0 -.05 0")");
+  EXPECT_THAT(ChainError(xml),
+              HasSubstr("sidesite of geom at pos 2 is inside the cylinder"));
+}
+
+TEST_F(TendonTest, ChainRepeatedGeom) {
+  std::string xml =
+      ChainXml(R"(geom="g2" sidesite="s2")", R"(geom="g1" sidesite="s1")");
+  EXPECT_THAT(ChainError(xml), HasSubstr("geom at pos 1 is repeated"));
+}
+
+TEST_F(TendonTest, ChainRepeatedGeomNotConsecutive) {
+  std::string xml = ChainXml(R"(<geom geom="g2" sidesite="s2"/>)",
+                             R"(<geom geom="g2" sidesite="s2"/>
+        <geom geom="g1" sidesite="s1"/>)");
+  EXPECT_THAT(
+      ChainError(xml),
+      HasSubstr("geom at pos 1 is repeated in a wrapping chain at pos 3"));
+}
+
+TEST_F(TendonTest, ChainSpool) {
+  for (const char* sidesite : {R"( sidesite="s2")", ""}) {
+    std::string xml =
+        ChainXml(R"(<geom geom="g2" sidesite="s2"/>)",
+                 std::string(R"(<geom geom="g2" turns="1")") + sidesite + "/>");
+    EXPECT_THAT(ChainError(xml), HasSubstr("it cannot follow another geom"));
+  }
+}
+
+// a spool followed by idlers: the idlers are a chain that starts at the drum
+static constexpr char kSpoolIdlerXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 1 0"/>
+        <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+        <site name="anchor" pos="0 0 .04"/>
+      </body>
+      <body name="idler" pos=".15 0 .08">
+        <joint name="idler" type="slide" axis="0 0 1"/>
+        <geom name="idler" type="cylinder" size=".02 .02" zaxis="0 1 0"/>
+        <site name="side" pos="0 0 .03"/>
+      </body>
+      <site name="load" pos=".3 0 -.1"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler" sidesite="side"/>
+        <site site="load"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+
+// replace the first occurrence of `from` in the spool and idler model with `to`
+static std::string SpoolIdlerXml(const std::string& from,
+                                 const std::string& to) {
+  std::string xml = kSpoolIdlerXml;
+  size_t pos = xml.find(from);
+  EXPECT_NE(pos, std::string::npos) << from;
+  return xml.replace(pos, from.size(), to);
+}
+
+TEST_F(TendonTest, SpoolIdler) {
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(kSpoolIdlerXml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->wrap_type[1], mjWRAP_SPOOL);
+  EXPECT_EQ(model->wrap_type[2], mjWRAP_CYLINDER);
+}
+
+TEST_F(TendonTest, SpoolIdlerErrors) {
+  // the idler is a cylinder
+  EXPECT_THAT(ChainError(SpoolIdlerXml(R"(name="idler" type="cylinder")",
+                                       R"(name="idler" type="sphere")")),
+              HasSubstr("the geom after it must be a cylinder"));
+
+  // the idler needs a sidesite
+  EXPECT_THAT(ChainError(SpoolIdlerXml(R"( sidesite="side")", "")),
+              HasSubstr("needs a sidesite"));
+
+  // the axes are parallel
+  EXPECT_THAT(ChainError(SpoolIdlerXml(R"(size=".02 .02" zaxis="0 1 0")",
+                                       R"(size=".02 .02" zaxis="0 0 1")")),
+              HasSubstr("non-parallel axes"));
+
+  // the idler moves relative to the drum (child and drum body itself)
+  std::string xml = SpoolIdlerXml(R"(pos="0 0 .04"/>
+      </body>)",
+                                  R"(pos="0 0 .04"/>)");
+  xml.replace(xml.find(R"(<site name="load")"), 0, "</body>\n      ");
+  EXPECT_THAT(ChainError(xml),
+              AllOf(HasSubstr("idler"), HasSubstr("in its subtree")));
+
+  std::string xml_in_drum = SpoolIdlerXml(
+      R"(<site name="anchor" pos="0 0 .04"/>
+      </body>
+      <body name="idler" pos=".15 0 .08">
+        <joint name="idler" type="slide" axis="0 0 1"/>
+        <geom name="idler" type="cylinder" size=".02 .02" zaxis="0 1 0"/>
+        <site name="side" pos="0 0 .03"/>
+      </body>)",
+      R"(<site name="anchor" pos="0 0 .04"/>
+        <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08"
+              zaxis="0 1 0"/>
+        <site name="side" pos=".15 0 .11"/>
+      </body>)");
+  EXPECT_THAT(ChainError(xml_in_drum),
+              AllOf(HasSubstr("idler"), HasSubstr("in its subtree")));
+
+  // non-parallel hinge on the idler body
+  EXPECT_THAT(ChainError(SpoolIdlerXml(
+                  R"(<joint name="idler" type="slide" axis="0 0 1"/>)",
+                  R"(<joint name="idler" type="hinge" axis="0 0 1"/>)")),
+              HasSubstr("must be a slide or a hinge parallel"));
+
+  // non-parallel upstream joint on the drum body before its spool hinge
+  EXPECT_THAT(ChainError(SpoolIdlerXml(R"(<joint name="drum" axis="0 1 0"/>)",
+                                       R"(<joint name="tilt" axis="1 0 0"/>
+        <joint name="drum" axis="0 1 0"/>)")),
+              HasSubstr("must be a slide or a hinge parallel"));
+
+  // mocap body on the idler
+  std::string xml_mocap =
+      SpoolIdlerXml(R"(<body name="idler" pos=".15 0 .08">)",
+                    R"(<body name="idler" pos=".15 0 .08" mocap="true">)");
+  std::string idler_jnt = R"(<joint name="idler" type="slide" axis="0 0 1"/>)";
+  xml_mocap.replace(xml_mocap.find(idler_jnt), idler_jnt.size(), "");
+  EXPECT_THAT(ChainError(xml_mocap), HasSubstr("mocap body 'idler'"));
+}
+
+TEST_F(TendonTest, SpoolMultiIdlerSubtree) {
+  // valid multi-idler spool: both idlers outside the drum subtree
+  static constexpr char kValidXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+      </body>
+      <body name="arm" pos=".15 -.08 0">
+        <joint name="arm_slide" type="slide" axis="0 1 0"/>
+        <geom name="idler1" type="cylinder" size=".02 .05"/>
+        <site name="side1" pos="0 -.04 0"/>
+      </body>
+      <geom name="idler2" type="cylinder" size=".02 .05" pos=".3 .08 0"/>
+      <site name="side2" pos=".3 .12 0"/>
+      <site name="hook" pos=".45 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="hook"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(kValidXml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+
+  // valid: idler1 in parent of drum (not moved by drum's hinge), idler2 in
+  // world, plus no-idler fairlead in parent of drum
+  static constexpr char kIdlerInParentXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="carriage">
+        <joint name="slide" type="slide" axis="1 0 0"/>
+        <geom name="idler1" type="cylinder" size=".02 .05" pos=".15 -.08 0"/>
+        <site name="side1" pos=".15 -.12 0"/>
+        <site name="parent_site" pos=".25 0 0"/>
+        <body name="drum">
+          <joint name="drum" axis="0 0 1"/>
+          <geom name="drum" type="cylinder" size=".05 .05"/>
+          <site name="anchor" pos=".05 0 0"/>
+        </body>
+      </body>
+      <geom name="idler2" type="cylinder" size=".02 .05" pos=".3 .08 0"/>
+      <site name="side2" pos=".3 .12 0"/>
+      <site name="hook" pos=".45 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial name="with_idlers">
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="hook"/>
+      </spatial>
+      <spatial name="direct_parent">
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <site site="parent_site"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr parent_model =
+      LoadModelFromString(kIdlerInParentXml, error.data(), error.size());
+  ASSERT_THAT(parent_model.get(), NotNull()) << error.data();
+
+  // valid: a geom or site in the drum body appearing in a later pulley segment
+  // after the spool chain's end site is unaffected by CheckSpoolGeom
+  static constexpr char kPulleySecondSegXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+        <geom name="post_in_drum" type="cylinder" size=".01 .05" pos="-.1 0 0"/>
+        <site name="s_drum" pos="-.1 .03 0"/>
+      </body>
+      <geom name="idler1" type="cylinder" size=".02 .05" pos=".15 -.08 0"/>
+      <site name="side1" pos=".15 -.12 0"/>
+      <site name="hook" pos=".35 0 0"/>
+      <site name="s_a" pos="-.2 0 0"/>
+      <site name="s_b" pos="0 .2 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <site site="hook"/>
+        <pulley divisor="2"/>
+        <site site="s_a"/>
+        <geom geom="post_in_drum"/>
+        <site site="s_b"/>
+        <site site="s_drum"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr pulley_model =
+      LoadModelFromString(kPulleySecondSegXml, error.data(), error.size());
+  ASSERT_THAT(pulley_model.get(), NotNull()) << error.data();
+
+  // existing no-idler fairlead rule unchanged: grandchild of drum rejected
+  static constexpr char kFairleadGrandchildXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+        <body name="child" pos=".1 0 0">
+          <joint name="child_j" type="slide" axis="1 0 0"/>
+          <body name="grandchild" pos=".1 0 0">
+            <site name="fairlead"/>
+          </body>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <site site="fairlead"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  EXPECT_THAT(
+      ChainError(kFairleadGrandchildXml),
+      HasSubstr(
+          "the site or geom after it cannot be in the body of the geom or in "
+          "its subtree"));
+
+  // idler2 in the drum body itself
+  static constexpr char kInDrumXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+        <geom name="idler2" type="cylinder" size=".02 .05" pos=".15 .08 0"/>
+        <site name="side2" pos=".15 .12 0"/>
+      </body>
+      <geom name="idler1" type="cylinder" size=".02 .05" pos=".12 -.08 0"/>
+      <site name="side1" pos=".12 -.12 0"/>
+      <site name="hook" pos=".35 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="hook"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  EXPECT_THAT(ChainError(kInDrumXml),
+              AllOf(HasSubstr("idler2"), HasSubstr("in its subtree")));
+
+  // idler2 in a child of the drum body
+  static constexpr char kInChildXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+        <body name="child" pos=".15 .08 0">
+          <joint name="child_j" type="slide" axis="1 0 0"/>
+          <geom name="idler2" type="cylinder" size=".02 .05"/>
+          <site name="side2" pos="0 .04 0"/>
+        </body>
+      </body>
+      <geom name="idler1" type="cylinder" size=".02 .05" pos=".12 -.08 0"/>
+      <site name="side1" pos=".12 -.12 0"/>
+      <site name="hook" pos=".35 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="hook"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  EXPECT_THAT(ChainError(kInChildXml),
+              AllOf(HasSubstr("idler2"), HasSubstr("in its subtree")));
+
+  // idler2 in a deeper descendant (grandchild) of the drum body
+  static constexpr char kInGrandchildXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="drum">
+        <joint name="drum" axis="0 0 1"/>
+        <geom name="drum" type="cylinder" size=".05 .05"/>
+        <site name="anchor" pos=".05 0 0"/>
+        <body name="child" pos=".1 0 0">
+          <joint name="child_j" type="slide" axis="1 0 0"/>
+          <body name="grandchild" pos=".05 .08 0">
+            <joint name="grandchild_j" type="hinge" axis="0 0 1"/>
+            <geom name="idler2" type="cylinder" size=".02 .05"/>
+            <site name="side2" pos="0 .04 0"/>
+          </body>
+        </body>
+      </body>
+      <geom name="idler1" type="cylinder" size=".02 .05" pos=".12 -.08 0"/>
+      <site name="side1" pos=".12 -.12 0"/>
+      <site name="hook" pos=".35 0 0"/>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="anchor"/>
+        <geom geom="drum" turns="2"/>
+        <geom geom="idler1" sidesite="side1"/>
+        <geom geom="idler2" sidesite="side2"/>
+        <site site="hook"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  EXPECT_THAT(ChainError(kInGrandchildXml),
+              AllOf(HasSubstr("idler2"), HasSubstr("in its subtree")));
+}
+
+TEST_F(TendonTest, SpoolEndSiteSubtree) {
+  auto make_xml = [](int num_idlers, const char* hook_name) {
+    std::string xml = R"(
+    <mujoco>
+      <worldbody>
+        <body name="carriage">
+          <joint name="slide" type="slide" axis="1 0 0"/>
+          <geom size=".01"/>
+          <site name="hook_parent" pos=".35 0 0"/>
+          <body name="drum">
+            <joint name="drum" axis="0 0 1"/>
+            <geom name="drum" type="cylinder" size=".05 .05"/>
+            <site name="anchor" pos=".05 0 0"/>
+            <site name="hook_drum" pos=".12 -.04 0"/>
+            <body name="child" pos=".12 -.04 0">
+              <joint name="child_j" type="slide" axis="1 0 0"/>
+              <geom size=".01"/>
+              <site name="hook_child"/>
+              <body name="grandchild" pos=".05 0 0">
+                <site name="hook_grandchild"/>
+              </body>
+            </body>
+          </body>
+        </body>
+        <body name="sibling" pos=".4 0 0">
+          <joint name="sib_j" type="slide" axis="0 1 0"/>
+          <geom size=".01"/>
+          <site name="hook_sibling"/>
+        </body>
+        <geom name="idler1" type="cylinder" size=".025 .05" pos=".2 .05 0"/>
+        <site name="side1" pos=".2 .12 0"/>
+        <geom name="idler2" type="cylinder" size=".025 .05" pos=".3 -.05 0"/>
+        <site name="side2" pos=".3 -.12 0"/>
+        <site name="hook_world" pos=".45 0 0"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="2"/>
+          <geom geom="idler1" sidesite="side1"/>
+    )";
+    if (num_idlers == 2) {
+      xml += R"(      <geom geom="idler2" sidesite="side2"/>)";
+    }
+    xml += std::string(R"(      <site site=")") + hook_name + R"("/>
+        </spatial>
+      </tendon>
+    </mujoco>)";
+    return xml;
+  };
+
+  for (int nid : {1, 2}) {
+    // valid end-site bodies outside drum subtree
+    for (const char* valid : {"hook_world", "hook_sibling", "hook_parent"}) {
+      std::array<char, 1024> error;
+      MjModelPtr model = LoadModelFromString(make_xml(nid, valid).c_str(),
+                                             error.data(), error.size());
+      EXPECT_THAT(model.get(), NotNull())
+          << "nid=" << nid << " " << valid << ": " << error.data();
+    }
+    // invalid end-site bodies in drum or its subtree
+    for (const char* bad : {"hook_drum", "hook_child", "hook_grandchild"}) {
+      EXPECT_THAT(ChainError(make_xml(nid, bad)),
+                  AllOf(HasSubstr(bad), HasSubstr("in its subtree")))
+          << "nid=" << nid << " " << bad;
+    }
+  }
+}
+
+TEST_F(TendonTest, ChainBodyPlacement) {
+  std::array<char, 1024> error;
+
+  // accepted: antiparallel cylinder axes
+  {
+    std::string xml = ChainXml(R"(name="g2" type="cylinder")",
+                               R"(name="g2" type="cylinder" zaxis="0 0 -1")");
+    MjModelPtr m = LoadModelFromString(xml.c_str(), error.data(), error.size());
+    EXPECT_THAT(m.get(), NotNull()) << error.data();
+  }
+
+  // accepted: slide joint between chain geoms
+  {
+    std::string xml = ChainXml(R"(name="hinge" axis="0 0 1")",
+                               R"(name="slider" type="slide" axis="1 0 0")");
+    MjModelPtr m = LoadModelFromString(xml.c_str(), error.data(), error.size());
+    EXPECT_THAT(m.get(), NotNull()) << error.data();
+  }
+
+  // accepted: shared freejoint ancestor or shared mocap ancestor above both
+  // geoms, and same geom reused in a separate chain after a site
+  static constexpr char kSharedFreeXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="base">
+        <freejoint/>
+        <site name="a" pos="-1 0 0"/>
+        <geom name="g1" type="cylinder" size=".1 .1"/>
+        <site name="s1" pos="0 .2 0"/>
+        <body name="link" pos="1 0 0">
+          <joint name="hinge" axis="0 0 1"/>
+          <geom name="g2" type="cylinder" size=".1 .1"/>
+          <site name="s2" pos="0 -.2 0"/>
+          <site name="mid" pos=".5 0 0"/>
+          <site name="b" pos="1 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <site site="mid"/>
+        <geom geom="g2" sidesite="s2"/>
+        <geom geom="g1" sidesite="s1"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  {
+    MjModelPtr m =
+        LoadModelFromString(kSharedFreeXml, error.data(), error.size());
+    EXPECT_THAT(m.get(), NotNull()) << error.data();
+  }
+
+  static constexpr char kSharedMocapXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="base" mocap="true">
+        <site name="a" pos="-1 0 0"/>
+        <geom name="g1" type="cylinder" size=".1 .1"/>
+        <site name="s1" pos="0 .2 0"/>
+        <body name="link" pos="1 0 0">
+          <geom name="g2" type="cylinder" size=".1 .1"/>
+          <site name="s2" pos="0 -.2 0"/>
+          <site name="b" pos="1 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  {
+    MjModelPtr m =
+        LoadModelFromString(kSharedMocapXml, error.data(), error.size());
+    EXPECT_THAT(m.get(), NotNull()) << error.data();
+  }
+
+  // rejected: freejoint between chain geoms
+  {
+    std::string xml =
+        ChainXml(R"(<joint name="hinge" axis="0 0 1"/>)", R"(<freejoint/>)");
+    EXPECT_THAT(ChainError(xml),
+                HasSubstr("must be a slide or a hinge parallel"));
+  }
+
+  // rejected: mocap ancestor on one branch of a chain
+  static constexpr char kMocapAncestorXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="a" pos="-1 0 0"/>
+      <geom name="g1" type="cylinder" size=".1 .1"/>
+      <site name="s1" pos="0 .2 0"/>
+      <body name="carrier" pos="1 0 0" mocap="true">
+        <body name="child">
+          <geom name="g2" type="cylinder" size=".1 .1"/>
+          <site name="s2" pos="0 -.2 0"/>
+          <site name="b" pos="1 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  EXPECT_THAT(ChainError(kMocapAncestorXml),
+              HasSubstr("mocap body 'carrier' connects geoms"));
+}
+
+// a side site on the surface of its cylinder, up to a relative tolerance, is
+// allowed, so that a saved model with rounded positions can be loaded again
+TEST_F(TendonTest, ChainSidesiteOnSurfaceRoundTrip) {
+  const double radius = 0.1234567891234;
+  for (double scale : {1 + 1e-7, 1 - 5e-4}) {
+    double angle = -1.2345678;
+    char size[100], pos[100];
+    std::snprintf(size, sizeof(size), R"(size="%.15g .1" euler="0 0 33.3")",
+                  radius);
+    std::snprintf(pos, sizeof(pos), R"(name="s2" pos="%.15g %.15g 0")",
+                  scale * radius * std::cos(angle),
+                  scale * radius * std::sin(angle));
+    std::string xml = ChainXml(R"(name="s2" pos="0 -.2 0")", pos);
+    std::string from = R"(name="g2" type="cylinder" size=".1 .1")";
+    xml.replace(xml.find(from), from.size(),
+                std::string(R"(name="g2" type="cylinder" )") + size);
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml.c_str(), error.data(), error.size());
+    ASSERT_THAT(model.get(), NotNull()) << error.data();
+    std::string saved = SaveAndReadXml(model.get());
+    MjModelPtr reloaded =
+        LoadModelFromString(saved.c_str(), error.data(), error.size());
+    EXPECT_THAT(reloaded.get(), NotNull()) << error.data() << "\n" << saved;
+  }
+}
+
+TEST_F(TendonTest, ChainNonParallelAxes) {
+  for (const char* bad : {"euler=\"90 0 0\"", "zaxis=\"0.0002 0 1\""}) {
+    std::string xml =
+        ChainXml(R"(name="g2" type="cylinder")",
+                 std::string(R"(name="g2" type="cylinder" )") + bad);
+    EXPECT_THAT(
+        ChainError(xml),
+        HasSubstr("geoms at pos 1 and 2 in a wrapping chain have non-parallel "
+                  "axes"));
+  }
+  std::string xml =
+      ChainXml(R"(name="g2" type="cylinder")",
+               R"(name="g2" type="cylinder" zaxis="0.00005 0 1")");
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(xml.c_str(), error.data(), error.size());
+  EXPECT_THAT(model.get(), NotNull()) << error.data();
+}
+
+TEST_F(TendonTest, ChainNonParallelHinge) {
+  for (const char* bad : {"0 1 0", "0.0002 0 1"}) {
+    std::string xml =
+        ChainXml(R"(axis="0 0 1")", std::string("axis=\"") + bad + "\"");
+    EXPECT_THAT(
+        ChainError(xml),
+        HasSubstr("joint 'hinge' between geoms at pos 1 and 2 in a wrapping "
+                  "chain must "
+                  "be a slide or a hinge parallel to the cylinder axes"));
+  }
+  std::string xml = ChainXml(R"(axis="0 0 1")", R"(axis="0.00005 0 1")");
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(xml.c_str(), error.data(), error.size());
+  EXPECT_THAT(model.get(), NotNull()) << error.data();
+}
+
+// axes and hinges are checked against the first cylinder in the chain, so small
+// per-link tilts cannot accumulate past the tolerance across a multi-cylinder
+// chain
+TEST_F(TendonTest, ChainNonParallelCumulativeTilt) {
+  auto make_xml = [](const char* g3_zaxis, const char* h2_axis) {
+    return std::string(R"(
+  <mujoco>
+    <worldbody>
+      <site name="a" pos="-1 0 0"/>
+      <geom name="g1" type="cylinder" size=".1 .1" zaxis="0 0 1"/>
+      <site name="s1" pos="0 .2 0"/>
+      <body name="link1" pos="1 0 0">
+        <joint name="hinge1" axis="0 0 1"/>
+        <geom name="g2" type="cylinder" size=".1 .1" zaxis="0.00007 0 1"/>
+        <site name="s2" pos="0 -.2 0"/>
+        <body name="link2" pos="1 0 0">
+          <joint name="hinge2" axis=")") +
+           h2_axis + R"("/>
+          <geom name="g3" type="cylinder" size=".1 .1" zaxis=")" +
+           g3_zaxis + R"("/>
+          <site name="s3" pos="0 .2 0"/>
+          <site name="b" pos="1 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <geom geom="g3" sidesite="s3"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  };
+
+  // g1->g2 and g2->g3 are each within tolerance (7e-5), but g1->g3 is 1.4e-4
+  EXPECT_THAT(
+      ChainError(make_xml("0.00014 0 1", "0 0 1")),
+      HasSubstr("geoms at pos 1 and 3 in a wrapping chain have non-parallel "
+                "axes"));
+
+  // hinge2 is within tolerance of g2 (7e-5), but 1.4e-4 from g1
+  EXPECT_THAT(
+      ChainError(make_xml("0.00009 0 1", "0.00014 0 1")),
+      HasSubstr("joint 'hinge2' between geoms at pos 2 and 3 in a wrapping "
+                "chain must be a slide or a hinge parallel to the cylinder "
+                "axes"));
+
+  // all axes within tolerance of g1: valid
+  std::string valid = make_xml("0.00009 0 1", "0.00009 0 1");
+  std::array<char, 1024> error;
+  MjModelPtr model =
+      LoadModelFromString(valid.c_str(), error.data(), error.size());
+  EXPECT_THAT(model.get(), NotNull()) << error.data();
+}
+
+// a chain with non-round rotated body frames and axes survives a 6-digit XML
+// round trip
+TEST_F(TendonTest, ChainRotatedAxesRoundTrip) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body euler="17.3 -29.7 41.1">
+        <site name="a" pos="-1 0 0"/>
+        <geom name="g1" type="cylinder" size=".1 .1" zaxis=".37 -.51 .77"/>
+        <site name="s1" pos="0 .2 0"/>
+        <body pos="1 .2 -.3"
+              quat="0.71078997548960876 -0.41144515040951291 0.31166354204948093 0.47786644107443471">
+          <joint axis="-0.73417926400049938 -0.6750809022630182 -0.072433305263769177"/>
+          <geom name="g2" type="cylinder" size=".1 .1"
+                zaxis="-0.73417926400049938 -0.6750809022630182 -0.072433305263769177"/>
+          <site name="s2" pos="0 -.2 0"/>
+          <site name="b" pos="1 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial>
+        <site site="a"/>
+        <geom geom="g1" sidesite="s1"/>
+        <geom geom="g2" sidesite="s2"/>
+        <site site="b"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  std::string saved = SaveAndReadXml(model.get());
+  MjModelPtr reloaded =
+      LoadModelFromString(saved.c_str(), error.data(), error.size());
+  EXPECT_THAT(reloaded.get(), NotNull()) << error.data() << "\n" << saved;
+}
+
+TEST_F(TendonTest, ChainBallJoint) {
+  std::string xml =
+      ChainXml(R"(name="hinge" axis="0 0 1")", R"(name="ball" type="ball")");
+  EXPECT_THAT(ChainError(xml),
+              HasSubstr("joint 'ball' between geoms at pos 1 and 2"));
+}
+
+TEST_F(TendonTest, ChainMocapBody) {
+  std::string joint = R"(<joint name="hinge" axis="0 0 1"/>)";
+  std::string xml = ChainXml(R"(pos="1 0 0">)", R"(pos="1 0 0" mocap="true">)");
+  xml.replace(xml.find(joint), joint.size(), "");
+  EXPECT_THAT(ChainError(xml), HasSubstr("mocap body 'link' connects geoms at "
+                                         "pos 1 and 2 in a wrapping chain"));
+}
+
+TEST_F(TendonTest, ChainNotBracketedBySites) {
+  std::string xml = ChainXml(R"(<site site="b"/>)", R"(<pulley divisor="2"/>
+        <site site="a"/>
+        <site site="b"/>)");
+  EXPECT_THAT(ChainError(xml),
+              HasSubstr("geom at pos 2 not bracketed by sites"));
 }
 
 TEST_F(TendonTest, ActuatorForceRangeNotAllowed) {
@@ -2135,6 +3760,51 @@ TEST_F(TendonTest, ActuatorForceRangeNotAllowed) {
   MjModelPtr m2 = LoadModelFromString(xml2.c_str(), error.data(), error.size());
   EXPECT_THAT(m2.get(), IsNull());
   EXPECT_THAT(error.data(), HasSubstr("invalid actuatorfrcrange in tendon"));
+}
+
+TEST_F(TendonTest, ActuatorForceRangeAutoLimited) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="site0"/>
+      <site name="site1"/>
+    </worldbody>
+    <tendon>
+      <spatial name="spatial" actuatorfrcrange="-1 1">
+        <site site="site0"/>
+        <site site="site1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->tendon_actfrclimited[0], 1);
+}
+
+TEST_F(TendonTest, ErrorIfActuatorForceLimitedMissing) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler autolimits="false"/>
+    <worldbody>
+      <site name="site0"/>
+      <site name="site1"/>
+    </worldbody>
+    <tendon>
+      <spatial name="spatial" actuatorfrcrange="-1 1">
+        <site site="site0"/>
+        <site site="site1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("actuatorfrclimited"));
+  EXPECT_THAT(error.data(), HasSubstr("tendon"));
+  EXPECT_THAT(error.data(), HasSubstr("line 9"));
 }
 
 // ------------- tests for tendon springrange ----------------------------------
@@ -2412,8 +4082,8 @@ TEST_F(UserObjectsTest, BadConnect) {
   EXPECT_THAT(AsVector(m->eq_data, 6), ElementsAre(0, 0, 0, 0, 0, 0));
 
   char error_missing[] =
-      "either both body1 and anchor must be defined,"
-      " or both site1 and site2 must be defined\nElement 'connect', line 12";
+      "one of ('site1', 'site2'), ('body1', 'anchor') must be specified"
+      "\nElement 'connect', line 12";
 
   // bad model (missing anchor)
   xml = base.replace(pos, len, "<connect body1='1'/>");
@@ -2422,8 +4092,8 @@ TEST_F(UserObjectsTest, BadConnect) {
   EXPECT_THAT(error, HasSubstr(error_missing));
 
   char error_mixed[] =
-      "body and site semantics cannot be mixed"
-      "\nElement 'connect', line 12";
+      "at most one of ('site1', 'site2'), ('body1', 'body2', 'anchor')"
+      " can be specified\nElement 'connect', line 12";
 
   // bad model (mixing body and site)
   xml = base.replace(pos, len, "<connect body1='1' site1='1'/>");
@@ -2491,8 +4161,8 @@ TEST_F(UserObjectsTest, BadWeld) {
               ElementsAre(0, 1, 0, 0, 0, 0, 0, 0, 0, 0));
 
   char error_mixed[] =
-      "body and site semantics cannot be mixed"
-      "\nElement 'weld', line 12";
+      "at most one of ('site1', 'site2'), ('body1', 'body2', 'anchor', "
+      "'relpose') can be specified\nElement 'weld', line 12";
 
   // bad model (mixing body and site)
   xml = base.replace(pos, len, "<weld body1='1' site1='1'/>");
@@ -2519,8 +4189,8 @@ TEST_F(UserObjectsTest, BadWeld) {
   EXPECT_THAT(error, HasSubstr(error_mixed));
 
   char error_underspecified[] =
-      "either body1 must be defined and optionally {body2, anchor, "
-      "relpose}, or site1 and site2 must be defined\nElement 'weld', line 12";
+      "one of ('site1', 'site2'), 'body1' must be specified"
+      "\nElement 'weld', line 12";
 
   // bad model (underspecified body semantics)
   xml = base.replace(pos, len, "<weld anchor='0 0 1'/>");
@@ -2614,7 +4284,38 @@ TEST_F(UserObjectsTest, Inertial) {
   )";
   m = LoadModelFromString(bad_xml2.c_str(), error, sizeof(error));
   ASSERT_THAT(m.get(), IsNull());
-  EXPECT_THAT(error, HasSubstr("fullinertia and inertial orientation cannot"));
+  EXPECT_THAT(error, HasSubstr("at most one of 'fullinertia', 'quat'"));
+}
+
+// Merged COM must be correct when a fused-static child has a non-identity
+// inertial-frame orientation (e.g. from a degenerate diaginertia).
+TEST_F(UserObjectsTest, FuseStaticWithRotatedInertial) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler fusestatic="true"/>
+    <worldbody>
+      <body name="parent">
+        <freejoint/>
+        <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+        <body name="child" pos="1 0 0">
+          <inertial pos="0 0 0" quat="0.5 0.5 -0.5 0.5"
+                    mass="1" diaginertia="0.01 0.01 0.02"/>
+        </body>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  // Child fuses into parent; only world + parent remain.
+  EXPECT_EQ(m->nbody, 2);
+  EXPECT_EQ(m->body_mass[1], 2);
+  // Mass-weighted COM in parent frame: (1*(0,0,0) + 1*(1,0,0)) / 2.
+  const mjtNum expected_com[3] = {0.5, 0, 0};
+  EXPECT_THAT(AsVector(m->body_ipos + 3, 3),
+              Pointwise(MjNear(1e-8, 1e-6), AsVector(expected_com, 3)));
 }
 
 TEST_F(UserObjectsTest, ZeroMass) {
@@ -2636,9 +4337,269 @@ TEST_F(UserObjectsTest, ZeroMass) {
   EXPECT_THAT(model.get(), NotNull()) << error;
 }
 
+TEST_F(UserObjectsTest, FullInertiaBoundInertia) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler boundinertia="0.01"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <inertial mass="1" pos="0 0 0" fullinertia="1 1 0 0 0 0"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  // singular fullinertia is bounded by boundinertia
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  EXPECT_THAT(AsVector(m->body_inertia + 3, 3),
+              Pointwise(MjNear(1e-12, 1e-6), {1.0, 1.0, 0.01}));
+
+  // without boundinertia: error
+  string bad_xml = xml;
+  bad_xml.replace(bad_xml.find("0.01"), 4, "0");
+  m = LoadModelFromString(bad_xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(m.get(), IsNull());
+  EXPECT_THAT(error, HasSubstr("inertia must have positive eigenvalues"));
+
+  // clearly negative fullinertia: error even with boundinertia
+  static constexpr char neg_xml[] = R"(
+  <mujoco>
+    <compiler boundinertia="0.01"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <inertial mass="1" pos="0 0 0" fullinertia="-1 -1 -1 0 0 0"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  m = LoadModelFromString(neg_xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), IsNull());
+  EXPECT_THAT(error, HasSubstr("inertia must have positive eigenvalues"));
+}
+
+TEST_F(UserObjectsTest, GeomInferredInertiaBoundInertia) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler boundinertia="0.01"/>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <geom type="sphere" size="1e-7" density="2.38732414637843e20" pos="0 0 1"/>
+        <geom type="sphere" size="1e-7" density="2.38732414637843e20" pos="0 0 -1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  // singular geom-inferred inertia is bounded by boundinertia
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  EXPECT_THAT(AsVector(m->body_inertia + 3, 3),
+              Pointwise(MjNear(1e-12, 1e-6), {2.0, 2.0, 0.01}));
+
+  // without boundinertia: error
+  string bad_xml = xml;
+  bad_xml.replace(bad_xml.find("0.01"), 4, "0");
+  m = LoadModelFromString(bad_xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(m.get(), IsNull());
+  EXPECT_THAT(error, HasSubstr("inertia must have positive eigenvalues"));
+}
+
+TEST_F(UserObjectsTest, PairUndefinedSolrefFromGeoms) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="g1" size="1" solref="0.02 1"/>
+      <geom name="g2" size="1" solref="0.06 2"/>
+      <geom name="d1" size="1" solref="-1000 -10"/>
+      <geom name="d2" size="1" solref="-2000 -5"/>
+    </worldbody>
+    <contact>
+      <pair geom1="g1" geom2="g2"/>
+      <pair geom1="d1" geom2="d2"/>
+      <pair geom1="g1" geom2="d1"/>
+    </contact>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  mjSpec* spec = mj_parseXMLString(xml, nullptr, error.data(), error.size());
+  ASSERT_THAT(spec, NotNull()) << error.data();
+
+  // mark pair solref as undefined, inherit from geoms
+  for (mjsElement* el = mjs_firstElement(spec, mjOBJ_PAIR); el;
+       el = mjs_nextElement(spec, el)) {
+    mjs_asPair(el)->solref[0] = NAN;
+  }
+  mjModel* m = mj_compile(spec, nullptr);
+  ASSERT_THAT(m, NotNull()) << mjs_getError(spec);
+  ASSERT_EQ(m->npair, 3);
+
+  // standard: mix (equal solmix), direct or mixed: element-wise min
+  EXPECT_THAT(AsVector(m->pair_solref, 6),
+              Pointwise(MjNear(1e-12, 1e-6),
+                        {0.04, 1.5, -2000.0, -10.0, -1000.0, -10.0}));
+  mj_deleteModel(m);
+  mj_deleteSpec(spec);
+}
+
 // ------------- test Octree SDF computation -----------------------------------
 
 using OctreeSDFTest = MujocoTest;
+
+TEST_F(OctreeSDFTest, TetrahedronSDFSign) {
+  // Four outward-facing triangles form a closed tetrahedron in z >= 0.
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="tetra"
+            vertex="0 0 0  2 0 0  0 .2 0  0 0 1"
+            face="0 2 1  0 1 3  0 3 2  1 2 3"/>
+    </asset>
+    <worldbody>
+      <geom type="sdf" mesh="tetra"/>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error{};
+  std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
+      mj_parseXMLString(xml, nullptr, error.data(), error.size()),
+      mj_deleteSpec);
+  ASSERT_THAT(spec.get(), NotNull()) << error.data();
+  mjsMesh* mesh = mjs_asMesh(mjs_firstElement(spec.get(), mjOBJ_MESH));
+  ASSERT_THAT(mesh, NotNull());
+  // Outward unit normals and offsets of the face planes, n.x <= d inside.
+  const mjtNum norm = mju_sqrt(0.25 + 25 + 1);
+  const mjtNum planes[4][4] = {{0, 0, -1, 0},
+                               {0, -1, 0, 0},
+                               {-1, 0, 0, 0},
+                               {1 / (2 * norm), 5 / norm, 1 / norm, 1 / norm}};
+  // Depth one exposes vertex errors; deeper octrees also expose edge errors.
+  for (int depth = 1; depth <= 3; ++depth) {
+    SCOPED_TRACE(depth);
+    mesh->octree_maxdepth = depth;
+    MjModelPtr model(mj_compile(spec.get(), nullptr));
+    ASSERT_THAT(model.get(), NotNull()) << mjs_getError(spec.get());
+    ASSERT_EQ(model->nmesh, 1);
+    ASSERT_GT(model->mesh_octnum[0], 0);
+
+    mjtNum rotation[9];
+    mju_quat2Mat(rotation, model->mesh_quat);
+    int outside_count = 0;
+    int below_count = 0;
+    int inside_count = 0;
+    int start = model->mesh_octadr[0];
+    int stop = start + model->mesh_octnum[0];
+    for (int node = start; node < stop; ++node) {
+      const mjtNum* aabb = model->oct_aabb + 6 * node;
+      for (int corner = 0; corner < 8; ++corner) {
+        // Each box stores its center and half-sizes; corner bits select signs.
+        mjtNum local[3];
+        for (int axis = 0; axis < 3; ++axis) {
+          mjtNum sign = (corner & (1 << axis)) ? 1 : -1;
+          local[axis] = aabb[axis] + sign * aabb[axis + 3];
+        }
+        // Undo the rotation and translation applied by mesh compilation.
+        mjtNum point[3];
+        mju_mulMatVec3(point, rotation, local);
+        mju_addTo3(point, model->mesh_pos);
+        // A convex mesh contains a point iff it is inside every face plane.
+        mjtNum plane_distance = -mjMAXVAL;
+        for (const auto& plane : planes) {
+          plane_distance =
+              std::max(plane_distance, mju_dot3(plane, point) - plane[3]);
+        }
+        // Skip points too close to the surface for a well-defined sign.
+        if (std::abs(plane_distance) < 1e-6) {
+          continue;
+        }
+        bool outside = plane_distance > 0;
+        outside_count += outside;
+        below_count += point[2] < -0.01;
+        inside_count += !outside;
+        EXPECT_EQ(model->oct_coeff[8 * node + corner] > 0, outside)
+            << (outside ? "Outside" : "Inside") << " point (" << point[0]
+            << ", " << point[1] << ", " << point[2] << "), node " << node
+            << ", corner " << corner;
+      }
+    }
+    EXPECT_GT(below_count, 0) << "The test must sample points below the mesh.";
+    EXPECT_GT(outside_count, below_count);
+    if (depth > 1) {
+      EXPECT_GT(inside_count, 0);
+    }
+  }
+}
+
+TEST_F(OctreeSDFTest, BoxSDFCoefficients) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="box" vertex="-1 -2 -3  1 -2 -3  -1 2 -3  1 2 -3
+                               -1 -2 3   1 -2 3   -1 2 3   1 2 3"/>
+    </asset>
+    <worldbody>
+      <geom type="sdf" mesh="box"/>
+    </worldbody>
+  </mujoco>
+  )";
+
+  std::array<char, 1024> error{};
+  std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
+      mj_parseXMLString(xml, nullptr, error.data(), error.size()),
+      mj_deleteSpec);
+  ASSERT_THAT(spec.get(), NotNull()) << error.data();
+  mjsMesh* mesh = mjs_asMesh(mjs_firstElement(spec.get(), mjOBJ_MESH));
+  ASSERT_THAT(mesh, NotNull());
+  mesh->octree_maxdepth = 1;
+  MjModelPtr model(mj_compile(spec.get(), nullptr));
+  ASSERT_THAT(model.get(), NotNull()) << mjs_getError(spec.get());
+  ASSERT_EQ(model->nmesh, 1);
+  ASSERT_GT(model->mesh_octnum[0], 0);
+
+  const mjtNum half_size[3] = {1, 2, 3};
+  mjtNum rotation[9];
+  mju_quat2Mat(rotation, model->mesh_quat);
+  std::array<int, 4> counts{};
+  int start = model->mesh_octadr[0];
+  int stop = start + model->mesh_octnum[0];
+  for (int node = start; node < stop; ++node) {
+    const mjtNum* aabb = model->oct_aabb + 6 * node;
+    for (int corner = 0; corner < 8; ++corner) {
+      mjtNum local[3], point[3];
+      for (int axis = 0; axis < 3; ++axis) {
+        mjtNum sign = (corner & (1 << axis)) ? 1 : -1;
+        local[axis] = aabb[axis] + sign * aabb[axis + 3];
+      }
+      mju_mulMatVec3(point, rotation, local);
+      mju_addTo3(point, model->mesh_pos);
+
+      // Analytic box SDF: outside Euclidean distance plus inside face distance.
+      mjtNum q[3], outside[3];
+      int outside_axes = 0;
+      for (int axis = 0; axis < 3; ++axis) {
+        q[axis] = std::abs(point[axis]) - half_size[axis];
+        outside[axis] = std::max(q[axis], mjtNum{0});
+        outside_axes += q[axis] > 0;
+      }
+      ++counts[outside_axes];
+      mjtNum expected = mju_norm3(outside) +
+                        std::min(std::max({q[0], q[1], q[2]}), mjtNum{0});
+      EXPECT_THAT(model->oct_coeff[8 * node + corner],
+                  MjNear(expected, 1e-14, 1e-6))
+          << "node " << node << ", corner " << corner;
+    }
+  }
+  // Cover inside points and exterior face, edge, and vertex regions.
+  for (int count : counts) {
+    EXPECT_GT(count, 0);
+  }
+}
 
 TEST_F(OctreeSDFTest, SphereSDF) {
   static constexpr char xml[] = R"(
@@ -2818,6 +4779,462 @@ TEST_F(ActuatorTransmissionTest, ArmatureRejectsSiteTransmission) {
   MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
   ASSERT_THAT(m.get(), IsNull());
   EXPECT_THAT(error.data(), HasSubstr("armature requires joint or tendon"));
+}
+
+TEST_F(MujocoTest, CamprojectionAndRangefinderCameraValidation) {
+  std::array<char, 1024> error;
+
+  static constexpr char xml_neg_proj[] = R"(
+  <mujoco>
+    <worldbody>
+      <camera name="cam" resolution="-64 -48"/>
+      <site name="s"/>
+    </worldbody>
+    <sensor>
+      <camprojection site="s" camera="cam"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr m_neg_proj =
+      LoadModelFromString(xml_neg_proj, error.data(), error.size());
+  EXPECT_THAT(m_neg_proj.get(), IsNull());
+  EXPECT_THAT(error.data(),
+              HasSubstr("camera projection sensor requires camera resolution"));
+
+  static constexpr char xml_neg_rf[] = R"(
+  <mujoco>
+    <worldbody>
+      <camera name="cam" resolution="-4 -4"/>
+    </worldbody>
+    <sensor>
+      <rangefinder camera="cam"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr m_neg_rf =
+      LoadModelFromString(xml_neg_rf, error.data(), error.size());
+  EXPECT_THAT(m_neg_rf.get(), IsNull());
+  EXPECT_THAT(
+      error.data(),
+      HasSubstr(
+          "rangefinder camera sensor requires positive camera resolution"));
+
+  static constexpr char xml_base[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="b">
+        <site name="s"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  mjSpec* spec =
+      mj_parseXMLString(xml_base, nullptr, error.data(), error.size());
+  ASSERT_THAT(spec, NotNull()) << error.data();
+  mjsSensor* sen = mjs_addSensor(spec);
+  sen->type = mjSENS_CAMPROJECTION;
+  sen->objtype = mjOBJ_SITE;
+  mjs_setString(sen->objname, "s");
+  sen->reftype = mjOBJ_BODY;
+  mjs_setString(sen->refname, "b");
+  mjModel* m_bad_ref = mj_compile(spec, nullptr);
+  EXPECT_THAT(m_bad_ref, IsNull());
+  EXPECT_THAT(mjs_getError(spec), HasSubstr("camera reference"));
+  if (m_bad_ref) {
+    mj_deleteModel(m_bad_ref);
+  }
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MujocoTest, AddBodyChildrenWithDeletedChildclassDoesNotInsertNullDef) {
+  mjSpec* spec = mj_makeSpec();
+  ASSERT_THAT(spec, NotNull());
+  mjsDefault* main_def = mjs_getSpecDefault(spec);
+  mjsDefault* custom_def = mjs_addDefault(spec, "deleted_cls", nullptr);
+  ASSERT_THAT(custom_def, NotNull());
+
+  mjsBody* world = mjs_findBody(spec, "world");
+  mjsBody* body = mjs_addBody(world, custom_def);
+  ASSERT_THAT(body, NotNull());
+  EXPECT_EQ(mjs_getDefault(body->element), custom_def);
+
+  ASSERT_EQ(mjs_delete(spec, custom_def->element), 0) << mjs_getError(spec);
+  EXPECT_THAT(mjs_getDefault(body->element), IsNull());
+
+  mjsJoint* jnt = mjs_addJoint(body, nullptr);
+  mjsGeom* geom = mjs_addGeom(body, nullptr);
+  mjsSite* site = mjs_addSite(body, nullptr);
+  mjsCamera* cam = mjs_addCamera(body, nullptr);
+  mjsLight* light = mjs_addLight(body, nullptr);
+
+  EXPECT_THAT(mjs_getDefault(body->element), IsNull());
+  EXPECT_EQ(mjs_getDefault(jnt->element), main_def);
+  EXPECT_EQ(mjs_getDefault(geom->element), main_def);
+  EXPECT_EQ(mjs_getDefault(site->element), main_def);
+  EXPECT_EQ(mjs_getDefault(cam->element), main_def);
+  EXPECT_EQ(mjs_getDefault(light->element), main_def);
+
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MujocoTest, AddTreeObjectsFastPathAndInteriorFallback) {
+  mjSpec* spec = mj_makeSpec();
+  ASSERT_THAT(spec, NotNull());
+  mjsBody* world = mjs_findBody(spec, "world");
+
+  // Tail-only body builds, including adding to ancestors on the rightmost path
+  // (b1, world) while the last body (b1_a_leaf, b1_b) is deeper.
+  mjsBody* b1 = mjs_addBody(world, nullptr);
+  mjs_setName(b1->element, "b1");
+  mjsBody* b1_a = mjs_addBody(b1, nullptr);
+  mjs_setName(b1_a->element, "b1_a");
+  mjsBody* b1_a_leaf = mjs_addBody(b1_a, nullptr);
+  mjs_setName(b1_a_leaf->element, "b1_a_leaf");
+  mjsBody* b1_b = mjs_addBody(b1, nullptr);
+  mjs_setName(b1_b->element, "b1_b");
+  mjsBody* b2 = mjs_addBody(world, nullptr);
+  mjs_setName(b2->element, "b2");
+
+  // Branch 1: first element of each type on a non-last body (ml.empty()).
+  mjsJoint* j0 = mjs_addJoint(b1, nullptr);
+  j0->axis[0] = 1;
+  j0->axis[2] = 0;
+  mjs_setName(j0->element, "j0");
+  mjsGeom* g0 = mjs_addGeom(b1, nullptr);
+  g0->size[0] = 0.1;
+  mjs_setName(g0->element, "g0");
+  mjsSite* s0 = mjs_addSite(b1, nullptr);
+  mjs_setName(s0->element, "s0");
+  mjsCamera* c0 = mjs_addCamera(b1, nullptr);
+  mjs_setName(c0->element, "c0");
+  mjsLight* l0 = mjs_addLight(b1, nullptr);
+  mjs_setName(l0->element, "l0");
+  mjsFrame* f0 = mjs_addFrame(b1, nullptr);
+  mjs_setName(f0->element, "f0");
+
+  // Branch 2: second element of each type on a non-last body whose previous
+  // element ends the model list (bl.size() > 1 && ml.back() == bl[size - 2]).
+  mjsJoint* j1 = mjs_addJoint(b1, nullptr);
+  mjs_setName(j1->element, "j1");
+  mjsGeom* g1 = mjs_addGeom(b1, nullptr);
+  g1->size[0] = 0.1;
+  mjs_setName(g1->element, "g1");
+  mjsSite* s1 = mjs_addSite(b1, nullptr);
+  mjs_setName(s1->element, "s1");
+  mjsCamera* c1 = mjs_addCamera(b1, nullptr);
+  mjs_setName(c1->element, "c1");
+  mjsLight* l1 = mjs_addLight(b1, nullptr);
+  mjs_setName(l1->element, "l1");
+  mjsFrame* f1 = mjs_addFrame(b1, nullptr);
+  mjs_setName(f1->element, "f1");
+
+  // Branch 3: element of each type on the last body (this == bodies_.back()).
+  mjsJoint* j2 = mjs_addFreeJoint(b2);
+  mjs_setName(j2->element, "j2");
+  mjsGeom* g2 = mjs_addGeom(b2, nullptr);
+  g2->size[0] = 0.1;
+  mjs_setName(g2->element, "g2");
+  mjsSite* s2 = mjs_addSite(b2, nullptr);
+  mjs_setName(s2->element, "s2");
+  mjsCamera* c2 = mjs_addCamera(b2, nullptr);
+  mjs_setName(c2->element, "c2");
+  mjsLight* l2 = mjs_addLight(b2, nullptr);
+  mjs_setName(l2->element, "l2");
+  mjsFrame* f2 = mjs_addFrame(b2, nullptr);
+  mjs_setName(f2->element, "f2");
+
+  // Compile immediately after the tail-only build (no fallback rebuilds) and
+  // check compiled IDs per element type.
+  mjModel* m1 = mj_compile(spec, nullptr);
+  ASSERT_THAT(m1, NotNull()) << mjs_getError(spec);
+  EXPECT_EQ(m1->nbody, 6);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "world"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "b1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "b1_a"), 2);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "b1_a_leaf"), 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "b1_b"), 4);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_BODY, "b2"), 5);
+
+  EXPECT_EQ(m1->njnt, 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_JOINT, "j0"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_JOINT, "j1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_JOINT, "j2"), 2);
+
+  EXPECT_EQ(m1->ngeom, 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_GEOM, "g0"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_GEOM, "g1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_GEOM, "g2"), 2);
+
+  EXPECT_EQ(m1->nsite, 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_SITE, "s0"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_SITE, "s1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_SITE, "s2"), 2);
+
+  EXPECT_EQ(m1->ncam, 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_CAMERA, "c0"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_CAMERA, "c1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_CAMERA, "c2"), 2);
+
+  EXPECT_EQ(m1->nlight, 3);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_LIGHT, "l0"), 0);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_LIGHT, "l1"), 1);
+  EXPECT_EQ(mj_name2id(m1, mjOBJ_LIGHT, "l2"), 2);
+
+  // Post-compile tail append + interior fallback insertions, then recompile.
+  mjsBody* b3 = mjs_addBody(world, nullptr);
+  mjs_setName(b3->element, "b3");
+  mjsGeom* g3 = mjs_addGeom(b3, nullptr);
+  g3->size[0] = 0.1;
+  mjs_setName(g3->element, "g3");
+
+  mjsBody* b1_mid = mjs_addBody(b1, nullptr);
+  mjs_setName(b1_mid->element, "b1_mid");
+  mjsGeom* g1_mid = mjs_addGeom(b1_a, nullptr);
+  g1_mid->size[0] = 0.1;
+  mjs_setName(g1_mid->element, "g1_mid");
+
+  mjModel* m2 = mj_compile(spec, nullptr);
+  ASSERT_THAT(m2, NotNull()) << mjs_getError(spec);
+  EXPECT_EQ(m2->nbody, 8);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_BODY, "b1_b"), 4);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_BODY, "b1_mid"), 5);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_BODY, "b2"), 6);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_BODY, "b3"), 7);
+
+  EXPECT_EQ(m2->ngeom, 5);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_GEOM, "g0"), 0);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_GEOM, "g1"), 1);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_GEOM, "g1_mid"), 2);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_GEOM, "g2"), 3);
+  EXPECT_EQ(mj_name2id(m2, mjOBJ_GEOM, "g3"), 4);
+
+  mj_deleteModel(m1);
+  mj_deleteModel(m2);
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MujocoTest, AddTreeObjectsAttachByReferenceSkipsFastPath) {
+  mjSpec* parent = mj_makeSpec();
+  mjSpec* child = mj_makeSpec();
+  mjSpec* leaf = mj_makeSpec();
+  mjs_setDeepCopy(parent, false);
+  mjs_setDeepCopy(child, false);
+
+  mjsBody* p_world = mjs_findBody(parent, "world");
+  mjsBody* p0 = mjs_addBody(p_world, nullptr);
+  mjs_setName(p0->element, "p0");
+  mjsFrame* pf = mjs_addFrame(p_world, nullptr);
+
+  mjsBody* c_world = mjs_findBody(child, "world");
+  mjsBody* c_body = mjs_addBody(c_world, nullptr);
+  mjs_setName(c_body->element, "c_body");
+  mjsFrame* cf = mjs_addFrame(c_world, nullptr);
+
+  mjsBody* l_world = mjs_findBody(leaf, "world");
+  mjsBody* l_body = mjs_addBody(l_world, nullptr);
+  mjs_setName(l_body->element, "l_body");
+
+  // 1. Attach a body of C into P by reference.
+  ASSERT_THAT(mjs_attach(pf->element, c_body->element, "c_", ""), NotNull())
+      << mjs_getError(parent);
+  // 2. Add a body to P (resets P's own body IDs).
+  mjsBody* p1 = mjs_addBody(p_world, nullptr);
+  mjs_setName(p1->element, "p1");
+  // 3. Attach something into C (indexes shared elements in C).
+  ASSERT_THAT(mjs_attach(cf->element, l_body->element, "l_", ""), NotNull())
+      << mjs_getError(child);
+  // 4. Append a body to P's world and compile P.
+  mjsBody* p2 = mjs_addBody(p_world, nullptr);
+  mjs_setName(p2->element, "p2");
+
+  mjModel* m = mj_compile(parent, nullptr);
+  ASSERT_THAT(m, NotNull()) << mjs_getError(parent);
+  EXPECT_EQ(mj_name2id(m, mjOBJ_BODY, "p0"), 1);
+  EXPECT_EQ(mj_name2id(m, mjOBJ_BODY, "c_c_body"), 2);
+  EXPECT_EQ(mj_name2id(m, mjOBJ_BODY, "p1"), 3);
+  EXPECT_EQ(mj_name2id(m, mjOBJ_BODY, "p2"), 4);
+
+  mj_deleteModel(m);
+  mj_deleteSpec(leaf);
+  mj_deleteSpec(child);
+  mj_deleteSpec(parent);
+}
+
+TEST_F(UserObjectsTest, FricMixSpecDefaultsCopyPairAndValidation) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option fricmix="geometric"/>
+    <worldbody>
+      <geom name="g1" size=".1" friction="0.16 0.04 0.01" priority="1"/>
+      <geom name="g2" size=".1" friction="0.64 0.16 0.09"/>
+      <geom name="g3" size=".1" friction="0.16 0.04 0.01"/>
+    </worldbody>
+    <contact>
+      <pair geom1="g1" geom2="g2"/>
+      <pair geom1="g2" geom2="g3"/>
+      <pair geom1="g1" geom2="g3" friction="0.5 0.5 0.02 0.005 0.005"/>
+    </contact>
+  </mujoco>
+  )";
+  mjSpec* def_spec = mj_makeSpec();
+  EXPECT_EQ(def_spec->option.fricmix, mjFRICMIX_MAX);
+  mj_deleteSpec(def_spec);
+
+  std::array<char, 1024> error;
+  mjSpec* spec = mj_parseXMLString(xml, nullptr, error.data(), error.size());
+  ASSERT_THAT(spec, NotNull()) << error.data();
+  EXPECT_EQ(spec->option.fricmix, mjFRICMIX_GEOMETRIC);
+
+  int pair_idx = 0;
+  for (mjsElement* el = mjs_firstElement(spec, mjOBJ_PAIR); el;
+       el = mjs_nextElement(spec, el)) {
+    if (pair_idx++ < 2) {
+      mjs_asPair(el)->friction[0] = std::numeric_limits<double>::quiet_NaN();
+    }
+  }
+
+  mjSpec* copy = mj_copySpec(spec);
+  ASSERT_THAT(copy, NotNull());
+  EXPECT_EQ(copy->option.fricmix, mjFRICMIX_GEOMETRIC);
+  mjsGeom* g1 = mjs_asGeom(mjs_findElement(copy, mjOBJ_GEOM, "g1"));
+  ASSERT_THAT(g1, NotNull());
+
+  MjModelPtr m(mj_compile(copy, nullptr));
+  ASSERT_THAT(m.get(), NotNull()) << mjs_getError(copy);
+  EXPECT_EQ(m->opt.fricmix, mjFRICMIX_GEOMETRIC);
+  // pair 0: priority wins -> 0.16; pair 1: geometric(0.64, 0.16) -> 0.32; pair
+  // 2: explicit
+  EXPECT_MJTNUM_EQ(m->pair_friction[5 * 0 + 0], 0.16);
+  EXPECT_MJTNUM_EQ(m->pair_friction[5 * 1 + 0], 0.32);
+  EXPECT_MJTNUM_EQ(m->pair_friction[5 * 2 + 0], 0.5);
+
+  // mutating spec option updates compiled mjCPair mixing
+  copy->option.fricmix = mjFRICMIX_MIN;
+  MjModelPtr m_min(mj_compile(copy, nullptr));
+  ASSERT_THAT(m_min.get(), NotNull()) << mjs_getError(copy);
+  EXPECT_EQ(m_min->opt.fricmix, mjFRICMIX_MIN);
+  EXPECT_MJTNUM_EQ(m_min->pair_friction[5 * 1 + 0], 0.16);
+
+  // negative friction clamps safely under GEOMETRIC, equal priority
+  copy->option.fricmix = mjFRICMIX_GEOMETRIC;
+  g1->priority = 0;
+  g1->friction[0] = -0.25;
+  MjModelPtr m_clamp(mj_compile(copy, nullptr));
+  ASSERT_THAT(m_clamp.get(), NotNull()) << mjs_getError(copy);
+  EXPECT_MJTNUM_EQ(m_clamp->pair_friction[0], 0.0);
+
+  // out-of-range spec.option.fricmix rejected at compile
+  copy->option.fricmix = 99;
+  EXPECT_THAT(mj_compile(copy, nullptr), IsNull());
+  EXPECT_THAT(mjs_getError(copy), HasSubstr("opt.fricmix"));
+
+  // invalid XML keywords and removed geom/flex attributes rejected
+  static constexpr char bad_xml[] =
+      "<mujoco><option fricmix='bogus'/></mujoco>";
+  EXPECT_THAT(mj_parseXMLString(bad_xml, nullptr, error.data(), error.size()),
+              IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("invalid keyword: 'bogus'"));
+
+  static constexpr char removed_avg_xml[] =
+      "<mujoco><option fricmix='avg'/></mujoco>";
+  EXPECT_THAT(
+      mj_parseXMLString(removed_avg_xml, nullptr, error.data(), error.size()),
+      IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("invalid keyword: 'avg'"));
+
+  static constexpr char removed_geom_attr_xml[] =
+      "<mujoco><worldbody><geom size='.1' fricmix='min'/></worldbody></mujoco>";
+  EXPECT_THAT(mj_parseXMLString(removed_geom_attr_xml, nullptr, error.data(),
+                                error.size()),
+              IsNull());
+
+  mj_deleteSpec(copy);
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MujocoTest, OptionSolMix) {
+  // Default option.solmix and spec copy
+  mjSpec* spec = mj_makeSpec();
+  EXPECT_EQ(spec->option.solmix, mjSOLMIX_AVERAGE);
+  spec->option.solmix = mjSOLMIX_SERIES;
+  mjSpec* copy = mj_copySpec(spec);
+  EXPECT_EQ(copy->option.solmix, mjSOLMIX_SERIES);
+  mj_deleteSpec(copy);
+
+  // Compiled <pair> with unset solref/solimp respects option.solmix
+  mjsBody* world = mjs_findBody(spec, "world");
+  mjsGeom* g0 = mjs_addGeom(world, nullptr);
+  mjs_setName(g0->element, "g0");
+  g0->size[0] = 0.1;
+  g0->solref[0] = 0.02;
+  g0->solref[1] = 1.0;
+  g0->solimp[0] = 0.0;
+  g0->solimp[1] = 0.95;
+  g0->solimp[2] = 0.01;
+
+  mjsGeom* g1 = mjs_addGeom(world, nullptr);
+  mjs_setName(g1->element, "g1");
+  g1->size[0] = 0.1;
+  g1->solref[0] = 0.004;
+  g1->solref[1] = 1.0;
+  g1->solimp[0] = 0.9;
+  g1->solimp[1] = 0.8;
+  g1->solimp[2] = 0.0;
+
+  // Pair with unset solref/solimp (inherits mixed parameters)
+  mjsPair* p_mixed = mjs_addPair(spec, nullptr);
+  mjs_setString(p_mixed->geomname1, "g0");
+  mjs_setString(p_mixed->geomname2, "g1");
+  p_mixed->solref[0] = NAN;
+  p_mixed->solimp[0] = NAN;
+
+  // Pair with explicit solref/solimp (overrides option.solmix)
+  mjsPair* p_explicit = mjs_addPair(spec, nullptr);
+  mjs_setString(p_explicit->geomname1, "g0");
+  mjs_setString(p_explicit->geomname2, "g1");
+  p_explicit->solref[0] = 0.05;
+  p_explicit->solref[1] = 0.7;
+  p_explicit->solimp[0] = 0.4;
+  p_explicit->solimp[1] = 0.6;
+  p_explicit->solimp[2] = 0.002;
+  p_explicit->solimp[3] = 0.5;
+  p_explicit->solimp[4] = 2.0;
+
+  const mjtNum tol = MjTol(1e-12, 1e-5);
+  mjModel* m_ser = mj_compile(spec, nullptr);
+  ASSERT_THAT(m_ser, NotNull()) << mjs_getError(spec);
+  EXPECT_EQ(m_ser->opt.solmix, mjSOLMIX_SERIES);
+  const mjtNum expected_tc = mju_sqrt(0.5 * (0.02 * 0.02 + 0.004 * 0.004));
+  EXPECT_NEAR(m_ser->pair_solref[0], expected_tc, tol);
+  EXPECT_NEAR(m_ser->pair_solref[1], 1.0, tol);
+  EXPECT_EQ(m_ser->pair_solimp[0], 0.0);
+  EXPECT_NEAR(m_ser->pair_solimp[1], 2 * 0.95 * 0.8 / (0.95 + 0.8), tol);
+  EXPECT_NEAR(m_ser->pair_solimp[2], 0.005, tol);
+  // Explicit pair attributes override mixing
+  EXPECT_NEAR(m_ser->pair_solref[mjNREF + 0], 0.05, tol);
+  EXPECT_NEAR(m_ser->pair_solref[mjNREF + 1], 0.7, tol);
+  EXPECT_NEAR(m_ser->pair_solimp[mjNIMP + 0], 0.4, tol);
+  mj_deleteModel(m_ser);
+
+  // Same spec compiled under AVERAGE
+  spec->option.solmix = mjSOLMIX_AVERAGE;
+  mjModel* m_avg = mj_compile(spec, nullptr);
+  ASSERT_THAT(m_avg, NotNull()) << mjs_getError(spec);
+  EXPECT_NEAR(m_avg->pair_solref[0], 0.012, tol);
+  EXPECT_NEAR(m_avg->pair_solimp[0], 0.45, tol);
+  mj_deleteModel(m_avg);
+
+  // Invalid runtime solmix fails compilation via mj_validateReferences
+  spec->option.solmix = 99;
+  EXPECT_EQ(mj_compile(spec, nullptr), nullptr);
+  EXPECT_THAT(mjs_getError(spec), HasSubstr("opt.solmix"));
+  mj_deleteSpec(spec);
+
+  // Invalid XML keyword fails to load
+  std::array<char, 1024> error;
+  EXPECT_EQ(LoadModelFromString("<mujoco><option solmix='bogus'/></mujoco>",
+                                error.data(), error.size()),
+            nullptr);
 }
 
 }  // namespace

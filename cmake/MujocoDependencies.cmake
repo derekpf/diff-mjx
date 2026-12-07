@@ -14,16 +14,12 @@
 
 # Build configuration for third party libraries used in MuJoCo.
 
-set(MUJOCO_DEP_VERSION_lodepng
-    17d08dd26cac4d63f43af217ebd70318bfb8189c
-    CACHE STRING "Version of `lodepng` to be fetched."
-)
 set(MUJOCO_DEP_VERSION_tinyxml2
     e6caeae85799003f4ca74ff26ee16a789bc2af48
     CACHE STRING "Version of `tinyxml2` to be fetched."
 )
 set(MUJOCO_DEP_VERSION_tinyobjloader
-    1421a10d6ed9742f5b2c1766d22faa6cfbc56248
+    2945a967c5303b2c8c14174117c45f3302591150
     CACHE STRING "Version of `tinyobjloader` to be fetched."
 )
 set(MUJOCO_DEP_VERSION_MarchingCubeCpp
@@ -39,30 +35,29 @@ set(MUJOCO_DEP_VERSION_qhull
     CACHE STRING "Version of `qhull` to be fetched."
 )
 set(MUJOCO_DEP_VERSION_miniz
-    d10b03cc73475af673df40f06e5cefd1d5f940d9
+    77d0dce8627735138c51770d1799a1ef48f2117d
     CACHE STRING "Version of `miniz` to be fetched."
 )
 set(MUJOCO_DEP_VERSION_Eigen3
-    ea13a98decd497a8c5588fb5de71b57bcf10d864
+    48f0b66cb2c41a392f88be7485205f71b97b1a16
     CACHE STRING "Version of `Eigen3` to be fetched."
 )
 
 set(MUJOCO_DEP_VERSION_abseil
-    5650e9cf76d3be4318d5fa3af38ee483ddfd5e4a # LTS 20260526.0
+    2065f4ded0558c6f89fee67c8e5228feb4eb960e # LTS 20260817.0
     CACHE STRING "Version of `abseil` to be fetched."
 )
 
 set(MUJOCO_DEP_VERSION_gtest
-    52eb8108c5bdec04579160ae17225d66034bd723 # v1.17.0
+    063de7e9578f82b369302001269680b4b1553359 # v1.18.0
     CACHE STRING "Version of `gtest` to be fetched."
 )
 
 set(MUJOCO_DEP_VERSION_benchmark
-    834a61fc65e8b7885fcf177f1230ae4b897118fa
+    bb67fdf279965081f2b7f971643a3b9ed63cb8bb
     CACHE STRING "Version of `benchmark` to be fetched."
 )
 
-mark_as_advanced(MUJOCO_DEP_VERSION_lodepng)
 mark_as_advanced(MUJOCO_DEP_VERSION_MarchingCubeCpp)
 mark_as_advanced(MUJOCO_DEP_VERSION_tinyxml2)
 mark_as_advanced(MUJOCO_DEP_VERSION_tinyobjloader)
@@ -88,40 +83,37 @@ set(BUILD_SHARED_LIBS
     CACHE INTERNAL "Build SHARED libraries"
 )
 
-if(NOT TARGET lodepng)
-  FetchContent_Declare(
-    lodepng
-    GIT_REPOSITORY https://github.com/lvandeve/lodepng.git
-    GIT_TAG ${MUJOCO_DEP_VERSION_lodepng}
-  )
-
-  FetchContent_GetProperties(lodepng)
-  if(NOT lodepng_POPULATED)
-    FetchContent_Populate(lodepng)
-    # This is not a CMake project.
-    set(LODEPNG_SRCS ${lodepng_SOURCE_DIR}/lodepng.cpp)
-    set(LODEPNG_HEADERS ${lodepng_SOURCE_DIR}/lodepng.h)
-    add_library(lodepng STATIC ${LODEPNG_HEADERS} ${LODEPNG_SRCS})
-    target_compile_options(lodepng PRIVATE ${MUJOCO_MACOS_COMPILE_OPTIONS})
-    target_link_options(lodepng PRIVATE ${MUJOCO_MACOS_LINK_OPTIONS})
-    if(NOT EMSCRIPTEN)
-      target_include_directories(lodepng PUBLIC ${lodepng_SOURCE_DIR})
-    else()
-      target_include_directories(lodepng PUBLIC  $<BUILD_INTERFACE:${lodepng_SOURCE_DIR}> $<INSTALL_INTERFACE:include>)
-    endif()
-  endif()
-endif()
+include(third_party_deps/lodepng)
 
 if(NOT TARGET marchingcubecpp)
+  find_package(Git REQUIRED)
+  _mujoco_ensure_git_retry_script()
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
+    set(_MARCHINGCUBE_EXTRA_ARGS SOURCE_SUBDIR _mujoco_header_only)
+  else()
+    set(_MARCHINGCUBE_EXTRA_ARGS)
+  endif()
   FetchContent_Declare(
     marchingcubecpp
-    GIT_REPOSITORY https://github.com/aparis69/MarchingCubeCpp.git
-    GIT_TAG ${MUJOCO_DEP_VERSION_MarchingCubeCpp}
+    # GIT_REPOSITORY https://github.com/aparis69/MarchingCubeCpp.git
+    # GIT_TAG ${MUJOCO_DEP_VERSION_MarchingCubeCpp}
+    DOWNLOAD_COMMAND
+      ${CMAKE_COMMAND} -E rm -rf <SOURCE_DIR>
+      COMMAND ${GIT_EXECUTABLE} init <SOURCE_DIR>
+      COMMAND ${GIT_EXECUTABLE} -C <SOURCE_DIR> remote add origin https://github.com/aparis69/MarchingCubeCpp.git
+      COMMAND ${CMAKE_COMMAND} -P "${_MUJOCO_GIT_RETRY_SCRIPT}" -- ${GIT_EXECUTABLE} -C <SOURCE_DIR> fetch --depth 1 origin ${MUJOCO_DEP_VERSION_MarchingCubeCpp}
+      COMMAND ${GIT_EXECUTABLE} -C <SOURCE_DIR> -c advice.detachedHead=false checkout FETCH_HEAD
+    UPDATE_DISCONNECTED TRUE
+    ${_MARCHINGCUBE_EXTRA_ARGS}
   )
 
   FetchContent_GetProperties(marchingcubecpp)
   if(NOT marchingcubecpp_POPULATED)
-    FetchContent_Populate(marchingcubecpp)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
+      FetchContent_MakeAvailable(marchingcubecpp)
+    else()
+      FetchContent_Populate(marchingcubecpp)
+    endif()
     include_directories(${marchingcubecpp_SOURCE_DIR})
   endif()
 endif()
@@ -129,7 +121,7 @@ endif()
 set(QHULL_ENABLE_TESTING OFF)
 # Patch changes in https://github.com/qhull/qhull/pull/173.patch
 set(QHULL_PATCH_COMMAND
-  git apply --reject --whitespace=fix ${mujoco_SOURCE_DIR}/cmake/qhull-support-emscripten.patch
+  git --git-dir=. -c core.autocrlf=false -c core.whitespace=cr-at-eol apply --verbose --whitespace=fix --ignore-space-change ${mujoco_SOURCE_DIR}/cmake/qhull-support-emscripten.patch
 )
 
 findorfetch(
@@ -200,12 +192,17 @@ if(CMAKE_POLICY_VERSION_MINIMUM_LOCALLY_DEFINED)
   unset(CMAKE_POLICY_VERSION_MINIMUM_LOCALLY_DEFINED)
 endif()
 
-set(ENABLE_DOUBLE_PRECISION ON)
+# build ccd in single precision when MuJoCo is built with mjUSESINGLE
+if(CMAKE_C_FLAGS MATCHES "mjUSESINGLE")
+  set(ENABLE_DOUBLE_PRECISION OFF)
+else()
+  set(ENABLE_DOUBLE_PRECISION ON)
+endif()
 set(CCD_HIDE_ALL_SYMBOLS ON)
 
 # Patch changes in https://github.com/danfis/libccd/pull/83.patch
 set(CCD_PATCH_COMMAND
-  git apply --reject --whitespace=fix ${mujoco_SOURCE_DIR}/cmake/ccd-support-emscripten.patch
+  git --git-dir=. -c core.autocrlf=false -c core.whitespace=cr-at-eol apply --verbose --whitespace=fix --ignore-space-change ${mujoco_SOURCE_DIR}/cmake/ccd-support-emscripten.patch
 )
 
 # update cmake_minimum_required version for compatibility with newer version of cmake
@@ -254,18 +251,38 @@ else()
   set(_BUILD_TESTS_WAS_DEFINED FALSE)
 endif()
 set(BUILD_TESTS OFF)
+# update cmake_minimum_required version for compatibility with newer version of cmake
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+  set(CMAKE_POLICY_VERSION_MINIMUM ${MUJOCO_CMAKE_MIN_REQ})
+  set(CMAKE_POLICY_VERSION_MINIMUM_LOCALLY_DEFINED ON)
+endif()
 fetchpackage(
   PACKAGE_NAME  miniz
   GIT_REPO      https://github.com/richgel999/miniz.git
   GIT_TAG       ${MUJOCO_DEP_VERSION_miniz}
   TARGETS       miniz
 )
+if(CMAKE_POLICY_VERSION_MINIMUM_LOCALLY_DEFINED)
+  unset(CMAKE_POLICY_VERSION_MINIMUM)
+  unset(CMAKE_POLICY_VERSION_MINIMUM_LOCALLY_DEFINED)
+endif()
 if(_BUILD_TESTS_WAS_DEFINED)
   set(BUILD_TESTS "${_OLD_BUILD_TESTS}")
 else()
   unset(BUILD_TESTS)
 endif()
 unset(_BUILD_TESTS_WAS_DEFINED)
+
+if(TARGET miniz)
+  target_compile_options(miniz PRIVATE ${MUJOCO_MACOS_COMPILE_OPTIONS})
+  target_link_options(miniz PRIVATE ${MUJOCO_MACOS_LINK_OPTIONS})
+  if(UNIX)
+    target_compile_definitions(miniz PRIVATE _POSIX_C_SOURCE=200112L)
+  endif()
+  if(CMAKE_C_COMPILER_ID STREQUAL "GNU" OR (CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC))
+    target_compile_options(miniz PRIVATE -Wno-unused-function)
+  endif()
+endif()
 
 
 if(MUJOCO_BUILD_TESTS OR MUJOCO_BUILD_STUDIO OR MUJOCO_USE_FILAMENT)
@@ -279,9 +296,17 @@ if(MUJOCO_BUILD_TESTS OR MUJOCO_BUILD_STUDIO OR MUJOCO_USE_FILAMENT)
   )
 
   set(ABSL_PATCH_COMMAND
-    git apply --reject --whitespace=fix ${mujoco_SOURCE_DIR}/cmake/abseil-cpp-source_location.patch
+    git --git-dir=. -c core.autocrlf=false -c core.whitespace=cr-at-eol apply --verbose --whitespace=fix --ignore-space-change ${mujoco_SOURCE_DIR}/cmake/abseil-cpp-source_location.patch
   )
   set(ABSL_BUILD_TESTING OFF)
+  if(APPLE)
+    set(_ABSL_CMAKE_C_FLAGS_OLD "${CMAKE_C_FLAGS}")
+    set(_ABSL_CMAKE_CXX_FLAGS_OLD "${CMAKE_CXX_FLAGS}")
+    if(DEFINED MUJOCO_MACOSX_VERSION_MIN)
+      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+    endif()
+  endif()
   findorfetch(
     USE_SYSTEM_PACKAGE
     OFF
@@ -299,6 +324,12 @@ if(MUJOCO_BUILD_TESTS OR MUJOCO_BUILD_STUDIO OR MUJOCO_USE_FILAMENT)
     PATCH_COMMAND
     ${ABSL_PATCH_COMMAND}
   )
+  if(APPLE)
+    set(CMAKE_C_FLAGS "${_ABSL_CMAKE_C_FLAGS_OLD}")
+    set(CMAKE_CXX_FLAGS "${_ABSL_CMAKE_CXX_FLAGS_OLD}")
+    unset(_ABSL_CMAKE_C_FLAGS_OLD)
+    unset(_ABSL_CMAKE_CXX_FLAGS_OLD)
+  endif()
 
   set(BUILD_TESTING
       ${BUILD_TESTING_OLD}
@@ -367,25 +398,46 @@ endif()
 
 if(MUJOCO_TEST_PYTHON_UTIL)
   add_compile_definitions(EIGEN_MPL2_ONLY)
-  if(NOT TARGET eigen)
+  if(NOT TARGET eigen AND NOT TARGET Eigen3::Eigen)
     # Support new IN_LIST if() operator.
     set(CMAKE_POLICY_DEFAULT_CMP0057 NEW)
 
+    find_package(Git REQUIRED)
+    _mujoco_ensure_git_retry_script()
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
+      set(_EIGEN3_EXTRA_ARGS SOURCE_SUBDIR _mujoco_header_only)
+    else()
+      set(_EIGEN3_EXTRA_ARGS)
+    endif()
     FetchContent_Declare(
       Eigen3
-      GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
-      GIT_TAG ${MUJOCO_DEP_VERSION_Eigen3}
+      # GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
+      # GIT_TAG ${MUJOCO_DEP_VERSION_Eigen3}
+      DOWNLOAD_COMMAND
+        ${CMAKE_COMMAND} -E rm -rf <SOURCE_DIR>
+        COMMAND ${GIT_EXECUTABLE} init <SOURCE_DIR>
+        COMMAND ${GIT_EXECUTABLE} -C <SOURCE_DIR> remote add origin https://gitlab.com/libeigen/eigen.git
+        COMMAND ${CMAKE_COMMAND} -P "${_MUJOCO_GIT_RETRY_SCRIPT}" -- ${GIT_EXECUTABLE} -C <SOURCE_DIR> fetch --depth 1 origin ${MUJOCO_DEP_VERSION_Eigen3}
+        COMMAND ${GIT_EXECUTABLE} -C <SOURCE_DIR> -c advice.detachedHead=false checkout FETCH_HEAD
+      UPDATE_DISCONNECTED TRUE
+      ${_EIGEN3_EXTRA_ARGS}
     )
 
     FetchContent_GetProperties(Eigen3)
-    if(NOT Eigen3_POPULATED)
-      FetchContent_Populate(Eigen3)
+    if(NOT eigen3_POPULATED)
+      if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
+        FetchContent_MakeAvailable(Eigen3)
+      else()
+        FetchContent_Populate(Eigen3)
+      endif()
 
       # Mark the library as IMPORTED as a workaround for https://gitlab.kitware.com/cmake/cmake/-/issues/15415
-      add_library(Eigen3::Eigen INTERFACE IMPORTED)
-      set_target_properties(
-        Eigen3::Eigen PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${eigen3_SOURCE_DIR}"
-      )
+      if(NOT TARGET Eigen3::Eigen)
+        add_library(Eigen3::Eigen INTERFACE IMPORTED)
+        set_target_properties(
+          Eigen3::Eigen PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${eigen3_SOURCE_DIR}"
+        )
+      endif()
     endif()
   endif()
 endif()

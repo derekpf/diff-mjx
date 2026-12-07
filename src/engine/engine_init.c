@@ -63,7 +63,7 @@ void mj_defaultOption(mjOption* opt) {
   opt->ccd_tolerance      = 1e-6;
 
   // sleep settings
-  opt->sleep_tolerance    = 1e-4;
+  opt->sleep_tolerance    = 1e-3;
 
   // physical constants
   opt->gravity[0]         = 0;
@@ -103,6 +103,10 @@ void mj_defaultOption(mjOption* opt) {
   // sdf collisions
   opt->sdf_initpoints     = 40;
   opt->sdf_iterations     = 10;
+
+  // contact mixing
+  opt->fricmix            = mjFRICMIX_MAX;
+  opt->solmix             = mjSOLMIX_AVERAGE;
 }
 
 
@@ -110,6 +114,8 @@ void mj_defaultOption(mjOption* opt) {
 
 // set statistics to default values; compute later in compiler
 void mj_defaultStatistic(mjStatistic* stat) {
+  memset(stat, 0, sizeof(mjStatistic));
+
   mju_zero3(stat->center);
   stat->extent = 2;
   stat->meaninertia = 1;
@@ -131,6 +137,8 @@ static void setf4(float* rgba, float r, float g, float b, float a) {
 
 // set visual options to default values
 void mj_defaultVisual(mjVisual* vis) {
+  memset(vis, 0, sizeof(mjVisual));
+
   // global
   vis->global.cameraid            = -1;
   vis->global.orthographic        = 0;
@@ -144,7 +152,7 @@ void mj_defaultVisual(mjVisual* vis) {
   vis->global.offheight           = 480;
   vis->global.realtime            = 1.0;
   vis->global.ellipsoidinertia    = 0;
-  vis->global.bvactive            = 1;
+  vis->global.bvactive            = 0;
 
   // rendering quality
   vis->quality.shadowsize         = 4096;
@@ -163,7 +171,7 @@ void mj_defaultVisual(mjVisual* vis) {
   vis->headlight.specular[0]      = 0.5;
   vis->headlight.specular[1]      = 0.5;
   vis->headlight.specular[2]      = 0.5;
-  vis->headlight.active           = 1;
+  vis->headlight.active           = 2;
 
   // map parameters
   vis->map.stiffness              = 100;

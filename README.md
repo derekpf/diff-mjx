@@ -322,10 +322,13 @@ and on the rows $(\mu f_n,\ f_j (f_t)_j)$. $C$ is convex: $\varphi(n, \rho) = D_
 `mjx/mujoco/mjx/_src/forward_test.py` covers precontact: the forward force stays nominal while the gradient anticipates the contact; precontact rows keep friction (sliding gives an opposing force, pure approach a purely normal one); the approach gate is hard at `liftoff_softness = 0` and smoothed above it, with nominal values either way; and the shared-stage forward matches evaluating both branches in full, in values and gradients (float64).
 
 <h1>
-  <a href="#"><img alt="MuJoCo" src="banner.png" width="100%"/></a>
+  <a href="https://mujoco.org"><img alt="MuJoCo" src="banner.png" width="100%"/></a>
 </h1>
 
 <p>
+  <a href="https://mujoco.org" alt="Website">
+    <img src="https://img.shields.io/badge/website-mujoco.org-0053d6">
+  </a>
   <a href="https://github.com/google-deepmind/mujoco/actions/workflows/build.yml?query=branch%3Amain" alt="GitHub Actions">
     <img src="https://img.shields.io/github/actions/workflow/status/google-deepmind/mujoco/build.yml?branch=main">
   </a>
@@ -348,8 +351,8 @@ This repository is maintained by [Google DeepMind](https://www.deepmind.com/).
 MuJoCo has a C API and is intended for researchers and developers. The runtime
 simulation module is tuned to maximize performance and operates on low-level
 data structures that are preallocated by the built-in XML compiler. The library
-includes interactive visualization with a native GUI, rendered in OpenGL. MuJoCo
-further exposes a large number of utility functions for computing
+includes interactive visualization in native desktop windows and web browsers.
+MuJoCo further exposes a large number of utility functions for computing
 physics-related quantities.
 
 We also provide [Python bindings] and a plug-in for the [Unity] game engine.
@@ -362,15 +365,18 @@ features due for the next release can be found in the [changelog] in the
 
 ## Getting Started
 
-There are two easy ways to get started with MuJoCo:
+1. **Try MuJoCo in your browser.**
+Visit [mujoco.org](https://mujoco.org) to explore MuJoCo on desktop or mobile
+with nothing to install, or open [live.mujoco.org](https://live.mujoco.org) to
+inspect and drag and drop your own models in the WebAssembly version of the
+[MuJoCo Studio] app (slower than native C, since it runs in WebAssembly).
 
-1. **Run `simulate` on your machine.**
-[This video](https://www.youtube.com/watch?v=P83tKA1iz2Y) shows a screen capture
-of `simulate`, MuJoCo's native interactive viewer. Follow the steps described in
-the [Getting Started] section of the documentation to get `simulate` running on
-your machine.
+2. **Run a viewer on your machine.**
+Follow the [Getting Started] guide in the documentation to download a prebuilt
+release and run the [MuJoCo Studio] app or the classic `simulate` viewer (shown
+in [this video](https://www.youtube.com/watch?v=P83tKA1iz2Y)) on your machine.
 
-2. **Explore our online IPython notebooks.**
+3. **Explore our online IPython notebooks.**
 If you are a Python user, you might want to start with our tutorial notebooks
 running on Google Colab:
 
@@ -386,12 +392,16 @@ running on Google Colab:
  - The **least-squares** tutorial explains how to use the Python-based nonlinear
    least-squares solver:
    [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/python/least_squares.ipynb)
- - The **MJX** tutorial provides usage examples of
-   [MuJoCo XLA](https://mujoco.readthedocs.io/en/stable/mjx.html), a branch of MuJoCo written in JAX:
-   [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/mjx/tutorial.ipynb)
- - The **differentiable physics** tutorial trains locomotion policies with
-   analytical gradients automatically derived from MuJoCo's physics step:
-   [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/google-deepmind/mujoco/blob/main/mjx/training_apg.ipynb)
+
+4. **Train and deploy robot policies.**
+Visit [MuJoCo Playground](https://playground.mujoco.org) and the
+[reaf-sim documentation](https://reaf-sim.readthedocs.io) for GPU-accelerated RL
+training, teleoperation, system identification, and sim-to-real deployment in
+PyTorch. For JAX workflows, see
+[MuJoCo XLA (MJX)](https://mujoco.readthedocs.io/en/stable/mjx.html) and the MJX
+environments in Playground's
+[`rss2025`](https://github.com/google-deepmind/mujoco_playground/tree/main/rss2025)
+directory.
 
 ## Installation
 
@@ -407,7 +417,7 @@ Users who wish to build MuJoCo from source should consult the [build from
 source] section of the documentation. However, note that the commit at
 the tip of the `main` branch may be unstable.
 
-### Python (>= 3.10)
+### Python (>= 3.11)
 
 The native Python bindings, which come pre-packaged with a copy of MuJoCo, can
 be installed from [PyPI] via:
@@ -446,8 +456,24 @@ GitHub [Issues](https://github.com/google-deepmind/mujoco/issues) are reserved
 for bug reports, feature requests and other development-related subjects.
 
 ## Related software
-MuJoCo is the backbone for numerous environment packages. Below we list several
-bindings and converters.
+MuJoCo is the backbone for numerous robotics and machine learning packages.
+Below we list first-party frameworks, bindings, and converters.
+
+### Robotics and RL
+
+- [MuJoCo Playground](https://playground.mujoco.org)
+  ([GitHub](https://github.com/google-deepmind/mujoco_playground)): Sim-to-real
+  robot workflows (RL, teleoperation, system ID, and VLM-guided manipulation)
+  built on MuJoCo, [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp),
+  and [reaf-sim](https://github.com/google-deepmind/reaf-sim) in PyTorch (with
+  JAX/[MJX](https://mujoco.readthedocs.io/en/stable/mjx.html) environments in
+  [`rss2025`](https://github.com/google-deepmind/mujoco_playground/tree/main/rss2025)).
+- [reaf-sim](https://reaf-sim.readthedocs.io)
+  ([GitHub](https://github.com/google-deepmind/reaf-sim)): PyTorch environment
+  authoring library that decouples hardware and sensor I/O from task logic for
+  sim-to-real transfer.
+- [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie):
+  Curated collection of high-quality robot models for MuJoCo.
 
 ### Bindings
 
@@ -519,6 +545,7 @@ This is not an officially supported Google product.
 
 [build from source]: https://mujoco.readthedocs.io/en/latest/programming#building-from-source
 [Getting Started]: https://mujoco.readthedocs.io/en/latest/programming#getting-started
+[MuJoCo Studio]: https://mujoco.readthedocs.io/en/latest/studio/
 [Unity]: https://unity.com/
 [releases page]: https://github.com/google-deepmind/mujoco/releases
 [mujoco.readthedocs.io]: https://mujoco.readthedocs.io

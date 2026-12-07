@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "kinematic_tree.h"
+#include "newton_tokens.h"
 
 #include <map>
 #include <memory>
@@ -27,13 +28,17 @@
 #include <mujoco/mujoco.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/common.h>
+#include <pxr/usd/usd/primFlags.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usdGeom/gprim.h>
 #include <pxr/usd/usdGeom/xformCache.h>
+#include <pxr/usd/usdPhysics/articulationRootAPI.h>
 #include <pxr/usd/usdPhysics/collisionAPI.h>
 #include <pxr/usd/usdPhysics/joint.h>
 #include <pxr/usd/usdPhysics/rigidBodyAPI.h>
 #include <pxr/usd/usdPhysics/scene.h>
+
+using mujoco::NewtonTokens;
 
 bool GetJointBodies(const pxr::UsdPhysicsJoint& joint, pxr::SdfPath* from,
                     pxr::SdfPath* to) {
@@ -106,7 +111,8 @@ ExtractedPrims ExtractPrims(pxr::UsdStageRefPtr stage) {
   for (auto it = range.begin(); it != range.end(); ++it) {
     pxr::UsdPrim prim = *it;
 
-    bool is_body = prim.HasAPI<pxr::UsdPhysicsRigidBodyAPI>();
+    bool is_body = prim.HasAPI<pxr::UsdPhysicsRigidBodyAPI>() ||
+                   prim.HasAPI<pxr::UsdPhysicsArticulationRootAPI>();
     bool resets = xform_cache.GetResetXformStack(prim);
     // Only update (push/pop) the owner stack for bodies (becomes new owner) and
     // resetXformStack (reset owner to world).
@@ -139,7 +145,12 @@ ExtractedPrims ExtractPrims(pxr::UsdStageRefPtr stage) {
       root->physics_scene = prim_path;
     }
 
-    if (prim.IsA<pxr::UsdGeomGprim>()) {
+    if (prim.HasAPI(NewtonTokens->NewtonSiteAPI) ||
+        prim.HasAPI<pxr::MjcPhysicsSiteAPI>()) {
+      current_node->sites.push_back(prim_path);
+      // Sites should not have children.
+      it.PruneChildren();
+    } else if (prim.IsA<pxr::UsdGeomGprim>()) {
       bool has_collision_api = prim.HasAPI<pxr::UsdPhysicsCollisionAPI>();
       if (has_collision_api) {
         bool collision_enabled = false;
@@ -153,12 +164,6 @@ ExtractedPrims ExtractPrims(pxr::UsdStageRefPtr stage) {
       } else {
         current_node->visual_gprims.push_back(prim_path);
       }
-    }
-
-    if (prim.HasAPI<pxr::MjcPhysicsSiteAPI>()) {
-      current_node->sites.push_back(prim_path);
-      // Sites should not have children.
-      it.PruneChildren();
     }
 
     if (prim.IsA<pxr::UsdPhysicsJoint>()) {
@@ -248,9 +253,11 @@ std::unique_ptr<Node> BuildKinematicTree(const pxr::UsdStageRefPtr stage) {
     // nodes.
     extraction.nodes[to_idx]->joints.push_back(joint.GetPath());
 
-    // If the joint has MjcPhysicsEqualityJointAPI, also add it to constraints
-    // so that ParseConstraint is called to create the equality constraint.
-    if (joint.GetPrim().HasAPI<pxr::MjcPhysicsEqualityJointAPI>()) {
+    // If the joint has NewtonMimicAPI or MjcPhysicsEqualityJointAPI, also add
+    // it to constraints so that ParseConstraint is called to create the
+    // equality constraint.
+    if (joint.GetPrim().HasAPI(NewtonTokens->NewtonMimicAPI) ||
+        joint.GetPrim().HasAPI<pxr::MjcPhysicsEqualityJointAPI>()) {
       extraction.nodes[to_idx]->constraints.push_back(joint.GetPath());
     }
   }
@@ -270,10 +277,10 @@ std::unique_ptr<Node> BuildKinematicTree(const pxr::UsdStageRefPtr stage) {
   }
 
   std::vector<bool> visited(extraction.nodes.size());
+  visited[0] = true;
   while (!stack.empty()) {
     auto [current_body, parent] = stack.back();
     stack.pop_back();
-    visited[current_body] = true;
 
     Node* current_node = nullptr;
     if (current_body > 0) {
@@ -293,6 +300,7 @@ std::unique_ptr<Node> BuildKinematicTree(const pxr::UsdStageRefPtr stage) {
                   current_node->body_path.GetString().c_str());
         return nullptr;
       }
+      visited[i] = true;
       stack.emplace_back(
           i, current_body > 0 ? parent->children.back().get() : parent);
     }

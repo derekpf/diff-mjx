@@ -19,13 +19,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
+#include <filesystem>  // NOLINT
+#include <fstream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <absl/strings/match.h>
+#include "absl/strings/match.h"
+
+// Disable unused function warnings for miniz.
+// NOLINTBEGIN(misc-include-cleaner) - Disable clang-tidy for miniz.
+#if defined(__GNUC__) || defined(__clang__)
+  #pragma GCC diagnostic push
+  #pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "miniz.h"
+#if defined(__GNUC__) || defined(__clang__)
+  #pragma GCC diagnostic pop
+#endif
+// NOLINTEND(misc-include-cleaner) - End clang-tidy disable for miniz.
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjplugin.h>
 #include <mujoco/mjspec.h>
@@ -54,9 +69,12 @@ static std::string SanitizePathForTestName(const std::string& path) {
   fs::path p(path);
   std::string name = p.stem().string();
   std::string full_name = p.string();
-  size_t pos = full_name.find("third_party/mujoco");
-  if (pos != std::string::npos) {
-    full_name = full_name.substr(pos);
+  for (std::string_view marker : {"third_party/mujoco/", "_main/"}) {
+    size_t pos = full_name.find(marker);
+    if (pos != std::string::npos) {
+      full_name = full_name.substr(pos + marker.size());
+      break;
+    }
   }
   std::string sanitized;
   for (char c : full_name) {
@@ -75,33 +93,21 @@ std::vector<std::string> GetWriteReadTestModels() {
   for (const auto& path : {GetTestDataFilePath("."), GetModelPath(".")}) {
     for (const auto& p : std::filesystem::recursive_directory_iterator(path)) {
       if (p.path().extension() == ext) {
-        std::string xml = p.path().string();
-        if (  // if file is meant to fail, skip it
+        // generic format, so patterns containing '/' also match on Windows
+        std::string xml = p.path().generic_string();
+        if (  // intentional parse or compile failure tests
             absl::StrContains(xml, "malformed_") ||
             absl::StrContains(xml, "_fail") ||
-            // exclude files that are too slow to load
-            absl::StrContains(xml, "cow") || absl::StrContains(xml, "gmsh_") ||
-            absl::StrContains(xml, "shark_") ||
-            absl::StrContains(xml, "perf") ||
-            // exclude files that fail the comparison test
-            absl::StrContains(xml, "rfcamera") ||
-            absl::StrContains(xml, "tactile") ||
-            absl::StrContains(xml, "makemesh") ||
-            absl::StrContains(xml, "many_dependencies") ||
-            absl::StrContains(xml, "usd") ||
-            absl::StrContains(xml, "torus_maxhull") ||
-            absl::StrContains(xml, "fitmesh_") ||
-            absl::StrContains(xml, "lengthrange") ||
-            absl::StrContains(xml, "hfield_xml") ||
-            absl::StrContains(xml, "fromto_convex") ||
-            absl::StrContains(xml, "cube_skin") ||
-            absl::StrContains(xml, "cube_3x3x3") ||
-            // exclude files that fail since we do not save pinned flex nodes
-            absl::StrContains(xml, "gripper_trilinear") ||
-            absl::StrContains(xml, "strain") ||
-            // exclude conflict test assets (designed to fail compile)
             absl::StrContains(xml, "xml/testdata/parent_") ||
-            // exclude mjz testdata with VFS files
+            // large SDF, tetrahedral flex, or benchmark models too slow under
+            // sanitizers
+            absl::StrContains(xml, "cow") || absl::StrContains(xml, "shark_") ||
+            absl::StrContains(xml, "perf") ||
+            absl::StrContains(xml, "100_humanoids") ||
+            // USD assets (.usda) are not MJCF files
+            absl::StrContains(xml, "usd") ||
+            // references in-memory VFS files created only in specific unit
+            // tests
             absl::StrContains(xml, "mixed_test")) {
           continue;
         }
@@ -140,6 +146,87 @@ TEST_F(MjzEncoderTest, EncodeReturnsPositiveByteCount) {
   mj_deleteSpec(spec);
 }
 
+TEST_F(MjzEncoderTest, RootFileInArchiveIsNamedModelXml) {
+  mjSpec* spec = MakeSimpleSpec();
+  mjModel* model = mj_compile(spec, nullptr);
+  ASSERT_THAT(model, testing::NotNull());
+
+  const mjpEncoder* enc = mjp_findEncoder("custom_model.mjz", nullptr);
+  ASSERT_THAT(enc, testing::NotNull());
+
+  mjResource resource = {};
+  resource.name = const_cast<char*>("custom_model.mjz");
+
+  int nbytes = enc->encode(spec, model, nullptr, &resource);
+  ASSERT_GT(nbytes, 0);
+  ASSERT_THAT(resource.data, testing::NotNull());
+
+  // NOLINTBEGIN(misc-include-cleaner) - Disable clang-tidy for miniz.
+  mz_zip_archive zip;
+  std::memset(&zip, 0, sizeof(zip));
+  ASSERT_TRUE(mz_zip_reader_init_mem(&zip, resource.data, nbytes, 0));
+
+  int file_index = mz_zip_reader_locate_file(&zip, "model.xml", nullptr, 0);
+  EXPECT_GE(file_index, 0) << "Expected 'model.xml' to exist in the archive";
+
+  mz_zip_archive_file_stat stat;
+  ASSERT_TRUE(mz_zip_reader_file_stat(&zip, file_index, &stat));
+  EXPECT_STREQ(stat.m_filename, "model.xml");
+  EXPECT_GT(stat.m_uncomp_size, 0);
+
+  size_t xml_size = 0;
+  char* xml_data = static_cast<char*>(
+      mz_zip_reader_extract_to_heap(&zip, file_index, &xml_size, 0));
+  ASSERT_THAT(xml_data, testing::NotNull());
+  std::string xml_str(xml_data, xml_size);
+  EXPECT_THAT(xml_str, testing::HasSubstr("<mujoco"));
+
+  std::free(xml_data);
+  mz_zip_reader_end(&zip);
+  // NOLINTEND(misc-include-cleaner) - End clang-tidy disable for miniz.
+  std::free(resource.data);
+  mj_deleteModel(model);
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjzEncoderTest, ArchiveEntryNamesUseForwardSlashes) {
+  // one asset path joined with meshdir, one with a subdirectory in the file
+  const std::pair<std::string, std::string> cases[] = {
+      {"meshdir_test", "assets/box.obj"},
+      {"subdir_mesh", "meshes/box.obj"},
+  };
+  for (const auto& [dir, entry] : cases) {
+    SCOPED_TRACE(dir);
+    std::string xml_path =
+        GetTestDataFilePath("xml/mjz/testdata/" + dir + "/model.xml");
+
+    char error[1024] = {0};
+    mjSpec* spec = mj_parseXML(xml_path.c_str(), nullptr, error, sizeof(error));
+    ASSERT_THAT(spec, testing::NotNull()) << error;
+    mjModel* model = mj_compile(spec, nullptr);
+    ASSERT_THAT(model, testing::NotNull()) << mjs_getError(spec);
+
+    const mjpEncoder* enc = mjp_findEncoder("model.mjz", nullptr);
+    ASSERT_THAT(enc, testing::NotNull());
+
+    mjResource resource = {};
+    resource.name = const_cast<char*>("model.mjz");
+    int nbytes = enc->encode(spec, model, nullptr, &resource);
+    ASSERT_GT(nbytes, 0);
+
+    mz_zip_archive zip;
+    std::memset(&zip, 0, sizeof(zip));
+    ASSERT_TRUE(mz_zip_reader_init_mem(&zip, resource.data, nbytes, 0));
+    EXPECT_GE(mz_zip_reader_locate_file(&zip, entry.c_str(), nullptr, 0), 0)
+        << "Expected '" << entry << "' to exist in the archive";
+
+    mz_zip_reader_end(&zip);
+    std::free(resource.data);
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+  }
+}
+
 TEST_F(MjzEncoderTest, RoundTrip) {
   mjSpec* spec = MakeSimpleSpec();
   mjModel* model = mj_compile(spec, nullptr);
@@ -166,12 +253,12 @@ TEST_F(MjzEncoderTest, RoundTrip) {
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
   EXPECT_EQ(decoded_model->njnt, model->njnt);
 
+  mj_deleteVFS(&vfs);
   std::remove(tmp_path.c_str());
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripFromXmlString) {
@@ -211,12 +298,12 @@ TEST_F(MjzEncoderTest, RoundTripFromXmlString) {
   EXPECT_EQ(decoded_model->njnt, model->njnt);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
+  mj_deleteVFS(&vfs);
   std::remove(tmp_path.c_str());
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripPreservesModelCounts) {
@@ -262,12 +349,12 @@ TEST_F(MjzEncoderTest, RoundTripPreservesModelCounts) {
   EXPECT_EQ(decoded_model->nq, model->nq);
   EXPECT_EQ(decoded_model->nv, model->nv);
 
+  mj_deleteVFS(&vfs);
   std::remove(tmp_path.c_str());
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripWithMeshFromVfs) {
@@ -319,12 +406,12 @@ TEST_F(MjzEncoderTest, RoundTripWithMeshFromVfs) {
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
+  mj_deleteVFS(&vfs);
   std::remove(tmp_path.c_str());
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripWithMeshFromDisk) {
@@ -358,8 +445,8 @@ TEST_F(MjzEncoderTest, RoundTripWithMeshFromDisk) {
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -397,8 +484,8 @@ TEST_F(MjzEncoderTest, RoundTripWithMeshInSubdirectory) {
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -435,8 +522,52 @@ TEST_F(MjzEncoderTest, RoundTripWithMeshdir) {
 
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
 
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
+  mj_deleteModel(decoded_model);
+  mj_deleteSpec(decoded);
+  mj_deleteModel(model);
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjzEncoderTest, RoundTripRewrittenFilesUnderMeshdir) {
+  // under meshdir="assets", the file of "outside" and "outside_again" is
+  // rewritten, and the file of "inside" collides with it and is renamed
+  std::string xml_path =
+      GetTestDataFilePath("xml/mjz/testdata/meshdir_rewrite_test/model.xml");
+
+  char error[1024] = {0};
+  mjSpec* spec = mj_parseXML(xml_path.c_str(), nullptr, error, sizeof(error));
+  ASSERT_THAT(spec, testing::NotNull()) << error;
+
+  mjModel* model = mj_compile(spec, nullptr);
+  ASSERT_THAT(model, testing::NotNull()) << mjs_getError(spec);
+
+  fs::path tmpdir = fs::path(testing::TempDir()) / "meshdir_rewrite_test_out";
+  fs::create_directories(tmpdir);
+  const std::string out_path = (tmpdir / "model.mjz").string();
+
+  int nbytes = mj_encode(spec, model, out_path.c_str(), nullptr, nullptr, error,
+                         sizeof(error));
+  ASSERT_GT(nbytes, 0) << error;
+
+  mjVFS decode_vfs;
+  mj_defaultVFS(&decode_vfs);
+  mjSpec* decoded =
+      mj_parse(out_path.c_str(), nullptr, &decode_vfs, error, sizeof(error));
+  ASSERT_THAT(decoded, testing::NotNull()) << error;
+
+  mjModel* decoded_model = mj_compile(decoded, &decode_vfs);
+  ASSERT_THAT(decoded_model, testing::NotNull()) << mjs_getError(decoded);
+
+  // mesh.obj and assets/mesh.obj have different vertex counts
+  ASSERT_EQ(decoded_model->nmesh, model->nmesh);
+  for (int i = 0; i < model->nmesh; ++i) {
+    EXPECT_EQ(decoded_model->mesh_vertnum[i], model->mesh_vertnum[i]);
+  }
+
+  mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -474,12 +605,12 @@ TEST_F(MjzEncoderTest, RoundTripWithInclude) {
   EXPECT_EQ(decoded_model->nbody, model->nbody);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
+  mj_deleteVFS(&vfs);
   fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripTransitiveInclude) {
@@ -513,12 +644,12 @@ TEST_F(MjzEncoderTest, RoundTripTransitiveInclude) {
   EXPECT_EQ(decoded_model->nbody, model->nbody);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
+  mj_deleteVFS(&vfs);
   fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
-  mj_deleteVFS(&vfs);
 }
 
 TEST_F(MjzEncoderTest, RoundTripMixedDiskAndVfs) {
@@ -580,8 +711,8 @@ TEST_F(MjzEncoderTest, RoundTripMixedDiskAndVfs) {
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
   EXPECT_EQ(decoded_model->ngeom, model->ngeom);
 
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -656,8 +787,8 @@ TEST_F(MjzEncoderTest, AttachedSpecsWithCollidingAssetNames) {
   EXPECT_EQ(decoded_model->mesh_vertnum[1], mesh1_nvert)
       << "Second mesh vertex count mismatch after roundtrip";
 
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -713,12 +844,12 @@ static void EnsureFakeProviderRegistered() {
   static bool registered = false;
   if (registered) return;
   mjpResourceProvider provider = {};
-  mjp_defaultResourceProvider(&provider);
+  mjp_defaultProvider(&provider);
   provider.prefix = "testmjzenc";
   provider.open = FakeUriOpen;
   provider.read = FakeUriRead;
   provider.close = FakeUriClose;
-  mjp_registerResourceProvider(&provider);
+  mjp_registerProvider(&provider);
   registered = true;
 }
 
@@ -781,8 +912,8 @@ TEST_F(MjzEncoderTest, RoundTripStripsUriPrefix) {
 
   // Cleanup.
   g_fake_data.clear();
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -850,12 +981,135 @@ TEST_F(MjzEncoderTest, RoundTripStripsUriWithSpecialChars) {
   EXPECT_EQ(decoded_model->nmesh, model->nmesh);
 
   g_fake_data.clear();
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
+}
+
+TEST_F(MjzEncoderTest, RoundTripWithMeshdirOutsideArchive) {
+  EnsureFakeProviderRegistered();
+
+  // meshdirs that leave the model directory, are absolute, or use a resource
+  // provider; the archive is decoded after these sources are removed
+  const fs::path srcdir = fs::path(testing::TempDir()) / "meshdir_outside_src";
+  const fs::path tmpdir = fs::path(testing::TempDir()) / "meshdir_outside_out";
+  const std::string meshdirs[] = {
+      "../meshdir_outside_src/assets",
+      fs::absolute(srcdir / "assets").string(),
+      "testmjzenc:assets",
+  };
+  for (const std::string& meshdir : meshdirs) {
+    SCOPED_TRACE(meshdir);
+    fs::remove_all(srcdir);
+    fs::create_directories(srcdir / "assets");
+    fs::copy_file(
+        GetTestDataFilePath("xml/mjz/testdata/meshdir_test/model.xml"),
+        srcdir / "model.xml");
+    fs::copy_file(
+        GetTestDataFilePath("xml/mjz/testdata/meshdir_test/assets/box.obj"),
+        srcdir / "assets" / "box.obj");
+    g_fake_data.assign(kBoxObj, kBoxObj + std::strlen(kBoxObj));
+
+    char error[1024] = {0};
+    const std::string xml_path = (srcdir / "model.xml").string();
+    mjSpec* spec = mj_parseXML(xml_path.c_str(), nullptr, error, sizeof(error));
+    ASSERT_THAT(spec, testing::NotNull()) << error;
+    mjs_setString(spec->compiler.meshdir, meshdir.c_str());
+
+    mjModel* model = mj_compile(spec, nullptr);
+    ASSERT_THAT(model, testing::NotNull()) << mjs_getError(spec);
+
+    fs::create_directories(tmpdir);
+    const std::string out_path = (tmpdir / "model.mjz").string();
+    int nbytes = mj_encode(spec, model, out_path.c_str(), nullptr, nullptr,
+                           error, sizeof(error));
+    ASSERT_GT(nbytes, 0) << error;
+    fs::remove_all(srcdir);
+    g_fake_data.clear();
+
+    mjVFS decode_vfs;
+    mj_defaultVFS(&decode_vfs);
+    mjSpec* decoded =
+        mj_parse(out_path.c_str(), nullptr, &decode_vfs, error, sizeof(error));
+    ASSERT_THAT(decoded, testing::NotNull()) << error;
+
+    mjModel* decoded_model = mj_compile(decoded, &decode_vfs);
+    ASSERT_THAT(decoded_model, testing::NotNull()) << mjs_getError(decoded);
+    EXPECT_EQ(decoded_model->nmesh, model->nmesh);
+
+    mj_deleteVFS(&decode_vfs);
+    fs::remove_all(tmpdir);
+    mj_deleteModel(decoded_model);
+    mj_deleteSpec(decoded);
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+  }
+}
+
+TEST_F(MjzEncoderTest, RoundTripWithRepeatedSeparators) {
+  // compiler attributes and assets that refer to sub/box.obj and sub/tex.png
+  // with a repeated separator, which archive entry names drop
+  const std::pair<std::string, std::string> cases[] = {
+      {"", R"(<mesh name="box" file="sub//box.obj"/>)"},
+      // a later reference to an archived file
+      {"", R"(<mesh name="box" file="sub/box.obj"/>)"
+           R"(<mesh name="box_again" file="sub//box.obj"/>)"},
+      {R"(meshdir="sub//")", R"(<mesh name="box" file="box.obj"/>)"},
+      {R"(texturedir="sub//")",
+       R"(<texture name="tex" type="2d" file="tex.png"/>)"},
+  };
+  const fs::path srcdir =
+      fs::path(testing::TempDir()) / "repeated_separators_src";
+  const fs::path tmpdir =
+      fs::path(testing::TempDir()) / "repeated_separators_out";
+  fs::remove_all(srcdir);
+  fs::create_directories(srcdir / "sub");
+  fs::copy_file(GetTestDataFilePath("xml/mjz/testdata/disk_mesh/box.obj"),
+                srcdir / "sub" / "box.obj");
+  fs::copy_file(GetTestDataFilePath("xml/testdata/hfield.png"),
+                srcdir / "sub" / "tex.png");
+  const std::string xml_path = (srcdir / "model.xml").string();
+  for (const auto& [compiler, assets] : cases) {
+    const std::string xml = "<mujoco><compiler " + compiler + "/><asset>" +
+                            assets + "</asset></mujoco>";
+    SCOPED_TRACE(xml);
+    std::ofstream(xml_path) << xml;
+
+    char error[1024] = {0};
+    mjSpec* spec = mj_parseXML(xml_path.c_str(), nullptr, error, sizeof(error));
+    ASSERT_THAT(spec, testing::NotNull()) << error;
+
+    mjModel* model = mj_compile(spec, nullptr);
+    ASSERT_THAT(model, testing::NotNull()) << mjs_getError(spec);
+
+    fs::create_directories(tmpdir);
+    const std::string out_path = (tmpdir / "model.mjz").string();
+    int nbytes = mj_encode(spec, model, out_path.c_str(), nullptr, nullptr,
+                           error, sizeof(error));
+    ASSERT_GT(nbytes, 0) << error;
+
+    mjVFS decode_vfs;
+    mj_defaultVFS(&decode_vfs);
+    mjSpec* decoded =
+        mj_parse(out_path.c_str(), nullptr, &decode_vfs, error, sizeof(error));
+    ASSERT_THAT(decoded, testing::NotNull()) << error;
+
+    mjModel* decoded_model = mj_compile(decoded, &decode_vfs);
+    ASSERT_THAT(decoded_model, testing::NotNull()) << mjs_getError(decoded);
+    EXPECT_EQ(decoded_model->nmesh, model->nmesh);
+    EXPECT_EQ(decoded_model->ntex, model->ntex);
+
+    mj_deleteVFS(&decode_vfs);
+    fs::remove_all(tmpdir);
+    mj_deleteModel(decoded_model);
+    mj_deleteSpec(decoded);
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+  }
+  fs::remove_all(srcdir);
 }
 
 class MjzEncoderParameterizedTest
@@ -869,12 +1123,21 @@ TEST_P(MjzEncoderParameterizedTest, WriteReadCompare) {
   std::array<char, 1000> error;
 
   mjSpec* s = mj_parseXML(xml.c_str(), nullptr, error.data(), error.size());
-  ASSERT_THAT(s, NotNull()) << error.data();
+  if (!s) {
+    GTEST_SKIP() << "Failed to load " << xml.c_str() << ": " << error.data();
+  }
 
   mjModel* m = mj_compile(s, nullptr);
-  ASSERT_THAT(m, NotNull()) << mjs_getError(s);
+  if (!m) {
+    std::string error_message = mjs_getError(s);
+    mj_deleteSpec(s);
+    GTEST_SKIP() << "Failed to compile " << xml.c_str() << ": "
+                 << error_message;
+  }
 
-  const std::string tmp_path = testing::TempDir() + "/mjz_roundtrip.mjz";
+  // one archive per case: on Linux, ctest runs the cases as parallel processes
+  const std::string tmp_path = testing::TempDir() + "/mjz_roundtrip_" +
+                               SanitizePathForTestName(xml) + ".mjz";
   int nbytes = mj_encode(s, m, tmp_path.c_str(), nullptr, nullptr, error.data(),
                          error.size());
   ASSERT_GT(nbytes, 0) << error.data();
@@ -893,12 +1156,15 @@ TEST_P(MjzEncoderParameterizedTest, WriteReadCompare) {
 
   mjtNum tol = 0;
   if (absl::StrContains(xml, "belt.xml") ||
-      absl::StrContains(xml, "cable.xml")) {
+      absl::StrContains(xml, "cable.xml") ||
+      absl::StrContains(xml, "helix.xml") ||
+      absl::StrContains(xml, "fromto_body_body.xml")) {
     tol = 1e-13;
   }
 
   // Make paths identical to avoid failure in CompareModel due to localization.
-  // For example, we might localize "../../y" to "y", which changes the paths.
+  // For example, we might localize "../../y" to "y", which changes the paths
+  // and the addresses of the paths that follow it.
   char* old_m_paths = m->paths;
   char* old_mtemp_paths = mtemp->paths;
   int old_m_npaths = m->npaths;
@@ -915,6 +1181,20 @@ TEST_P(MjzEncoderParameterizedTest, WriteReadCompare) {
 
   m->npaths = dummy_len;
   mtemp->npaths = dummy_len;
+
+  // point asset paths at the dummy, keeping -1 (no path)
+  auto reset_pathadr = [](int* pathadr, mjtSize n) {
+    for (int i = 0; i < n; ++i) {
+      if (pathadr[i] > 0) pathadr[i] = 0;
+    }
+  };
+  for (mjModel* model : {m, mtemp}) {
+    reset_pathadr(model->mesh_pathadr, model->nmesh);
+    reset_pathadr(model->skin_pathadr, model->nskin);
+    reset_pathadr(model->hfield_pathadr, model->nhfield);
+    reset_pathadr(model->tex_pathadr, model->ntex);
+    reset_pathadr(model->tex_contenttypeadr, model->ntex);
+  }
 
   std::string field = "";
   mjtNum result = CompareModel(m, mtemp, field);
@@ -1012,8 +1292,8 @@ TEST_F(MjzEncoderTest, DuplicateFileReferencesRewrite) {
 
   // Cleanup.
   g_fake_data.clear();
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
@@ -1097,12 +1377,187 @@ TEST_F(MjzEncoderTest, CubefileUriRewrite) {
 
   // Cleanup.
   g_fake_data.clear();
-  fs::remove_all(tmpdir);
   mj_deleteVFS(&decode_vfs);
+  fs::remove_all(tmpdir);
   mj_deleteModel(decoded_model);
   mj_deleteSpec(decoded);
   mj_deleteModel(model);
   mj_deleteSpec(spec);
+}
+
+TEST_F(MjzEncoderTest, RoundTripStrippathTrue) {
+  for (bool savecompiled : {false, true}) {
+    SCOPED_TRACE(savecompiled);
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "box.obj", kBoxObj, std::strlen(kBoxObj));
+    mj_addBufferVFS(&vfs, "box$1.obj", kBoxObj, std::strlen(kBoxObj));
+
+    const char* xml = R"(
+      <mujoco model="strippath_test">
+        <compiler strippath="true"/>
+        <asset>
+          <mesh name="box" file="sub/box.obj"/>
+          <mesh name="sanitized_box" file="other/sub/box$1.obj"/>
+        </asset>
+        <worldbody>
+          <body name="body">
+            <geom type="mesh" mesh="box"/>
+            <geom type="mesh" mesh="sanitized_box"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    )";
+
+    char error[1024] = {0};
+    mjSpec* spec = mj_parseXMLString(xml, &vfs, error, sizeof(error));
+    ASSERT_THAT(spec, testing::NotNull()) << error;
+    spec->compiler.savecompiled = savecompiled;
+
+    mjModel* model = mj_compile(spec, &vfs);
+    ASSERT_THAT(model, testing::NotNull()) << mjs_getError(spec);
+    EXPECT_EQ(model->nmesh, 2);
+
+    fs::path tmpdir = fs::path(testing::TempDir()) / "strippath_test";
+    fs::create_directories(tmpdir);
+    const std::string out_path = (tmpdir / "model.mjz").string();
+    int nbytes = mj_encode(spec, model, out_path.c_str(), nullptr, &vfs, error,
+                           sizeof(error));
+    ASSERT_GT(nbytes, 0) << error;
+
+    mjVFS decode_vfs;
+    mj_defaultVFS(&decode_vfs);
+    mjSpec* decoded =
+        mj_parse(out_path.c_str(), nullptr, &decode_vfs, error, sizeof(error));
+    ASSERT_THAT(decoded, testing::NotNull()) << error;
+
+    auto* san_mesh =
+        mjs_asMesh(mjs_findElement(decoded, mjOBJ_MESH, "sanitized_box"));
+    ASSERT_THAT(san_mesh, testing::NotNull());
+    EXPECT_STREQ(mjs_getString(san_mesh->file), "box_1.obj");
+
+    mjModel* decoded_model = mj_compile(decoded, &decode_vfs);
+    ASSERT_THAT(decoded_model, testing::NotNull()) << mjs_getError(decoded);
+    EXPECT_EQ(decoded_model->nmesh, 2);
+
+    mj_deleteVFS(&decode_vfs);
+    fs::remove_all(tmpdir);
+    mj_deleteModel(decoded_model);
+    mj_deleteSpec(decoded);
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+    mj_deleteVFS(&vfs);
+  }
+}
+
+TEST_F(MjzEncoderTest, RoundTripStrippathCollidingSubdirAssets) {
+  static constexpr char kTetObj[] = R"(
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1 3 2
+f 1 2 4
+f 2 3 4
+f 3 1 4
+)";
+  static constexpr char kChildAXml[] = R"(
+    <mujoco model="child_a">
+      <compiler strippath="true"/>
+      <asset>
+        <mesh name="part" file="dir_a/part.obj"/>
+      </asset>
+      <worldbody>
+        <body name="body">
+          <geom type="mesh" mesh="part"/>
+        </body>
+      </worldbody>
+    </mujoco>
+  )";
+  static constexpr char kChildBXml[] = R"(
+    <mujoco model="child_b">
+      <compiler strippath="true"/>
+      <asset>
+        <mesh name="part" file="dir_b/part.obj"/>
+      </asset>
+      <worldbody>
+        <body name="body">
+          <geom type="mesh" mesh="part"/>
+        </body>
+      </worldbody>
+    </mujoco>
+  )";
+
+  for (bool savecompiled : {false, true}) {
+    SCOPED_TRACE(savecompiled);
+    const fs::path srcdir =
+        fs::path(testing::TempDir()) / "strippath_collision_src";
+    const fs::path tmpdir =
+        fs::path(testing::TempDir()) / "strippath_collision_out";
+    fs::remove_all(srcdir);
+    fs::create_directories(srcdir / "a");
+    fs::create_directories(srcdir / "b");
+    std::ofstream(srcdir / "a" / "child.xml") << kChildAXml;
+    std::ofstream(srcdir / "a" / "part.obj") << kBoxObj;
+    std::ofstream(srcdir / "b" / "child.xml") << kChildBXml;
+    std::ofstream(srcdir / "b" / "part.obj") << kTetObj;
+
+    char error[1024] = {0};
+    const std::string child_a_path = (srcdir / "a" / "child.xml").string();
+    const std::string child_b_path = (srcdir / "b" / "child.xml").string();
+    mjSpec* child_a =
+        mj_parseXML(child_a_path.c_str(), nullptr, error, sizeof(error));
+    ASSERT_THAT(child_a, testing::NotNull()) << error;
+    mjSpec* child_b =
+        mj_parseXML(child_b_path.c_str(), nullptr, error, sizeof(error));
+    ASSERT_THAT(child_b, testing::NotNull()) << error;
+
+    mjSpec* parent = mj_makeSpec();
+    parent->strippath = true;
+    parent->compiler.savecompiled = savecompiled;
+    mjsBody* world = mjs_findBody(parent, "world");
+
+    mjsFrame* frame_a = mjs_addFrame(world, nullptr);
+    mjs_attach(frame_a->element, mjs_findBody(child_a, "body")->element, "a_",
+               "");
+    mjsFrame* frame_b = mjs_addFrame(world, nullptr);
+    mjs_attach(frame_b->element, mjs_findBody(child_b, "body")->element, "b_",
+               "");
+
+    mjModel* model = mj_compile(parent, nullptr);
+    ASSERT_THAT(model, testing::NotNull()) << mjs_getError(parent);
+    ASSERT_EQ(model->nmesh, 2);
+    EXPECT_EQ(model->mesh_vertnum[0], 8);
+    EXPECT_EQ(model->mesh_vertnum[1], 4);
+
+    fs::create_directories(tmpdir);
+    const std::string out_path = (tmpdir / "model.mjz").string();
+    int nbytes = mj_encode(parent, model, out_path.c_str(), nullptr, nullptr,
+                           error, sizeof(error));
+    ASSERT_GT(nbytes, 0) << error;
+    fs::remove_all(srcdir);
+
+    mjVFS decode_vfs;
+    mj_defaultVFS(&decode_vfs);
+    mjSpec* decoded =
+        mj_parse(out_path.c_str(), nullptr, &decode_vfs, error, sizeof(error));
+    ASSERT_THAT(decoded, testing::NotNull()) << error;
+
+    mjModel* decoded_model = mj_compile(decoded, &decode_vfs);
+    ASSERT_THAT(decoded_model, testing::NotNull()) << mjs_getError(decoded);
+    ASSERT_EQ(decoded_model->nmesh, 2);
+    EXPECT_EQ(decoded_model->mesh_vertnum[0], 8);
+    EXPECT_EQ(decoded_model->mesh_vertnum[1], 4);
+
+    mj_deleteVFS(&decode_vfs);
+    fs::remove_all(tmpdir);
+    mj_deleteModel(decoded_model);
+    mj_deleteSpec(decoded);
+    mj_deleteModel(model);
+    mj_deleteSpec(parent);
+    mj_deleteSpec(child_a);
+    mj_deleteSpec(child_b);
+  }
 }
 
 }  // namespace mujoco

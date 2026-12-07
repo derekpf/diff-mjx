@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include <backend/Platform.h>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
 #include <filament/IndirectLight.h>
@@ -46,19 +47,48 @@
 
 namespace mujoco {
 
-FilamentContext::FilamentContext(const mjrfContextConfig* config)
-    : config_(*config) {
-  FilamentPlatformSetup setup = CreateFilamentPlatform(config_);
-  platform_ = std::move(setup.platform);
+std::unique_ptr<FilamentContext> FilamentContext::Create(
+    const mjrfContextConfig& config) {
+  FilamentPlatformSetup setup = CreateFilamentPlatform(config);
+
+  filament::Engine::Config engine_config;
+  engine_config.commandBufferSizeMB *= 8;
+  engine_config.perFrameCommandsSizeMB *= 8;
+  engine_config.perRenderPassArenaSizeMB *= 8;
+  // A model can define several directional lights, and the headlight is one.
+  engine_config.enableMultipleDirectionalLights = true;
 
   filament::Engine::Builder engine_builder;
+  engine_builder.config(&engine_config);
   engine_builder.backend(setup.backend);
-  engine_builder.platform(platform_.get());
+  engine_builder.platform(setup.platform.get());
   engine_builder.feature("backend.disable_parallel_shader_compile",
                          setup.disable_parallel_shader_compile);
-  engine_ = engine_builder.build();
+  filament::Engine* engine = engine_builder.build();
+  if (!engine) {
+    return nullptr;
+  }
 
-  renderer_ = engine_->createRenderer();
+  filament::Renderer* renderer = engine->createRenderer();
+  if (!renderer) {
+    filament::Engine::destroy(engine);
+    return nullptr;
+  }
+
+  return std::unique_ptr<FilamentContext>(
+      new FilamentContext(config, setup.backend, std::move(setup.platform),
+                          engine, renderer));
+}
+
+FilamentContext::FilamentContext(
+    const mjrfContextConfig& config, filament::Engine::Backend backend,
+    std::unique_ptr<filament::backend::Platform> platform,
+    filament::Engine* engine, filament::Renderer* renderer)
+    : config_(config),
+      backend_(backend),
+      engine_(engine),
+      renderer_(renderer),
+      platform_(std::move(platform)) {
 #ifdef __EMSCRIPTEN__
   window_swap_chain_ = engine_->createSwapChain(nullptr);
 #else
@@ -69,9 +99,12 @@ FilamentContext::FilamentContext(const mjrfContextConfig* config)
 
   object_manager_ = std::make_unique<ObjectManager>(engine_);
   material_manager_ = std::make_unique<MaterialManager>(object_manager_.get());
+
+  SetClearColor({0.0, 0.0, 0.0, 1.0});
 }
 
 FilamentContext::~FilamentContext() {
+  engine_->flushAndWait();
   material_manager_.reset();
   object_manager_.reset();
   engine_->destroy(renderer_);
@@ -82,7 +115,7 @@ FilamentContext::~FilamentContext() {
 
 mjrfFrameHandle FilamentContext::Render(
     std::span<const mjrfRenderRequest> requests,
-    std::span<const mjrfReadPixelsRequest> read_requests) {
+    std::span<const mjrfReadRequest> read_requests) {
   if (read_requests.size() > 1) {
     mju_error("Only one read request is supported for now.");
   }
@@ -90,6 +123,7 @@ mjrfFrameHandle FilamentContext::Render(
   if constexpr (UTILS_HAS_THREADING) {
     // Wait until previous frame is completed before requesting a new frame.
     engine_->flushAndWait();
+    completed_frame_ = frame_counter_;
   }
 
   ValidateSwapChains(requests);
@@ -137,7 +171,7 @@ mjrfFrameHandle FilamentContext::Render(
             "pointless.");
       }
 
-      const mjrfReadPixelsRequest& read_request = read_requests[0];
+      const mjrfReadRequest& read_request = read_requests[0];
       if (read_request.num_bytes == 0) {
         mju_error("Output buffer size is zero.");
       }
@@ -165,20 +199,28 @@ mjrfFrameHandle FilamentContext::Render(
     engine_->execute();
   }
 
+  const mjrfFrameHandle frame = ++frame_counter_;
   if (!read_requests.empty()) {
     engine_->flushAndWait();
+    completed_frame_ = frame;
     if (read_requests[0].read_completed) {
       read_requests[0].read_completed(read_requests[0].user_data);
     }
   }
 
-  return ++frame_counter_;
+  return frame;
 }
 
 void FilamentContext::WaitForFrame(mjrfFrameHandle frame_handle) {
-  if (frame_counter_ < frame_handle) {
+  if (completed_frame_ < frame_handle) {
     engine_->flushAndWait();
+    completed_frame_ = frame_counter_;
   }
+}
+
+void FilamentContext::Flush() {
+  engine_->flush();
+  engine_->pumpMessageQueues();
 }
 
 void FilamentContext::SetClearColor(const filament::math::float4& color) {
@@ -245,6 +287,17 @@ void FilamentContext::ValidateSwapChains(
       offscreen_swap_chain_ =
           engine_->createSwapChain(offscreen_width_, offscreen_height_);
     }
+  }
+}
+
+const char* FilamentContext::GetBackendName() const {
+  switch (backend_) {
+    case filament::Engine::Backend::OPENGL:
+      return "opengl";
+    case filament::Engine::Backend::VULKAN:
+      return "vulkan";
+    default:
+      return "unknown";
   }
 }
 

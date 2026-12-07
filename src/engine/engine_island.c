@@ -16,7 +16,6 @@
 
 #include <stdio.h>
 #include <stddef.h>
-#include <string.h>
 
 #include <mujoco/mjdata.h>
 #include <mujoco/mjmodel.h>
@@ -26,7 +25,6 @@
 #include "engine/engine_memory.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
-#include "engine/engine_util_sparse.h"
 
 #ifdef MEMORY_SANITIZER
   #include <sanitizer/msan_interface.h>
@@ -35,24 +33,6 @@
 
 //-------------------------- local utilities -------------------------------------------------------
 
-// clear island-related arena pointers in mjData
-static void clearIsland(mjData* d, size_t parena) {
-#define X(type, name, nr, nc) d->name = NULL;
-  MJDATA_ARENA_POINTERS_ISLAND
-#undef X
-  d->nefc = 0;
-  d->nisland = 0;
-  d->nidof = 0;
-  d->parena = parena;
-
-  // poison remaining memory
-#ifdef ADDRESS_SANITIZER
-  ASAN_POISON_MEMORY_REGION(
-    (char*)d->arena + d->parena, d->narena - d->pstack - d->parena);
-#endif
-}
-
-
 // allocate island arrays on arena, return 1 on success, 0 on failure
 static int arenaAllocIsland(const mjModel* m, mjData* d) {
 #undef MJ_M
@@ -60,19 +40,53 @@ static int arenaAllocIsland(const mjModel* m, mjData* d) {
 #undef MJ_D
 #define MJ_D(n) d->n
 
-  size_t parena_old = d->parena;
+  // check for single-island aliasing opportunities
+  int single_efc = (d->nisland == 1 && d->nefc > 0);
+  int all_dofs = (d->nisland == 1 && d->nidof == m->nv);
 
-#define X(type, name, nr, nc)                                                 \
-  d->name = mj_arenaAllocByte(d, sizeof(type) * (nr) * (nc), _Alignof(type)); \
-  if (!d->name) {                                                             \
-    mj_warning(d, mjWARN_CNSTRFULL, d->narena);                               \
-    clearIsland(d, parena_old);                                               \
-    return 0;                                                                 \
+  // efc fields aliased directly to global buffers when nisland == 1
+#define IS_SINGLE_EFC_ALIAS(field)                                   \
+  (offsetof(mjData, field) == offsetof(mjData, map_iefc2efc)      || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_type)         || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_id)           || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_frictionloss) || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_D)            || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_R)            || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_aref)         || \
+   offsetof(mjData, field) == offsetof(mjData, iefc_force))
+
+#define X(type, name, nr, nc)                                                      \
+  if (!((single_efc && IS_SINGLE_EFC_ALIAS(name)) ||                               \
+        (all_dofs && offsetof(mjData, name) == offsetof(mjData, map_idof2dof)))) { \
+    d->name = mj_arenaAllocByte(d, sizeof(type) * (nr) * (nc), _Alignof(type));    \
+    if (!d->name) {                                                                \
+      mj_warning(d, mjWARN_CNSTRFULL, d->narena);                                  \
+      mj_clearEfc(d);                                                              \
+      return 0;                                                                    \
+    }                                                                              \
   }
 
   MJDATA_ARENA_POINTERS_ISLAND
 
 #undef X
+#undef IS_SINGLE_EFC_ALIAS
+
+  // single island: alias identity maps and efc arrays directly into global arena buffers
+  if (single_efc) {
+    d->map_iefc2efc      = d->map_efc2iefc;
+    d->iefc_type         = d->efc_type;
+    d->iefc_id           = d->efc_id;
+    d->iefc_frictionloss = d->efc_frictionloss;
+    d->iefc_D            = d->efc_D;
+    d->iefc_R            = d->efc_R;
+    d->iefc_aref         = d->efc_aref;
+    d->iefc_force        = d->efc_force;
+  }
+
+  // single island with all dofs: alias idof map directly to dof map
+  if (all_dofs) {
+    d->map_idof2dof      = d->map_dof2idof;
+  }
 
 #undef MJ_M
 #define MJ_M(n) n
@@ -82,7 +96,86 @@ static int arenaAllocIsland(const mjModel* m, mjData* d) {
 }
 
 
-//-------------------------- flood-fill and graph construction  ------------------------------------
+//-------------------------- union-find and flood-fill  --------------------------------------------
+
+// inline path-compressing root lookup
+static inline int dsuRoot(int* parent, int tree) {
+  int root = tree;
+  while (parent[root] != root) {
+    root = parent[root];
+  }
+
+  while (parent[tree] != tree) {
+    int next = parent[tree];
+    parent[tree] = root;
+    tree = next;
+  }
+
+  return root;
+}
+
+
+// find the canonical root of an active tree and compress its path
+int mj_dsuRoot(int* parent, int tree) {
+  return dsuRoot(parent, tree);
+}
+
+
+// inline activation and union of two incident trees; -1 denotes a static endpoint
+static inline void dsuMerge(int* parent, int tree1, int tree2) {
+  if (tree1 == -1 && tree2 == -1) {
+    mjERROR("self-incidence of the static tree");  // SHOULD NOT OCCUR
+    return;
+  }
+
+  if (tree1 == -1) tree1 = tree2;
+  if (tree2 == -1) tree2 = tree1;
+
+  if (parent[tree1] == -1) parent[tree1] = tree1;
+  if (parent[tree2] == -1) parent[tree2] = tree2;
+
+  if (parent[tree1] == parent[tree2]) return;
+
+  int root1 = dsuRoot(parent, tree1);
+  int root2 = dsuRoot(parent, tree2);
+  if (root1 < root2) {
+    parent[root2] = root1;
+  } else if (root2 < root1) {
+    parent[root1] = root2;
+  }
+}
+
+
+// activate and union two incident trees; -1 denotes a static endpoint
+void mj_dsuMerge(int* parent, int tree1, int tree2) {
+  dsuMerge(parent, tree1, tree2);
+}
+
+
+// assign deterministic island ids in ascending canonical-root order
+int mj_dsuAssign(int* island, int* parent, const int* tree_dofnum, int ntree, int* nidof) {
+  int nisland = 0;
+  *nidof = 0;
+  for (int tree=0; tree < ntree; tree++) {
+    if (parent[tree] == -1) {
+      island[tree] = -1;
+      continue;
+    }
+
+    if (parent[tree] == tree) {
+      island[tree] = nisland++;
+    } else {
+      // union always links the larger root to the smaller root. Since trees are visited in
+      // ascending order, this predecessor has already been compressed and assigned an island.
+      parent[tree] = parent[parent[tree]];
+      island[tree] = island[parent[tree]];
+    }
+    *nidof += tree_dofnum[tree];
+  }
+
+  return nisland;
+}
+
 
 // find disjoint subgraphs ("islands") given sparse symmetric adjacency matrix
 //   arguments:
@@ -230,28 +323,6 @@ static void treeIterInit(const mjModel* m, const mjData* d, int i, mjTreeIter* i
     iter->trees[0] = m->dof_treeid[m->jnt_dofadr[efc_id]];
   }
 
-  // contact
-  else if (efc_type == mjCNSTR_CONTACT_FRICTIONLESS ||
-           efc_type == mjCNSTR_CONTACT_PYRAMIDAL ||
-           efc_type == mjCNSTR_CONTACT_ELLIPTIC) {
-    int g1 = d->contact[efc_id].geom[0];
-    int g2 = d->contact[efc_id].geom[1];
-
-    // geom-geom contact
-    if (g1 >= 0 && g2 >= 0) {
-      iter->trees[0] = m->body_treeid[m->geom_bodyid[g1]];
-      iter->trees[1] = m->body_treeid[m->geom_bodyid[g2]];
-      if (iter->trees[0] < 0 && iter->trees[1] < 0) {
-        mjERROR("contact %d is between two static bodies", efc_id);  // SHOULD NOT OCCUR
-      }
-    }
-
-    // no shortcut for flex contacts: enable generic scan
-    else {
-      iter->jac_idx = 0;
-    }
-  }
-
   // connect or weld constraints
   else if (efc_type == mjCNSTR_EQUALITY &&
            (m->eq_type[efc_id] == mjEQ_CONNECT ||
@@ -280,66 +351,121 @@ static void treeIterInit(const mjModel* m, const mjData* d, int i, mjTreeIter* i
 }
 
 
-// add 0, 1 or 2 edges to uncompressed CSR adjacency matrix
-//   increment rownnz using tree_tree to de-dupe; return number of edges added
-static int addEdge(int* rownnz, int* colind, mjtByte* tree_tree, int ntree, int tree1, int tree2) {
-  if (tree1 == -1 && tree2 == -1) {
-    mjERROR("self-edge of the static tree");  // SHOULD NOT OCCUR
-    return 0;
-  }
-
-  // handle static trees (treat as self-edge)
-  if (tree1 == -1) tree1 = tree2;
-  if (tree2 == -1) tree2 = tree1;
-
-  // skip if edge already present
-  if (tree_tree[tree1*ntree + tree2]) {
-    return 0;
-  }
-
-  // add edge
-  tree_tree[tree1*ntree + tree2] = 1;
-  colind[tree1*ntree + rownnz[tree1]++] = tree2;  // uncompressed format, rowadr is known
-
-  // add flipped edge (off-diagonal)
-  if (tree1 != tree2) {
-    tree_tree[tree2*ntree + tree1] = 1;
-    colind[tree2*ntree + rownnz[tree2]++] = tree1;  // uncompressed format, rowadr is known
-    return 2;
-  }
-
-  return 1;
+// return whether repeated scalar rows of this constraint require separate tree scans
+static int isFlexEquality(const mjModel* m, int efc_type, int efc_id) {
+  return efc_type == mjCNSTR_EQUALITY &&
+         (m->eq_type[efc_id] == mjEQ_FLEX ||
+          m->eq_type[efc_id] == mjEQ_FLEXSTRAIN);
 }
 
 
-// find tree-tree edges (column indices), return total number of edges
-//   efc_tree: first nonegative tree index of each constraint
-static int findEdges(const mjModel* m, const mjData* d,
-                     int* rownnz, int* colind, mjtByte* tree_tree, int* efc_tree, int ntree) {
+// activate and union the trees of the bodies of a contact, return the first tree, -1 if none:
+// with flexes a contact can span many trees, and the values of its Jacobian rows can vanish
+// (e.g. contact point on a hinge axis), so the trees cannot be found by scanning the rows
+static int unionContactTrees(const mjModel* m, const mjData* d, int* parent,
+                             const mjContact* con) {
+  // geom-geom: trees of the two geom bodies
+  if (con->geom[0] >= 0 && con->geom[1] >= 0) {
+    int tree1 = m->body_treeid[m->geom_bodyid[con->geom[0]]];
+    int tree2 = m->body_treeid[m->geom_bodyid[con->geom[1]]];
+    if (tree1 < 0) {
+      tree1 = tree2;
+      tree2 = -1;
+    }
+    if (tree1 >= 0) {
+      if (tree2 < 0 || tree1 == tree2) {
+        // activate single dynamic tree
+        if (parent[tree1] == -1) parent[tree1] = tree1;
+      } else {
+        dsuMerge(parent, tree1, tree2);
+      }
+    }
+    return tree1;
+  }
+
+  // flex: get bodies of both sides
+  int body[2*mjMAXFLEXINTERPW];
+  int nb = mj_contactBodyWeight(m, d, con, 0, body, NULL);
+  nb += mj_contactBodyWeight(m, d, con, 1, body+nb, NULL);
+
+  // activate the first tree, union the others with it, skip static bodies
+  int tree1 = -1;
+  for (int j=0; j < nb; j++) {
+    int tree2 = m->body_treeid[body[j]];
+    if (tree2 < 0 || tree2 == tree1) {
+      continue;
+    }
+    if (tree1 < 0) {
+      tree1 = tree2;
+      if (parent[tree1] == -1) parent[tree1] = tree1;
+    } else {
+      dsuMerge(parent, tree1, tree2);
+    }
+  }
+
+  return tree1;
+}
+
+
+// union the awake trees of all dofs in tendon i's Jacobian: the static ten_J sparsity is
+// the coupling footprint of the tendon's metric term, whatever the number of path trees
+static void unionTendonTrees(const mjModel* m, const mjData* d, int* parent, int i) {
+  int start = m->ten_J_rowadr[i], end = start + m->ten_J_rownnz[i];
+  int tree1 = -1;
+  for (int j=start; j < end; j++) {
+    int tree2 = m->dof_treeid[m->ten_J_colind[j]];
+    if (!d->tree_awake[tree2]) {
+      continue;
+    }
+    if (tree1 < 0) {
+      tree1 = tree2;
+    } else if (tree1 != tree2) {
+      dsuMerge(parent, tree1, tree2);
+    }
+  }
+}
+
+
+// activate and union all trees with direct incidence in a constraint
+static const char* unionConstraintTrees(const mjModel* m, const mjData* d, int* restrict parent,
+                                        int* restrict efc_tree, int* err_i) {
   int nefc = d->nefc;
-  int nnz = 0;
+  const int* restrict efc_type_arr = d->efc_type;
+  const int* restrict efc_id_arr = d->efc_id;
+  const mjContact* restrict contact = d->contact;
   int efc_type = -1;
   int efc_id = -1;
 
-  // clear row nonzeros
-  mju_zeroInt(rownnz, ntree);
-
-  // iterate over constraints, compute tree-tree edges, assign efc_tree
+  // iterate over constraints and union incident trees
   for (int i=0; i < nefc; i++) {
-    // row i is still in the same constraint: skip it,
-    if (efc_type == d->efc_type[i] && efc_id == d->efc_id[i]) {
+    // row i is still in the same constraint: skip it
+    if (i > 0 && efc_type == efc_type_arr[i] && efc_id == efc_id_arr[i]) {
       // unless it is a flex equality, where the tree pattern changes per dof
-      if (!(efc_type == mjCNSTR_EQUALITY &&
-            (m->eq_type[efc_id] == mjEQ_FLEX ||
-             m->eq_type[efc_id] == mjEQ_FLEXVERT ||
-             m->eq_type[efc_id] == mjEQ_FLEXSTRAIN))) {
-        // copy tree assignment from previous constraint and continue
+      if (!isFlexEquality(m, efc_type, efc_id)) {
         efc_tree[i] = efc_tree[i-1];
         continue;
       }
     }
-    efc_type = d->efc_type[i];
-    efc_id = d->efc_id[i];
+    efc_type = efc_type_arr[i];
+    efc_id = efc_id_arr[i];
+
+    // contact: union the trees of its bodies and fill all contiguous rows of this contact
+    if (efc_type == mjCNSTR_CONTACT_FRICTIONLESS ||
+        efc_type == mjCNSTR_CONTACT_PYRAMIDAL ||
+        efc_type == mjCNSTR_CONTACT_ELLIPTIC) {
+      int tree = unionContactTrees(m, d, parent, contact + efc_id);
+      if (tree < 0) {
+        *err_i = efc_id;
+        return "contact %d is between two static bodies";
+      }
+      efc_tree[i] = tree;
+
+      // fill remaining contiguous rows of the same contact
+      while (i + 1 < nefc && efc_id_arr[i+1] == efc_id && efc_type_arr[i+1] == efc_type) {
+        efc_tree[++i] = tree;
+      }
+      continue;
+    }
 
     // initialize tree iterator
     mjTreeIter iter;
@@ -349,29 +475,168 @@ static int findEdges(const mjModel* m, const mjData* d,
     int tree1 = treeNext(m, d, i, &iter);
     if (tree1 != -2) {
       int tree2 = treeNext(m, d, i, &iter);
-
       // assign tree to constraint, one of (tree1, tree2) must be non-negative
       efc_tree[i] = tree1 >= 0 ? tree1 : tree2;
       if (efc_tree[i] < 0) {
-        mjERROR("constraint %d is between two static bodies", i);  // SHOULD NOT OCCUR
+        *err_i = i;
+        return "constraint %d is between two static bodies";
       }
 
-      // add one edge or continue to search for more edges
+      // activate a singleton or union all trees in a multi-tree constraint
       if (tree2 == -2) {
-        nnz += addEdge(rownnz, colind, tree_tree, ntree, tree1, -1);
+        if (parent[tree1] == -1) parent[tree1] = tree1;
       } else {
         while (tree2 != -2) {
-          nnz += addEdge(rownnz, colind, tree_tree, ntree, tree1, tree2);
+          dsuMerge(parent, tree1, tree2);
           tree1 = tree2;
           tree2 = treeNext(m, d, i, &iter);
         }
       }
     } else {
-      mjERROR("no tree found for constraint %d", i);  // SHOULD NOT OCCUR
+      *err_i = i;
+      return "no tree found for constraint %d";
     }
   }
 
-  return nnz;
+  // multi-tree metric couplings only merge distinct dynamic trees; nothing to union for <= 1 tree
+  if (m->ntree < 2) {
+    return NULL;
+  }
+
+  // flexes with metric terms couple all their vertices (nodes for interpolated flexes) without
+  // any constraint row representing the coupling: union the trees of every such flex
+  // (star around the first dynamic tree). This keeps the partition valid when the implicit
+  // effective metric (integrator=discrete) carries the coupling inside the constraint solve. Awake
+  // trees only: sleeping trees must stay out of islands (mj_sleep invariant, matching the
+  // constraint filter); waking a flex as a unit remains the wake machinery's job.
+  for (int f=0; f < m->nflex; f++) {
+    if (!mj_effFlexPossible(m, f)) {
+      continue;
+    }
+
+    int num, adr;
+    const int* bodyid;
+    if (m->flex_interp[f]) {
+      num = m->flex_nodenum[f];
+      adr = m->flex_nodeadr[f];
+      bodyid = m->flex_nodebodyid;
+    } else {
+      num = m->flex_vertnum[f];
+      adr = m->flex_vertadr[f];
+      bodyid = m->flex_vertbodyid;
+    }
+
+    int tree1 = -1;
+    for (int j=0; j < num; j++) {
+      int tree2 = m->body_treeid[bodyid[adr+j]];
+      if (tree2 < 0 || tree2 == tree1 || !d->tree_awake[tree2]) {
+        continue;
+      }
+      if (tree1 < 0) {
+        tree1 = tree2;
+      } else {
+        dsuMerge(parent, tree1, tree2);
+      }
+    }
+    if (mj_rodHasTwist(m, f)) {
+      int nedge = (int)m->flex_bending[m->flex_bendingadr[f]] + 1;
+      for (int e=0; e < nedge; e++) {
+        int jnt = mj_rodChainTwistJnt(m, f, e);
+        if (jnt < 0) {
+          continue;
+        }
+        int tree2 = m->body_treeid[m->jnt_bodyid[jnt]];
+        if (tree2 < 0 || tree2 == tree1 || !d->tree_awake[tree2]) {
+          continue;
+        }
+        if (tree1 < 0) {
+          tree1 = tree2;
+        } else {
+          dsuMerge(parent, tree1, tree2);
+        }
+      }
+    }
+  }
+
+  // passive flex contacts (exclude == 4) also carry metric terms without efc rows: union the
+  // awake trees of their bodies so two flexes (or a flex and a rigid body) coupled by passive
+  // contact share one island
+  if (m->nflex && mj_isMetric(m)) {
+    for (int i=0; i < d->ncon; i++) {
+      const mjContact* con = d->contact + i;
+      if (con->exclude != 4) {
+        continue;
+      }
+      int body[2*mjMAXFLEXINTERPW];
+      int nb = mj_contactBodyWeight(m, d, con, 0, body, NULL);
+      nb += mj_contactBodyWeight(m, d, con, 1, body+nb, NULL);
+
+      int tree1 = -1;
+      for (int j=0; j < nb; j++) {
+        int tree2 = m->body_treeid[body[j]];
+        if (tree2 < 0 || tree2 == tree1 || !d->tree_awake[tree2]) {
+          continue;
+        }
+        if (tree1 < 0) {
+          tree1 = tree2;
+        } else {
+          dsuMerge(parent, tree1, tree2);
+        }
+      }
+    }
+  }
+
+  // discrete metric: tendon stiffness/damping couples every tree in the tendon's path
+  // with no constraint row (mj_effTendonPossible); the coupling footprint is the static
+  // ten_J sparsity, covering tendons that span any number of trees. Awake trees only: the
+  // pre-existing sleep policy (mj_setConst) keeps metric-coupled trees awake. Under the
+  // dual solver these classes are excluded from the metric (mj_effCouplings): no
+  // couplings, no unions
+  if (mj_effCouplings(m)) {
+    for (int i=0; i < m->ntendon; i++) {
+      if (m->tendon_treenum[i] < 2 || !mj_effTendonPossible(m, i)) {
+        continue;
+      }
+      unionTendonTrees(m, d, parent, i);
+    }
+
+    // actuator gains couple every tree their transmission touches (mj_effActuatorPossible);
+    // static transmission targets, mirroring the sleep-policy sweep in mj_setConst
+    for (int i=0; i < m->nactuator; i++) {
+      if (!mj_effActuatorPossible(m, i)) {
+        continue;
+      }
+      int tree1 = -1, tree2 = -1;
+      int tid = m->actuator_trnid[2*i];
+      int tid2 = m->actuator_trnid[2*i + 1];
+      switch ((mjtTrn) m->actuator_trntype[i]) {
+      case mjTRN_TENDON:
+        unionTendonTrees(m, d, parent, tid);
+        break;
+      case mjTRN_SITE:
+      case mjTRN_SLIDERCRANK:
+        tree1 = m->body_treeid[m->site_bodyid[tid]];
+        if (tid2 >= 0) {
+          tree2 = m->body_treeid[m->site_bodyid[tid2]];
+        }
+        break;
+      case mjTRN_SO3:
+        if (tid2 >= 0) {
+          tree1 = m->body_treeid[m->site_bodyid[tid]];
+          tree2 = m->body_treeid[m->site_bodyid[tid2]];
+        }
+        break;
+      default:
+        break;  // joint, jointinparent, body: single tree, no edge
+      }
+      if (tree1 >= 0 && tree2 >= 0 && tree1 != tree2 &&
+          d->tree_awake[tree1] && d->tree_awake[tree2]) {
+        dsuMerge(parent, tree1, tree2);
+      }
+    }
+  }
+
+  return NULL;
 }
 
 
@@ -382,37 +647,28 @@ static int findEdges(const mjModel* m, const mjData* d,
 void mj_island(const mjModel* m, mjData* d) {
   int nv = m->nv, nefc = d->nefc, ntree = m->ntree;
 
-  // no constraints or islands disabled: quick return
-  if (mjDISABLED(mjDSBL_ISLAND) || !nefc) {
+  // no constraints (and no sleeping metric-coupled flexes) or islands disabled: quick return
+  if (mjDISABLED(mjDSBL_ISLAND) ||
+      (!nefc && !(mjENABLED(mjENBL_SLEEP) && mj_isMetric(m) && mj_effFlexAny(m)))) {
     d->nisland = d->nidof = 0;
     return;
   }
 
   mj_markStack(d);
 
-  // dense tree-tree adjacency matrix
-  int ntree2 = ntree * ntree;
-  mjtByte* tree_tree = mjSTACKALLOC(d, ntree2, mjtByte);
-  memset(tree_tree, 0, ntree2);
-
-  // CSR representation of tree-tree adjacency matrix (uncompressed)
-  int* colind = mjSTACKALLOC(d, ntree2, int);
-  int* rownnz = mjSTACKALLOC(d, ntree, int);
-  int* rowadr = mjSTACKALLOC(d, ntree, int);
-  for (int r=0; r < ntree; r++) {
-    rowadr[r] = r * ntree;
-  }
-
-  // first non-negative tree index of each constraint, used later for computing efc_island
+  // union direct tree incidence and assign deterministic components
   int* efc_tree = mjSTACKALLOC(d, nefc, int);
-
-  // compute tree-tree adjacency matrix: fill rownnz and colind
-  int nnz = findEdges(m, d, rownnz, colind, tree_tree, efc_tree, ntree);
-
-  // discover islands
+  int* parent = mjSTACKALLOC(d, ntree, int);
+  mju_fillInt(parent, -1, ntree);
+  int err_i = -1;
+  const char* err_msg = unionConstraintTrees(m, d, parent, efc_tree, &err_i);
+  if (err_msg) {
+    mj_freeStack(d);
+    mjERROR(err_msg, err_i);
+  }
   int* tree_island = mjSTACKALLOC(d, ntree, int);
-  int* stack = mjSTACKALLOC(d, nnz, int);
-  d->nisland = mj_floodFill(tree_island, ntree, rownnz, rowadr, colind, stack);
+  int nidof;
+  d->nisland = mj_dsuAssign(tree_island, parent, m->tree_dofnum, ntree, &nidof);
 
   // no islands found: quick return
   if (!d->nisland) {
@@ -421,13 +677,6 @@ void mj_island(const mjModel* m, mjData* d) {
     return;
   }
 
-  // count nidof: total number of dofs in islands
-  int nidof = 0;
-  for (int i=0; i < ntree; i++) {
-    if (tree_island[i] >= 0) {
-      nidof += m->tree_dofnum[i];
-    }
-  }
   d->nidof = nidof;
 
   // allocate island arrays on arena
@@ -440,141 +689,200 @@ void mj_island(const mjModel* m, mjData* d) {
   int nisland = d->nisland;
 
 
-  // ------------------------------------- trees ---------------------------------------------------
+  // ------------------------------------- trees & degrees of freedom ------------------------------
 
-  // copy tree_island from stack to arena
-  mju_copyInt(d->tree_island, tree_island, ntree);
+  // single island containing all dofs: all maps are identity
+  if (nisland == 1 && nidof == nv) {
+    // trees
+    mju_zeroInt(d->tree_island, ntree);
+    d->island_ntree[0] = ntree;
+    d->island_itreeadr[0] = 0;
+    int* restrict map_itree2tree = d->map_itree2tree;
+    for (int i=0; i < ntree; i++) {
+      map_itree2tree[i] = i;
+    }
 
-  // compute island_ntree, number of trees per island
-  mju_zeroInt(d->island_ntree, nisland);
-  for (int i=0; i < ntree; i++) {
-    int island = tree_island[i];
-    if (island >= 0) {
-      d->island_ntree[island]++;
+    // degrees of freedom
+    mju_zeroInt(d->dof_island, nv);
+    d->island_nv[0] = nv;
+    d->island_idofadr[0] = 0;
+    d->island_dofadr[0] = 0;
+    int* restrict map_dof2idof = d->map_dof2idof;
+    for (int i=0; i < nv; i++) {
+      map_dof2idof[i] = i;
     }
   }
 
-  // compute island_itreeadr (cumsum of island_ntree)
-  d->island_itreeadr[0] = 0;
-  for (int i=1; i < nisland; i++) {
-    d->island_itreeadr[i] = d->island_itreeadr[i-1] + d->island_ntree[i-1];
-  }
-  int last_tree = d->island_itreeadr[nisland-1] + d->island_ntree[nisland-1];
+  // multiple islands or unconstrained dofs
+  else {
+    // copy tree_island from stack to arena
+    mju_copyInt(d->tree_island, tree_island, ntree);
 
-  // compute map_itree2tree
-  int* island_ntree2 = mjSTACKALLOC(d, nisland + 1, int);  // last elem counts unconstrained trees
-  mju_zeroInt(island_ntree2, nisland + 1);
-  for (int i=0; i < ntree; i++) {
-    int island = tree_island[i];
-    if (island >= 0) {
-      d->map_itree2tree[d->island_itreeadr[island] + island_ntree2[island]++] = i;
-    } else {
-      d->map_itree2tree[last_tree + island_ntree2[nisland]++] = i;
-    }
-  }
-
-  // SHOULD NOT OCCUR
-  if (!mju_compare(island_ntree2, d->island_ntree, nisland)) mjERROR("island_ntree miscount");
-  if (last_tree + island_ntree2[nisland] != ntree) mjERROR("miscount of unconstrained trees");
-
-
-  // ------------------------------------- degrees of freedom --------------------------------------
-
-  // compute dof_island, island_nv
-  mju_zeroInt(d->island_nv, nisland);
-  for (int i=0; i < nv; i++) {
-    // assign DOFs to islands
-    int island = tree_island[m->dof_treeid[i]];  // -1 if unconstrained
-    d->dof_island[i] = island;
-
-    // increment island_nv
-    if (island >= 0) {
-      d->island_nv[island]++;
-    }
-  }
-
-  // compute island_idofadr (cumsum of island_nv)
-  d->island_idofadr[0] = 0;
-  for (int i=1; i < nisland; i++) {
-    d->island_idofadr[i] = d->island_idofadr[i-1] + d->island_nv[i-1];
-  }
-
-  // compute dof <-> idof maps
-  int* island_nv2 = mjSTACKALLOC(d, nisland + 1, int);  // last element counts unconstrained DOFs
-  mju_zeroInt(island_nv2, nisland + 1);
-  for (int dof=0; dof < nv; dof++) {
-    int island = d->dof_island[dof];
-    int idof;
-    if (island >= 0) {
-      // constrained dof
-      idof = d->island_idofadr[island] + island_nv2[island]++;
-    } else {
-      // unconstrained dof
-      idof = nidof + island_nv2[nisland]++;
+    // compute island_ntree and island_nv (number of trees and DOFs per island)
+    int* restrict island_ntree = d->island_ntree;
+    int* restrict island_nv = d->island_nv;
+    const int* restrict tree_dofadr = m->tree_dofadr;
+    const int* restrict tree_dofnum = m->tree_dofnum;
+    mju_zeroInt(island_ntree, nisland);
+    mju_zeroInt(island_nv, nisland);
+    for (int i=0; i < ntree; i++) {
+      int island = tree_island[i];
+      if (island >= 0) {
+        island_ntree[island]++;
+        island_nv[island] += tree_dofnum[i];
+      }
     }
 
-    d->map_dof2idof[dof] = idof;
-    d->map_idof2dof[idof] = dof;  // only the first nidof elements of map_idof2dof are in some island
-  }
+    // compute island_itreeadr and island_idofadr (cumsum of island_ntree and island_nv)
+    int* restrict island_itreeadr = d->island_itreeadr;
+    int* restrict island_idofadr = d->island_idofadr;
+    island_itreeadr[0] = 0;
+    island_idofadr[0] = 0;
+    for (int i=1; i < nisland; i++) {
+      island_itreeadr[i] = island_itreeadr[i-1] + island_ntree[i-1];
+      island_idofadr[i] = island_idofadr[i-1] + island_nv[i-1];
+    }
+    int last_tree = island_itreeadr[nisland-1] + island_ntree[nisland-1];
 
-  // SHOULD NOT OCCUR
-  if (!mju_compare(island_nv2, d->island_nv, nisland)) mjERROR("island_nv miscount");
-  if (nidof + island_nv2[nisland] != nv) mjERROR("miscount of unconstrained dofs");
+    // compute map_itree2tree, dof_island, and dof <-> idof maps in tree blocks
+    int* restrict tree_cursor = mjSTACKALLOC(d, nisland+1, int);  // last elem: unconstrained trees
+    int* restrict dof_cursor = mjSTACKALLOC(d, nisland+1, int);   // last elem: unconstrained DOFs
+    mju_copyInt(tree_cursor, island_itreeadr, nisland);
+    tree_cursor[nisland] = last_tree;
+    mju_copyInt(dof_cursor, island_idofadr, nisland);
+    dof_cursor[nisland] = nidof;
 
-  // compute island_dofadr (used for visualization)
-  for (int i=0; i < nisland; i++) {
-    d->island_dofadr[i] = d->map_idof2dof[d->island_idofadr[i]];
+    int* restrict map_itree2tree = d->map_itree2tree;
+    int* restrict dof_island = d->dof_island;
+    int* restrict map_dof2idof = d->map_dof2idof;
+    int* restrict map_idof2dof = d->map_idof2dof;
+    for (int t=0; t < ntree; t++) {
+      // append tree to its island (or unconstrained tail)
+      int island = tree_island[t];
+      int slot = island >= 0 ? island : nisland;
+      map_itree2tree[tree_cursor[slot]++] = t;
+
+      // assign tree dofs to island and populate dof <-> idof maps
+      int adr = tree_dofadr[t];
+      int num = tree_dofnum[t];
+      int idof0 = dof_cursor[slot];
+      dof_cursor[slot] = idof0 + num;
+      for (int k=0; k < num; k++) {
+        dof_island[adr+k] = island;
+        map_dof2idof[adr+k] = idof0 + k;
+        map_idof2dof[idof0+k] = adr + k;  // only the first nidof elements are in some island
+      }
+    }
+
+    // verify unconstrained counts
+    if (tree_cursor[nisland] != ntree) {
+      mjERROR("miscount of unconstrained trees");  // SHOULD NOT OCCUR
+    }
+    if (dof_cursor[nisland] != nv) {
+      mjERROR("miscount of unconstrained dofs");  // SHOULD NOT OCCUR
+    }
+
+    // compute island_dofadr (used for visualization)
+    for (int i=0; i < nisland; i++) {
+      d->island_dofadr[i] = map_idof2dof[island_idofadr[i]];
+    }
   }
 
 
   // ------------------------------------- constraints ---------------------------------------------
 
-  // compute efc_island, island_{ne,nf,nefc}
-  mju_zeroInt(d->island_ne, nisland);
-  mju_zeroInt(d->island_nf, nisland);
-  mju_zeroInt(d->island_nefc, nisland);
-  for (int i=0; i < nefc; i++) {
-    int island = tree_island[efc_tree[i]];
-    d->efc_island[i] = island;
-    d->island_nefc[island]++;
-    switch (d->efc_type[i]) {
-      case mjCNSTR_EQUALITY:
-        d->island_ne[island]++;
-        break;
-      case mjCNSTR_FRICTION_DOF:
-      case mjCNSTR_FRICTION_TENDON:
-        d->island_nf[island]++;
-        break;
-      default:
-        break;
+  // single island: all constraints are in island 0, maps are identity, iefc_* aliased to efc_*
+  if (nisland == 1) {
+    mju_zeroInt(d->efc_island, nefc);
+    d->island_ne[0] = d->ne;
+    d->island_nf[0] = d->nf;
+    d->island_nefc[0] = nefc;
+    d->island_iefcadr[0] = 0;
+
+    // identity constraint map
+    int* restrict map_efc2iefc = d->map_efc2iefc;
+    for (int c=0; c < nefc; c++) {
+      map_efc2iefc[c] = c;
     }
   }
 
-  // compute island_iefcadr (cumsum of island_nefc)
-  d->island_iefcadr[0] = 0;
-  for (int i=1; i < nisland; i++) {
-    d->island_iefcadr[i] = d->island_iefcadr[i-1] + d->island_nefc[i-1];
+  // multiple islands
+  else {
+    // compute efc_island, island_{ne,nf,nefc}
+    int ne = d->ne, nf = d->nf;
+    int* restrict efc_island = d->efc_island;
+    int* restrict island_ne = d->island_ne;
+    int* restrict island_nf = d->island_nf;
+    int* restrict island_nefc = d->island_nefc;
+    mju_zeroInt(island_ne, nisland);
+    mju_zeroInt(island_nf, nisland);
+    mju_zeroInt(island_nefc, nisland);
+
+    // equality constraints: island_ne and island_nefc
+    for (int i=0; i < ne; i++) {
+      int island = tree_island[efc_tree[i]];
+      efc_island[i] = island;
+      island_ne[island]++;
+      island_nefc[island]++;
+    }
+
+    // friction constraints: island_nf and island_nefc
+    for (int i=ne; i < ne+nf; i++) {
+      int island = tree_island[efc_tree[i]];
+      efc_island[i] = island;
+      island_nf[island]++;
+      island_nefc[island]++;
+    }
+
+    // remaining constraints (limits and contacts): island_nefc
+    for (int i=ne+nf; i < nefc; i++) {
+      int island = tree_island[efc_tree[i]];
+      efc_island[i] = island;
+      island_nefc[island]++;
+    }
+
+    // compute island_iefcadr (cumsum of island_nefc)
+    int* restrict island_iefcadr = d->island_iefcadr;
+    island_iefcadr[0] = 0;
+    for (int i=1; i < nisland; i++) {
+      island_iefcadr[i] = island_iefcadr[i-1] + island_nefc[i-1];
+    }
+
+    // compute efc <-> iefc maps
+    int* restrict efc_cursor = mjSTACKALLOC(d, nisland, int);
+    mju_copyInt(efc_cursor, island_iefcadr, nisland);
+    int* restrict map_efc2iefc = d->map_efc2iefc;
+    int* restrict map_iefc2efc = d->map_iefc2efc;
+    for (int c=0; c < nefc; c++) {
+      int ic = efc_cursor[efc_island[c]]++;
+      map_efc2iefc[c] = ic;
+      map_iefc2efc[ic] = c;
+    }
+
+    // gather efc arrays into island order (sequential writes)
+    int* restrict iefc_type = d->iefc_type;
+    int* restrict iefc_id = d->iefc_id;
+    const int* restrict efc_type = d->efc_type;
+    const int* restrict efc_id = d->efc_id;
+    for (int ic=0; ic < nefc; ic++) {
+      int c = map_iefc2efc[ic];
+      iefc_type[ic] = efc_type[c];
+      iefc_id[ic] = efc_id[c];
+    }
+
+    // gather frictionloss (or zero if no friction constraints)
+    if (nf) {
+      mju_gather(d->iefc_frictionloss, d->efc_frictionloss, map_iefc2efc, nefc);
+    } else {
+      mju_zero(d->iefc_frictionloss, nefc);
+    }
+
+    // gather D and R (metric integrators compute and refresh them in mj_regularizeConstraint)
+    if (!mj_isMetric(m)) {
+      mju_gather(d->iefc_D, d->efc_D, map_iefc2efc, nefc);
+      mju_gather(d->iefc_R, d->efc_R, map_iefc2efc, nefc);
+    }
   }
-
-  // compute efc <-> iefc maps
-  int* island_nefc2 = island_nv2;  // reuse island_nv2
-  mju_zeroInt(island_nefc2, nisland);
-  for (int c=0; c < nefc; c++) {
-    int island = d->efc_island[c];
-    int ic = d->island_iefcadr[island] + island_nefc2[island]++;
-    d->map_efc2iefc[c] = ic;
-    d->map_iefc2efc[ic] = c;
-  }
-
-  // SHOULD NOT OCCUR
-  if (!mju_compare(island_nefc2, d->island_nefc, nisland)) mjERROR("island_nefc miscount");
-
-  // copy position-dependent efc vectors required by solver
-  mju_gatherInt(d->iefc_type, d->efc_type, d->map_iefc2efc, nefc);
-  mju_gatherInt(d->iefc_id, d->efc_id, d->map_iefc2efc, nefc);
-  mju_gather(d->iefc_frictionloss, d->efc_frictionloss, d->map_iefc2efc, nefc);
-  mju_gather(d->iefc_D, d->efc_D, d->map_iefc2efc, nefc);
-  mju_gather(d->iefc_R, d->efc_R, d->map_iefc2efc, nefc);
 
   mj_freeStack(d);
 }

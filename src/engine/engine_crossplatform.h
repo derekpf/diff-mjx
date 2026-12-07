@@ -64,6 +64,27 @@
   #define mjUNLIKELY(x) (x)
 #endif
 
+// Force-inline and no-inline function specifiers.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define mjALWAYS_INLINE __forceinline
+  #define mjNOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+  #define mjALWAYS_INLINE inline __attribute__((always_inline))
+  #define mjNOINLINE __attribute__((noinline))
+#else
+  #define mjALWAYS_INLINE inline
+  #define mjNOINLINE
+#endif
+
+// Thread-local storage.
+#if !defined(mjTHREADLOCAL)
+  #ifdef _MSC_VER
+    #define mjTHREADLOCAL __declspec(thread)
+  #else
+    #define mjTHREADLOCAL _Thread_local
+  #endif
+#endif
+
 // Define ADDRESS_SANITIZER if implied by other macros.
 #if !defined(ADDRESS_SANITIZER)
   #if defined(__SANITIZE_ADDRESS__)
@@ -73,6 +94,25 @@
       #define ADDRESS_SANITIZER
     #endif
   #endif
+#endif
+
+#if defined(ADDRESS_SANITIZER) && !defined(_MSC_VER)
+  #define mjUSEASAN
+#endif
+
+// Function attribute to disable CFI and KCFI checks.
+#if defined(__clang__) && defined(__has_attribute)
+  #if __has_attribute(no_sanitize)
+    #if !defined(__apple_build_version__) && __clang_major__ >= 16
+      #define mjNO_SANITIZE_CFI __attribute__((no_sanitize("cfi", "kcfi")))
+    #else
+      #define mjNO_SANITIZE_CFI __attribute__((no_sanitize("cfi")))
+    #endif
+  #else
+    #define mjNO_SANITIZE_CFI
+  #endif
+#else
+  #define mjNO_SANITIZE_CFI
 #endif
 
 // Atomics helper for size_t.
@@ -85,11 +125,25 @@
       __atomic_fetch_add(ptr, val, __ATOMIC_RELAXED)
 #endif
 
+// Atomics helpers for mjtBool (1-byte _Bool) with acquire/release semantics.
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define mj_atomic_load_bool(ptr) \
+      (mjtBool) _InterlockedCompareExchange8((volatile char*)(ptr), 0, 0)
+  #define mj_atomic_store_bool(ptr, val) \
+      (void)_InterlockedExchange8((volatile char*)(ptr), (char)(val))
+  #define mj_atomic_exchange_bool(ptr, val) \
+      (mjtBool) _InterlockedExchange8((volatile char*)(ptr), (char)(val))
+#else
+  #define mj_atomic_load_bool(ptr) __atomic_load_n(ptr, __ATOMIC_ACQUIRE)
+  #define mj_atomic_store_bool(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_RELEASE)
+  #define mj_atomic_exchange_bool(ptr, val) __atomic_exchange_n(ptr, val, __ATOMIC_ACQ_REL)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#ifdef ADDRESS_SANITIZER
+#ifdef mjUSEASAN
 int mj__comparePcFuncName(void* pc1, void* pc2);
 const char* mj__getPcDebugInfo(void* pc);
 #endif

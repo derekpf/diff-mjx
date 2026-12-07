@@ -24,8 +24,8 @@
 #include "engine/engine_collision_driver.h"
 #include "engine/engine_collision_gjk.h"
 #include "engine/engine_collision_primitive.h"
-#include "engine/engine_core_util.h"
 #include "engine/engine_crossplatform.h"
+#include "engine/engine_inline.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_util_blas.h"
@@ -34,17 +34,10 @@
 #include "engine/engine_util_sparse.h"
 #include "engine/engine_util_spatial.h"
 
-#ifdef mjUSEPLATFORMSIMD
-  #if defined(__AVX__) && !defined(mjUSESINGLE)
-    #define mjUSEAVX
-    #include "immintrin.h"
-  #endif
-#endif
-
 //-------------------------- Constants -------------------------------------------------------------
 
- #define mjVERSION 3010001
-#define mjVERSIONSTRING "3.10.1"
+ #define mjVERSION 4001000
+#define mjVERSIONSTRING "4.1.0"
 
 // names of disable flags
 const char* mjDISABLESTRING[mjNDISABLE] = {
@@ -78,7 +71,9 @@ const char* mjENABLESTRING[mjNENABLE] = {
   "Fwdinv",
   "InvDiscrete",
   "Sleep",
-  "DiagExact"
+  "DiagExact",
+  "IPC",
+  "Speculative"
 };
 
 
@@ -118,7 +113,9 @@ const int mjCONDATA_SIZE[mjNCONDATA] = {
   1,  // mjCONDATA_DIST
   3,  // mjCONDATA_POS
   3,  // mjCONDATA_NORMAL
-  3   // mjCONDATA_TANGENT
+  3,  // mjCONDATA_TANGENT
+  3,  // mjCONDATA_LINVEL
+  3   // mjCONDATA_ANGVEL
 };
 
 
@@ -151,6 +148,7 @@ static inline int mj_stateElemSize(const mjModel* m, mjtState sig) {
   case mjSTATE_MOCAP_QUAT:    return 4*m->nmocap;
   case mjSTATE_USERDATA:      return m->nuserdata;
   case mjSTATE_PLUGIN:        return m->npluginstate;
+  case mjSTATE_PLASTIC:       return m->nplastic;
   default:
     mjERROR("invalid state element %u", sig);
     return 0;
@@ -174,6 +172,7 @@ static inline mjtNum* mj_stateElemPtr(const mjModel* m, mjData* d, mjtState sig)
   case mjSTATE_MOCAP_QUAT:    return d->mocap_quat;
   case mjSTATE_USERDATA:      return d->userdata;
   case mjSTATE_PLUGIN:        return d->plugin_state;
+  case mjSTATE_PLASTIC:       return d->plastic;
   default:
     mjERROR("invalid state element %u", sig);
     return NULL;
@@ -309,6 +308,13 @@ void mj_setState(const mjModel* m, mjData* d, const mjtNum* state, int sig) {
         mjtNum* ptr = mj_stateElemPtr(m, d, element);
         mju_copy(ptr, state + adr, size);
         adr += size;
+        if (element == mjSTATE_PLASTIC && d->flex_hessian_valid) {
+          for (int f=0; f < m->nflex; f++) {
+            if (m->flex_plasticadr[f] >= 0) {
+              d->flex_hessian_valid[f] = 0;
+            }
+          }
+        }
       }
     }
   }
@@ -345,6 +351,13 @@ void mj_copyState(const mjModel* m, const mjData* src, mjData* dst, int sig) {
         mjtNum* dst_ptr = mj_stateElemPtr(m, dst, element);
         const mjtNum* src_ptr = mj_stateElemConstPtr(m, src, element);
         mju_copy(dst_ptr, src_ptr, size);
+        if (element == mjSTATE_PLASTIC && dst->flex_hessian_valid) {
+          for (int f=0; f < m->nflex; f++) {
+            if (m->flex_plasticadr[f] >= 0) {
+              dst->flex_hessian_valid[f] = 0;
+            }
+          }
+        }
       }
     }
   }
@@ -369,6 +382,7 @@ void mj_setKeyframe(mjModel* m, const mjData* d, int k) {
   mju_copy(m->key_mpos + k*3*m->nmocap, d->mocap_pos, 3*m->nmocap);
   mju_copy(m->key_mquat + k*4*m->nmocap, d->mocap_quat, 4*m->nmocap);
   mju_copy(m->key_ctrl + k*m->nu, d->ctrl, m->nu);
+  mju_copy(m->key_plastic + k*m->nplastic, d->plastic, m->nplastic);
 }
 
 
@@ -438,58 +452,37 @@ void mj_addM(const mjModel* m, mjData* d, mjtNum* dst,
 void mj_applyFT(const mjModel* m, mjData* d,
                 const mjtNum force[3], const mjtNum torque[3],
                 const mjtNum point[3], int body, mjtNum* qfrc_target) {
-  int nv = m->nv;
-
-  // allocate local variables
-  mj_markStack(d);
-  mjtNum* jacp = force ? mjSTACKALLOC(d, 3*nv, mjtNum) : NULL;
-  mjtNum* jacr = torque ? mjSTACKALLOC(d, 3*nv, mjtNum) : NULL;
-  mjtNum* qforce = mjSTACKALLOC(d, nv, mjtNum);
-
   // make sure body is in range
   if (body < 0 || body >= m->nbody) {
     mjERROR("invalid body %d", body);
+    return;
   }
 
-  // sparse case
-  if (mj_isSparse(m)) {
-    // construct chain and sparse Jacobians
-    int* chain = mjSTACKALLOC(d, nv, int);
-    int NV = mj_bodyChain(m, body, chain);
-    mj_jacSparse(m, d, jacp, jacr, point, body, NV, chain, /*flg_skipcommon=*/0);
+  // body_weldid is the nearest ancestor with DOFs (or world/mocap), so
+  // body_dofnum[b] == 0 means there are no ancestor DOFs
+  int b = m->body_weldid[body];
+  if (!m->nv || (!force && !torque) || m->body_dofnum[b] == 0) {
+    return;
+  }
 
-    // compute J'*f and accumulate
+  mjtNum offset[3];
+  if (force) {
+    mji_sub3(offset, point, d->subtree_com + 3*m->body_rootid[body]);
+  }
+
+  // backward pass over ancestor DOFs (matches mj_jac + mju_mulMatTVec)
+  for (int da=m->body_dofadr[b]+m->body_dofnum[b]-1; da >= 0; da=m->dof_parentid[da]) {
+    const mjtNum* cdof = d->cdof + 6*da;
     if (force) {
-      mju_mulMatTVec(qforce, jacp, force, 3, NV);
-      for (int i=0; i < NV; i++) {
-        qfrc_target[chain[i]] += qforce[i];
-      }
+      mjtNum jacp[3];
+      mji_cross(jacp, cdof, offset);
+      mji_addTo3(jacp, cdof+3);
+      qfrc_target[da] += mju_dot3(jacp, force);
     }
     if (torque) {
-      mju_mulMatTVec(qforce, jacr, torque, 3, NV);
-      for (int i=0; i < NV; i++) {
-        qfrc_target[chain[i]] += qforce[i];
-      }
+      qfrc_target[da] += mju_dot3(cdof, torque);
     }
   }
-
-  // dense case
-  else {
-    // compute Jacobians
-    mj_jac(m, d, jacp, jacr, point, body);
-
-    // compute J'*f and accumulate
-    if (force) {
-      mju_mulMatTVec(qforce, jacp, force, 3, nv);
-      mju_addTo(qfrc_target, qforce, nv);
-    }
-    if (torque) {
-      mju_mulMatTVec(qforce, jacr, torque, 3, nv);
-      mju_addTo(qfrc_target, qforce, nv);
-    }
-  }
-
-  mj_freeStack(d);
 }
 
 
@@ -525,9 +518,11 @@ static mjtNum mj_geomDistanceCCD(const mjModel* m, mjData* d, int g1, int g2,
   // set config
   config.max_iterations = m->opt.ccd_iterations;
   config.tolerance = m->opt.ccd_tolerance;
+  config.npolygonmax = 0;
+  config.nmeshdegmax = 0;
   config.max_contacts = 1;        // want contacts
   config.dist_cutoff = distmax;   // want geom distances
-  config.buffer = mj_stackAllocByte(d, mjc_ccdSize(config.max_iterations), sizeof(mjtNum));
+  config.buffer = mj_stackAllocByte(d, mjc_ccdSize(0, 0, config.max_iterations), sizeof(mjtNum));
 
   mjCCDObj obj1, obj2;
   mjc_initCCDObj(&obj1, m, d, g1, 0);
@@ -582,7 +577,7 @@ mjtNum mj_geomDistance(const mjModel* m, mjData* d, int geom1, int geom2, mjtNum
   int smallest = -1;
   for (int i=0; i < num; i++) {
     mjtNum dist_i = con[i].dist;
-    if (dist_i < dist) {
+    if (dist_i < dist || (dist_i == dist && smallest < 0)) {
       dist = dist_i;
       smallest = i;
     }
@@ -596,6 +591,59 @@ mjtNum mj_geomDistance(const mjModel* m, mjData* d, int geom1, int geom2, mjtNum
   }
 
   return dist;
+}
+
+
+// return 1 if point is inside a site (convex hull for meshes), 0 otherwise
+int mj_insideSite(const mjModel* m, const mjData* d, int siteid, const mjtNum point[3]) {
+  int type = m->site_type[siteid];
+  const mjtNum* pos = d->site_xpos + 3*siteid;
+  const mjtNum* mat = d->site_xmat + 9*siteid;
+  const mjtNum* size = m->site_size + 3*siteid;
+
+  if (type == mjGEOM_MESH) {
+    int meshid = m->site_dataid[siteid];
+    if (meshid < 0) {
+      return 0;
+    }
+    int pn = m->mesh_polynum[meshid];
+    if (pn <= 0) {
+      return 0;
+    }
+
+    // rotate into local frame
+    mjtNum vec[3], plocal[3], meshmat[9];
+    mju_sub3(vec, point, pos);
+    mju_mulMatTVec3(plocal, mat, vec);
+
+    // transform from authored site frame to canonical mesh frame
+    mju_sub3(vec, plocal, m->mesh_pos+3*meshid);
+    mju_quat2Mat(meshmat, m->mesh_quat+4*meshid);
+    mju_mulMatTVec3(plocal, meshmat, vec);
+
+    // check bounding box
+    if (mju_abs(plocal[0]) > size[0] ||
+        mju_abs(plocal[1]) > size[1] ||
+        mju_abs(plocal[2]) > size[2]) {
+      return 0;
+    }
+
+    // check convex hull polygon face planes
+    const float* vbase = m->mesh_vert + 3*m->mesh_vertadr[meshid];
+    int polyadr = m->mesh_polyadr[meshid];
+    for (int p=0; p < pn; p++) {
+      const mjtNum* pnl = m->mesh_polynormal + 3*(polyadr + p);
+      const float* v0 = vbase + 3*m->mesh_polyvert[m->mesh_polyvertadr[polyadr + p]];
+      mjtNum c = pnl[0]*v0[0] + pnl[1]*v0[1] + pnl[2]*v0[2];
+      mjtNum dd = pnl[0]*plocal[0] + pnl[1]*plocal[1] + pnl[2]*plocal[2] - c;
+      if (dd > 0) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+
+  return mju_insidePrimitive(pos, mat, size, (mjtGeom)type, point);
 }
 
 
@@ -733,7 +781,7 @@ mjtNum mj_nextActivation(const mjModel* m, const mjData* d,
       mjtNum F_S = biasprm[4];    // static friction
       mjtNum v_S = biasprm[5];    // Stribeck velocity
       mjtNum sigma0 = dynprm[5];  // bristle stiffness
-      mjtNum velocity = d->actuator_velocity[actuator_id];
+      mjtNum velocity = d->actuator_velocity[m->actuator_outadr[actuator_id]];
       mjtNum g = mj_lugreStribeck(velocity, F_C, F_S, v_S);
 
       // ZOH exact ZOH integration: z(h) = exp(ah)*z(0) + ((exp(ah)-1)/a)*v
@@ -853,6 +901,7 @@ void mju_camIntrinsics(const mjModel* m, int camid,
 
   switch (projection) {
   case mjPROJ_PERSPECTIVE:
+  case mjPROJ_FISHEYE:
     if (sensorsize[0] && sensorsize[1]) {
       // intrinsic-based perspective camera
       *fx = intrinsic[0] / sensorsize[0] * width;
@@ -881,28 +930,28 @@ void mju_camIntrinsics(const mjModel* m, int camid,
 
 
 // read delayed ctrl value for actuator at given time
-mjtNum mj_readCtrl(const mjModel* m, const mjData* d, int id, mjtNum time, int interp) {
+const mjtNum* mj_readCtrl(const mjModel* m, const mjData* d, int id, mjtNum time,
+                          mjtNum* result, int interp) {
   // validate actuator id
-  if (id < 0 || id >= m->nu) {
+  if (id < 0 || id >= m->nactuator) {
     mjERROR("invalid actuator id %d", id);
-    return 0;
+    return NULL;
   }
 
   // no delay: return current ctrl value
   int nsample = m->actuator_history[2*id];
   if (nsample == 0) {
-    return d->ctrl[id];
+    return d->ctrl + m->actuator_ctrladr[id];
   }
 
   // resolve interpolation order: use model's interp if argument is -1
   if (interp < 0) interp = m->actuator_history[2*id+1];
 
   // get buffer pointer and read from history buffer
+  int dim = m->actuator_ctrlnum[id];
   mjtNum delay = m->actuator_delay[id];
   const mjtNum* buf = d->history + m->actuator_historyadr[id];
-  mjtNum res;
-  const mjtNum* ptr = mju_historyRead(buf, nsample, /*dim=*/1, &res, time - delay, interp);
-  return ptr ? *ptr : res;
+  return mju_historyRead(buf, nsample, dim, result, time - delay, interp);
 }
 
 
@@ -936,7 +985,7 @@ const mjtNum* mj_readSensor(const mjModel* m, const mjData* d, int id, mjtNum ti
 void mj_initCtrlHistory(const mjModel* m, mjData* d, int id,
                         const mjtNum* times, const mjtNum* values) {
   // validate actuator id
-  if (id < 0 || id >= m->nu) {
+  if (id < 0 || id >= m->nactuator) {
     mjERROR("invalid actuator id %d", id);
     return;
   }
@@ -948,8 +997,9 @@ void mj_initCtrlHistory(const mjModel* m, mjData* d, int id,
     return;
   }
 
-  // get buffer pointer
+  // get buffer pointer and dimension
   mjtNum* buf = d->history + m->actuator_historyadr[id];
+  int dim = m->actuator_ctrlnum[id];
 
   // if times is NULL, use existing buffer times
   const mjtNum* buf_times = times ? times : buf + 2;
@@ -958,7 +1008,7 @@ void mj_initCtrlHistory(const mjModel* m, mjData* d, int id,
   mjtNum user = buf[0];
 
   // initialize history buffer
-  mju_historyInit(buf, nsample, 1, buf_times, values, user);
+  mju_historyInit(buf, nsample, dim, buf_times, values, user);
 }
 
 

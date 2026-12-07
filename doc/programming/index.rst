@@ -22,26 +22,31 @@ Parser
 Compiler
    The compiler is written in C++. It takes an mjCModel C++ object constructed by the parser, and converts it into an
    mjModel C structure used at runtime.
-Abstract visualizer
-   The abstract visualizer is written in C. It generates a list of abstract geometric entities representing the
-   simulation state, with all information needed for actual rendering. It also provides abstract mouse hooks for camera
-   and perturbation control.
-OpenGL renderer
-   The renderer is written in C and is based on fixed-function OpenGL. It does not have all the features of
-   state-of-the-art rendering engines (and can be replaced with such an engine if desired) but nevertheless it provides
-   efficient and informative 3D rendering.
 Thread
    The threading framework is written in C++ and exposed in C. It provides a thread pool interface
    to process tasks asynchronously. To enable use in MuJoCo, call ``mju_threadpool``.
+Abstract visualizer
+   The abstract visualizer is written in C and is independent of any graphics library. It provides abstract mouse
+   hooks for camera and perturbation control, object selection, visualization options, and generates a list of
+   abstract geometric entities representing the simulation state and its decorations. It is shared by both renderers.
+Rendering
+   There are two rendering libraries provided by MuJoCo. The :ref:`classic rendering<ClassicRendering>` library is
+   written in C and uses OpenGL 1.5. It provides a simple and efficient way to visualize MuJoCo models. The
+   :ref:`filament rendering<FilamentRendering>` library is written in C++ and uses the externally-developed Filament
+   rendering engine. It provides more modern and feature-rich real-time rendering capabilities.
 UI framework
-   The UI framework is written in C. UI elements are rendered in OpenGL. It has its own event
-   mechanism and abstract hooks for keyboard and mouse input. The code samples use it with GLFW, but it can also be used
-   with other window libraries.
+   The UI framework is written in C and is designed to work with the :ref:`classic OpenGL renderer<OpenGLrendering>`.
+   UI elements are rendered in OpenGL. It has its own event mechanism and abstract hooks for keyboard and mouse input.
+   The code samples use it with GLFW, but it can also be used with other window libraries.
 
 .. _inStart:
 
 Getting started
 ~~~~~~~~~~~~~~~
+
+To try MuJoCo in your browser with nothing to install, visit `mujoco.org <https://mujoco.org>`__, or open and drag and
+drop your own models at `live.mujoco.org <https://live.mujoco.org>`__, which runs the WebAssembly version of the
+:ref:`MuJoCo Studio <Studio>` app.
 
 MuJoCo is an open-source project. Pre-built dynamic libraries are available for x86_64 and arm64 machines running
 Windows, Linux, and macOS. These can be downloaded from the `GitHub Releases page
@@ -52,18 +57,23 @@ almost entirely self-contained and do not require any other library to be presen
 also hide all symbols apart from those that form MuJoCo's public API, thus ensuring that it can coexist with any other
 libraries that may be loaded into the process (including other versions of libraries that MuJoCo depends on).
 
-The pre-built distribution is a single .zip on Windows, .dmg on macOS, and .tar.gz on Linux. There is no installer.
-On Windows and Linux, simply extract the archive in a directory of your choice. From the ``bin`` subdirectory, you can
-now run the precompiled code samples, for example:
+The pre-built distribution is a single ``.dmg`` on macOS, ``.zip`` on Windows, and ``.tar.gz`` on Linux; there is no
+installer. On macOS and Windows, both :ref:`MuJoCo Studio <StudioApp>` and :ref:`simulate <saSimulate>` are packaged as
+standalone desktop applications (``MuJoCoStudio.app`` and ``MuJoCo.app`` in the macOS ``.dmg``;
+``bin\mujoco_studio.exe`` and ``bin\simulate.exe`` in the Windows ``.zip``) that you can double-click to launch and
+drop model files onto.
+
+On Windows and Linux, extract the archive in a directory of your choice. From a terminal in the ``bin`` subdirectory,
+you can also run :ref:`MuJoCo Studio <StudioApp>` or the precompiled code samples such as :ref:`simulate <saSimulate>`:
 
 .. code-block:: Text
 
-     Windows:           simulate ..\model\humanoid\humanoid.xml
-     Linux and macOS:   ./simulate ../model/humanoid/humanoid.xml
+     Windows:   mujoco_studio ..\model\humanoid\humanoid.xml
+     Linux:     ./mujoco_studio ../model/humanoid/humanoid.xml
 
-The directory structure is shown below. Users can re-organize it if needed, as well as install the dynamic libraries in
-other directories and set the path accordingly. The only file created automatically is MUJOCO_LOG.TXT in the executable
-directory; it contains error and warning messages, and can be deleted at any time.
+The directory structure of the Windows and Linux archives is shown below. Users can re-organize it if needed, as well as
+install the dynamic libraries in other directories and set the path accordingly. The only file created automatically is
+MUJOCO_LOG.TXT in the executable directory; it contains error and warning messages, and can be deleted at any time.
 
 .. code-block:: Text
 
@@ -78,10 +88,10 @@ working development environment. We provide a cross-platform `CMake
 <https://github.com/google-deepmind/mujoco/blob/main/sample/CMakeLists.txt>`__ setup that can be used to build sample
 applications independently of the MuJoCo library itself.
 
-On macOS, the DMG disk image contains ``MuJoCo.app``, which you can double-click to launch the ``simulate`` GUI. You can
-also drag ``MuJoCo.app`` into the ``/Applications`` on your system, as you would to install any other app. As well as the
-``MuJoCo.app`` `Application Bundle <https://developer.apple.com/go/?id=bundle-
-structure>`__, the DMG includes the ``mujoco.framework`` subdirectory containing the MuJoCo dynamic library and all of
+On macOS, you can drag ``MuJoCoStudio.app`` and ``MuJoCo.app`` from the ``.dmg`` into ``/Applications`` to install them
+like any other `application bundle <https://developer.apple.com/go/?id=bundle-structure>`__ (their executables inside
+``Contents/MacOS/`` can also be run from a terminal). Alongside the app bundles, the DMG includes the
+``mujoco.framework`` subdirectory containing the MuJoCo dynamic library and all of
 its public headers. If you are using Xcode, you can import it as a framework dependency on your project. (This also
 works for Swift projects without any modification). If you are building manually, you can use ``-F`` and
 ``-framework mujoco`` to specify the header search path and the library search path respectively.
@@ -124,6 +134,72 @@ target directory.
    As a reference, a working build configuration can be found in MuJoCo's
    `continuous integration setup <https://github.com/google-deepmind/mujoco/blob/main/.github/workflows/build.yml>`_ on
    GitHub.
+
+.. _inBuildBazel:
+
+Building with Bazel
+~~~~~~~~~~~~~~~~~~~
+
+MuJoCo can also be built with `Bazel <https://bazel.build/>`__ 8.0 or later. The Bazel version it is tested with is
+pinned in ``.bazelversion``, which `Bazelisk <https://github.com/bazelbuild/bazelisk>`__ uses automatically. To build
+and test MuJoCo from the root of the cloned repository:
+
+.. code-block:: shell
+
+   bazel build //...
+   bazel test //...
+
+To use MuJoCo from your own Bazel module, add it to your ``MODULE.bazel``. MuJoCo isn't in the
+`Bazel Central Registry <https://registry.bazel.build/>`__ yet, so use an override, for example:
+
+.. code-block:: python
+
+   bazel_dep(name = "mujoco")
+   git_override(
+       module_name = "mujoco",
+       remote = "https://github.com/google-deepmind/mujoco.git",
+       commit = "<commit>",
+   )
+
+The main targets are:
+
+- ``@mujoco``: the MuJoCo library. Its headers are included as ``#include <mujoco/mujoco.h>``.
+- ``@mujoco//:mujoco_shared``: MuJoCo as a shared library (``libmujoco.so``, or ``libmujoco.dylib`` on macOS) which,
+  like the one built with CMake, exports only the MuJoCo API. Add it to the ``dynamic_deps`` of a ``cc_binary`` or
+  ``cc_shared_library`` that depends on ``@mujoco`` to link MuJoCo dynamically, for example to share one copy of MuJoCo
+  with the Python bindings.
+- ``@mujoco//plugin/<name>:register``, where ``<name>`` is ``actuator``, ``elasticity``, ``sdf`` or ``sensor``: the
+  bundled plugins, which register themselves when linked in.
+- ``@mujoco//python/mujoco``: the Python bindings, see :ref:`PyBuildBazel`.
+
+To build your own :ref:`plugin<exPlugin>` as a shared library, like the bundled ones, use the ``mujoco_plugin`` macro.
+The library links against ``@mujoco//:mujoco_shared`` and exports no symbols; load it at run time with
+:ref:`mj_loadPluginLibrary`, which runs its :ref:`registration<exRegistration>` code:
+
+.. code-block:: python
+
+   load("@mujoco//plugin:mujoco_plugin.bzl", "mujoco_plugin")
+
+   cc_library(
+       name = "my_plugin_lib",
+       srcs = ["my_plugin.cc"],
+       deps = ["@mujoco"],
+       alwayslink = True,
+   )
+
+   # Builds libmy_plugin.so (libmy_plugin.dylib on macOS).
+   mujoco_plugin(
+       name = "my_plugin",
+       deps = [":my_plugin_lib"],
+   )
+
+To use single-precision floating point (``mjUSESINGLE``), build with ``--@mujoco//:single_precision``.
+
+The Bazel build is tested on Linux and macOS, and covers the MuJoCo library, ``simulate``, the plugins, the samples and
+the core Python bindings.
+
+.. tip::
+   The ``sample`` directory is a standalone Bazel module that depends on MuJoCo this way.
 
 .. _inBuildDocs:
 
@@ -236,14 +312,16 @@ to which the symbol belongs. First we list the prefixes corresponding to type de
    Primitive type, for example :ref:`mjtNum` and :ref:`mjtGeom`. Most types in this family are enums.
 ``mjf``
    Callback function type, for example :ref:`mjfGeneric`.
+``mjs``
+   Data structure related to :doc:`procedural model editing <modeledit>`, for example :ref:`mjsJoint`.
 ``mjv``
    Data structure related to abstract visualization, for example :ref:`mjvCamera`.
+``mjrf``
+   Data structure related to filament rendering, for example :ref:`mjrfContext`.
 ``mjr``
    Data structure related to OpenGL rendering, for example :ref:`mjrContext`.
 ``mjui``
    Data structure related to UI framework, for example :ref:`mjuiSection`.
-``mjs``
-   Data structure related to :doc:`procedural model editing <modeledit>`, for example :ref:`mjsJoint`.
 
 Next we list the prefixes corresponding to function definitions. Note that function prefixes always end with underscore.
 
@@ -256,6 +334,8 @@ Next we list the prefixes corresponding to function definitions. Note that funct
    in the sense that they do not have mjModel and mjData pointers as their arguments.
 ``mjv_``
    Function related to abstract visualization, for example :ref:`mjv_updateScene`.
+``mjrf_``
+   Function related to filament rendering, for example :ref:`mjrf_render`.
 ``mjr_``
    Function related to OpenGL rendering, for example :ref:`mjr_render`.
 ``mjui_``
@@ -267,29 +347,15 @@ Next we list the prefixes corresponding to function definitions. Note that funct
    Functions for computing derivatives, for example :ref:`mjd_transitionFD`.
 ``mjs_``
    Functions for :doc:`procedural model editing <modeledit>`, for example :ref:`mjs_addJoint`.
-
-.. _inOpenGL:
-
-Using OpenGL
-~~~~~~~~~~~~
-
-The use of MuJoCo's native OpenGL renderer will be explained in :ref:`Rendering`. For rendering, MuJoCo uses OpenGL 1.5
-in the compatibility profile with the ``ARB_framebuffer_object`` and ``ARB_vertex_buffer_object`` extensions. OpenGL
-symbols are loaded via `GLAD <https://github.com/Dav1dde/glad>`_ the first time the :ref:`mjr_makeContext` function
-is called. This means that the MuJoCo library itself does not have an explicit dependency on OpenGL and can be used
-on systems without OpenGL support, as long as ``mjr_`` functions are not called.
-
-Applications that use MuJoCo's built-in rendering functionalities are responsible for linking against an appropriate
-OpenGL context creation library and for ensuring that there is an OpenGL context that is made current on the running
-thread. On Windows and macOS, there is a canonical OpenGL library provided by the operating system. On Linux, MuJoCo
-currently supports GLX for rendering to an X11 window, OSMesa for headless software rendering, and EGL for hardware
-accelerated headless rendering.
+``mjb_``
+   Functions for :ref:`batched simulation<siBatch>`, declared in ``mujoco/mjbatch.h``, for example :ref:`mjb_step`.
 
 .. toctree::
     :hidden:
 
     simulation
     visualization
+    rendering
     ui
     modeledit
     samples

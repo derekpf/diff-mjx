@@ -49,6 +49,9 @@ struct _mjCCDObj {
   int vert;
   mjtNum margin;
   mjtNum rotate[4];
+  mjtNum suppvert[12];
+  int suppind[4];
+  int nsupp;
   union {
     // mesh data from mjModel
     struct {
@@ -62,7 +65,8 @@ struct _mjCCDObj {
       const int* polyvertnum;
       const int* polyvert;
       const mjtNum* polynormal;
-      const int*graph;
+      const int* graph;
+      const int* extrema;
     } mesh;
 
     // hfield prism data
@@ -71,6 +75,7 @@ struct _mjCCDObj {
       const float* hfield_data;
       int hfield_nrow;
       int hfield_ncol;
+      int prism_id;
     } hfield;
 
     // flex data from mjModel and mjData
@@ -93,6 +98,10 @@ typedef struct _mjCCDObj mjCCDObj;
 // initialize a CCD object
 MJAPI void mjc_initCCDObj(mjCCDObj* obj, const mjModel* m, const mjData* d, int g, mjtNum margin);
 
+// initialize a CCD object from a site
+MJAPI void mjc_initCCDObjSite(mjCCDObj* obj, const mjModel* m, const mjData* d, int s,
+                              mjtNum margin);
+
 // center function for convex collision algorithms
 MJAPI void mjc_center(mjtNum res[3], const mjCCDObj *obj);
 
@@ -112,20 +121,25 @@ void mjc_lineSupport(mjtNum res[3], mjCCDObj* obj, const mjtNum dir[3]);
 int mjc_PlaneConvex(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtNum margin);
 int mjc_ConvexHField(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtNum margin);
 MJAPI int mjc_Convex(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtNum margin);
+int mjc_SubConvex(const mjModel* m, mjData* d, mjPreContact* con, int g1, int sub_g1,
+                  int g2, int sub_g2, mjtNum margin);
 
 // geom-elem or elem-elem or vert-elem collision function using ccd
 int mjc_ConvexElem(const mjModel* m, mjData* d, mjPreContact* con, int g1, int f1, int e1, int v1,
                    int f2, int e2, mjtNum margin);
-
-// heightfield-elem collision function using ccd
-int mjc_HFieldElem(const mjModel* m, mjData* d, mjPreContact* con, int g, int f, int e,
-                   mjtNum margin);
+int mjc_SubConvexElem(const mjModel* m, mjData* d, mjPreContact* con, int g1, int sub_g1,
+                      int f1, int e1, int v1, int f2, int e2, mjtNum margin);
 
 // fix contact frame normal
 void mjc_fixNormal(const mjModel* m, const mjData* d, mjPreContact* con, int g1, int g2);
 
 // set CCD internal buffer
 void mjc_setCCDBuffer(void* buffer);
+
+// returns approximation (lower bound) of directed Hausdorff distance between two
+// compact convex geoms; if distance is positive then obj1 is guaranteed to not be enclosed in obj2
+MJAPI mjtNum mjc_hausdorff(mjCCDObj* obj1, mjCCDObj* obj2, int nitermax,
+                           mjtNum stepsize, mjtNum tolerance);
 
 #ifdef __cplusplus
 }

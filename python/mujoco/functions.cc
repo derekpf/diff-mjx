@@ -109,6 +109,57 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
         return dependencies;
       });
 
+  // mj_loadTexture returns its out-parameters: a (height, width, nchannel)
+  // uint8 array which owns the mju_malloc'ed buffer, and the colorspace
+  pymodule.def(
+      "mj_loadTexture",
+      [](const MjModelWrapper& m, int id) {
+        std::array<char, 1024> error;
+        mjtByte* data = nullptr;
+        int width, height, colorspace, status;
+        {
+          py::gil_scoped_release no_gil;
+          status = InterceptMjErrors(::mj_loadTexture)(
+              m.get(), id, &data, &width, &height, &colorspace, error.data(),
+              error.size());
+        }
+        if (status) {
+          throw py::value_error(std::string(error.data()));
+        }
+        int nchannel = m.get()->tex_nchannel[id];
+        py::capsule owner(data, [](void* p) { mju_free(p); });
+        py::array_t<std::uint8_t> pixels({height, width, nchannel}, data,
+                                         owner);
+        return std::make_pair(pixels, colorspace);
+      },
+      py::arg("m"), py::arg("id"),
+      py::doc((std::string(traits::mj_loadTexture::doc) +
+               std::string(" Returns (pixels, colorspace), pixels an array of "
+                           "shape (height, width, nchannel)."))
+                  .c_str()));
+
+  // mj_embedAssets returns a new MjModel which owns the model
+  py::function mjmodel_from_raw_ptr = py::module::import("mujoco._structs")
+                                          .attr("MjModel")
+                                          .attr("_from_model_ptr");
+  pymodule.def(
+      "mj_embedAssets",
+      [mjmodel_from_raw_ptr](const MjModelWrapper& m) -> py::object {
+        std::array<char, 1024> error;
+        raw::MjModel* embedded = nullptr;
+        {
+          py::gil_scoped_release no_gil;
+          embedded = InterceptMjErrors(::mj_embedAssets)(
+              m.get(), error.data(), error.size());
+        }
+        if (!embedded) {
+          throw py::value_error(std::string(error.data()));
+        }
+        // wrapped by _structs, which owns MjModelWrapper's symbols
+        return mjmodel_from_raw_ptr(reinterpret_cast<std::uintptr_t>(embedded));
+      },
+      py::arg("m"), py::doc(traits::mj_embedAssets::doc));
+
   // Main simulation
   pymodule.def(
       "mj_step",
@@ -133,7 +184,14 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
 
   // Initialization
   Def<traits::mj_defaultLROpt>(pymodule);
-  Def<traits::mj_defaultSolRefImp>(pymodule);
+  Def<traits::mj_defaultSolRefImp>(
+      pymodule,
+      [](std::optional<Eigen::Ref<Eigen::Vector<mjtNum, mjNREF>>> solref,
+         std::optional<Eigen::Ref<Eigen::Vector<mjtNum, mjNIMP>>> solimp) {
+        return InterceptMjErrors(::mj_defaultSolRefImp)(
+            solref.has_value() ? solref->data() : nullptr,
+            solimp.has_value() ? solimp->data() : nullptr);
+      });
   Def<traits::mj_defaultOption>(pymodule);
   Def<traits::mj_defaultVisual>(pymodule);
   // Skipped: mj_copyModel (have MjModel.__copy__, memory managed by MjModel)
@@ -144,7 +202,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
          std::optional<Eigen::Ref<Eigen::Vector<std::uint8_t, Eigen::Dynamic>>>
              buffer = std::nullopt) {
         void* buffer_ptr = nullptr;
-        int buffer_sz = 0;
+        mjtSize buffer_sz = 0;
         if (buffer.has_value()) {
           buffer_ptr = buffer->data();
           buffer_sz = buffer->size();
@@ -166,6 +224,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
         InterceptMjErrors(::mj_copyData)(dest, m, src);
       });
   Def<traits::mj_resetData>(pymodule);
+  Def<traits::mj_resetCtrl>(pymodule);
   Def<traits::mj_resetDataDebug>(pymodule);
   Def<traits::mj_resetDataKeyframe>(pymodule);
   // Skipped: mj_stackAllocByte (doesn't make sense in Python)
@@ -313,14 +372,12 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
   Def<traits::mj_constraintUpdate>(
       pymodule, [](const raw::MjModel* m, raw::MjData* d,
                    Eigen::Ref<const EigenVectorX> jar,
-                   std::optional<Eigen::Ref<Eigen::Vector<mjtNum, 1>>> cost,
-                   int flg_coneHessian) {
+                   std::optional<Eigen::Ref<Eigen::Vector<mjtNum, 1>>> cost) {
         if (jar.size() != d->nefc) {
           throw py::type_error("size of jar should equal nefc");
         }
         return InterceptMjErrors(::mj_constraintUpdate)(
-            m, d, jar.data(), cost.has_value() ? cost->data() : nullptr,
-            flg_coneHessian);
+            m, d, jar.data(), cost.has_value() ? cost->data() : nullptr);
       });
 
   // Support
@@ -358,17 +415,40 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
         return InterceptMjErrors(::mj_setState)(m, d, state.data(), sig);
       });
   Def<traits::mj_copyState>(pymodule);
-  Def<traits::mj_readCtrl>(pymodule);
+  Def<traits::mj_readCtrl>(
+      pymodule,
+      [](const raw::MjModel* m, const raw::MjData* d, int id, mjtNum time,
+         Eigen::Ref<EigenVectorX> result, int interp) {
+        if (id < 0 || id >= m->nactuator) {
+          throw py::index_error("actuator id out of range");
+        }
+        int dim = m->actuator_ctrlnum[id];
+        if (result.size() != dim) {
+          throw py::type_error(
+              "result should have length actuator_ctrlnum[id]");
+        }
+        const mjtNum* ptr = InterceptMjErrors(::mj_readCtrl)(
+            m, d, id, time, result.data(), interp);
+        if (ptr && ptr != result.data()) {
+          for (int i = 0; i < dim; ++i) {
+            result[i] = ptr[i];
+          }
+        }
+        return result;
+      });
   Def<traits::mj_readSensor>(
       pymodule,
       [](const raw::MjModel* m, const raw::MjData* d, int id, mjtNum time,
-         Eigen::Ref<EigenVectorX> result, int order) {
+         Eigen::Ref<EigenVectorX> result, int interp) {
+        if (id < 0 || id >= m->nsensor) {
+          throw py::index_error("sensor id out of range");
+        }
         int dim = m->sensor_dim[id];
         if (result.size() != dim) {
           throw py::type_error("result should have length sensor_dim[id]");
         }
         const mjtNum* ptr = InterceptMjErrors(::mj_readSensor)(
-            m, d, id, time, result.data(), order);
+            m, d, id, time, result.data(), interp);
         if (ptr && ptr != result.data()) {
           for (int i = 0; i < dim; ++i) {
             result[i] = ptr[i];
@@ -380,15 +460,20 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
       pymodule,
       [](const raw::MjModel* m, raw::MjData* d, int id,
          std::optional<Eigen::Ref<const EigenVectorX>> times,
-         Eigen::Ref<const EigenVectorX> values) {
-        int nhistory = m->actuator_history[2*id];
+         Eigen::Ref<const EigenArrayXX> values) {
+        if (id < 0 || id >= m->nactuator) {
+          throw py::index_error("actuator id out of range");
+        }
+        int nhistory = m->actuator_history[2 * id];
+        int dim = m->actuator_ctrlnum[id];
         if (times.has_value() && times->size() != nhistory) {
           throw py::type_error(
               "times should have length actuator_history[2*id]");
         }
-        if (values.size() != nhistory) {
+        if (values.rows() != nhistory || values.cols() != dim) {
           throw py::type_error(
-              "values should have length actuator_history[2*id]");
+              "values should have shape (actuator_history[2*id], "
+              "actuator_ctrlnum[id])");
         }
         return InterceptMjErrors(::mj_initCtrlHistory)(
             m, d, id,
@@ -398,6 +483,9 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
       pymodule, [](const raw::MjModel* m, raw::MjData* d, int id,
                    std::optional<Eigen::Ref<const EigenVectorX>> times,
                    Eigen::Ref<const EigenArrayXX> values, mjtNum phase) {
+        if (id < 0 || id >= m->nsensor) {
+          throw py::index_error("sensor id out of range");
+        }
         int nhistory = m->sensor_history[2 * id];
         int dim = m->sensor_dim[id];
         if (times.has_value() && times->size() != nhistory) {
@@ -589,6 +677,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
       });
   Def<traits::mj_name2id>(pymodule);
   Def<traits::mj_id2name>(pymodule);
+  Def<traits::mj_actuatorInputName>(pymodule);
   Def<traits::mj_fullM>(
       pymodule,
       [](const raw::MjModel* m, const raw::MjData* d,
@@ -833,7 +922,49 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
       py::arg("vertid") = std::nullopt, py::arg("normal") = std::nullopt,
       py::doc(traits::mj_rayFlex::doc),
       py::call_guard<py::gil_scoped_release>());
-  Def<traits::mju_raySkin>(pymodule);
+  Def<traits::mju_raySkin>(
+      pymodule,
+      [](int nface, int nvert,
+         Eigen::Ref<const Eigen::Array<int, Eigen::Dynamic, Eigen::Dynamic,
+                                       Eigen::RowMajor>>
+             face,
+         Eigen::Ref<const Eigen::Array<float, Eigen::Dynamic, Eigen::Dynamic,
+                                       Eigen::RowMajor>>
+             vert,
+         const mjtNum(*pnt)[3], const mjtNum(*vec)[3],
+         std::optional<Eigen::Ref<Eigen::Vector<int, 1>>> vertid) {
+        if (nface < 0 || nvert < 0) {
+          throw py::value_error("nface and nvert must be non-negative");
+        }
+        if (face.size() != 3 * static_cast<Eigen::Index>(nface)) {
+          throw py::type_error("face should be of size 3*nface");
+        }
+        if (vert.size() != 3 * static_cast<Eigen::Index>(nvert)) {
+          throw py::type_error("vert should be of size 3*nvert");
+        }
+        Eigen::Array<int, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
+            face_copy;
+        const int* face_ptr = face.data();
+        if (face.outerStride() != face.cols()) {
+          face_copy = face;
+          face_ptr = face_copy.data();
+        }
+        Eigen::Array<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
+            vert_copy;
+        const float* vert_ptr = vert.data();
+        if (vert.outerStride() != vert.cols()) {
+          vert_copy = vert;
+          vert_ptr = vert_copy.data();
+        }
+        for (Eigen::Index i = 0; i < face.size(); ++i) {
+          if (face_ptr[i] < 0 || face_ptr[i] >= nvert) {
+            throw py::value_error("face vertex index out of bounds");
+          }
+        }
+        return InterceptMjErrors(::mju_raySkin)(
+            nface, nvert, face_ptr, vert_ptr, &(*pnt)[0], &(*vec)[0],
+            vertid.has_value() ? vertid->data() : nullptr);
+      });
 
   // Interaction
   Def<traits::mjv_defaultCamera>(pymodule);
@@ -852,6 +983,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
   Def<traits::mjv_applyPerturbPose>(pymodule);
   Def<traits::mjv_applyPerturbForce>(pymodule);
   // Skipped: mjv_averageCamera (defined in structs.cc due to the return type)
+  // Skipped: mjv_camera2GLCamera (defined in structs.cc due to the return type)
   Def<traits::mjv_select>(pymodule);
 
   // Visualization
@@ -1465,6 +1597,73 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
             lower.has_value() ? lower->data() : nullptr,
             upper.has_value() ? upper->data() : nullptr);
       });
+  DEF_WITH_OMITTED_PY_ARGS(traits::mju_QP, "n", "m")(
+      pymodule,
+      [](Eigen::Ref<EigenVectorX> res,
+         std::optional<Eigen::Ref<EigenVectorX>> dual,
+         std::optional<Eigen::Ref<Eigen::Vector<int, Eigen::Dynamic>>> active,
+         std::optional<Eigen::Ref<EigenVectorX>> work,
+         Eigen::Ref<const EigenArrayXX> H,
+         Eigen::Ref<const EigenVectorX> g,
+         std::optional<Eigen::Ref<const EigenVectorX>> lower,
+         std::optional<Eigen::Ref<const EigenVectorX>> upper,
+         std::optional<Eigen::Ref<const EigenArrayXX>> A,
+         std::optional<Eigen::Ref<const EigenVectorX>> alower,
+         std::optional<Eigen::Ref<const EigenVectorX>> aupper,
+         std::optional<Eigen::Ref<const EigenVectorX>> threshold,
+         std::optional<Eigen::Ref<const EigenVectorX>> compliance) {
+        int n = res.size();
+        int m = A.has_value() ? A->rows() : 0;
+        if (H.rows() != n || H.cols() != n) {
+          throw py::type_error("H should be of shape (n, n)");
+        }
+        if (g.size() != n) {
+          throw py::type_error("size of g should equal n");
+        }
+        if (lower.has_value() && (lower->size() != n)) {
+          throw py::type_error("size of lower should equal n");
+        }
+        if (upper.has_value() && (upper->size() != n)) {
+          throw py::type_error("size of upper should equal n");
+        }
+        if (A.has_value() && m > 0 && A->cols() != n) {
+          throw py::type_error("A should be of shape (m, n)");
+        }
+        if (alower.has_value() && (alower->size() != m)) {
+          throw py::type_error("size of alower should equal m");
+        }
+        if (aupper.has_value() && (aupper->size() != m)) {
+          throw py::type_error("size of aupper should equal m");
+        }
+        if (dual.has_value() && (dual->size() != n + m)) {
+          throw py::type_error("size of dual should equal n + m");
+        }
+        if (active.has_value() && (active->size() != n + m)) {
+          throw py::type_error("size of active should equal n + m");
+        }
+        if (threshold.has_value() && (threshold->size() != n + m)) {
+          throw py::type_error("size of threshold should equal n + m");
+        }
+        if (compliance.has_value() && (compliance->size() != n + m)) {
+          throw py::type_error("size of compliance should equal n + m");
+        }
+        if (work.has_value() &&
+            (work->size() < n * n + (n + m) * (2 * n + m + 13))) {
+          throw py::type_error(
+              "size of work should be at least n*n + (n+m)*(2*n+m+13)");
+        }
+        return InterceptMjErrors(::mju_QP)(
+            res.data(), dual.has_value() ? dual->data() : nullptr,
+            active.has_value() ? active->data() : nullptr,
+            work.has_value() ? work->data() : nullptr, H.data(), g.data(), n,
+            lower.has_value() ? lower->data() : nullptr,
+            upper.has_value() ? upper->data() : nullptr,
+            m > 0 ? A->data() : nullptr,
+            alower.has_value() ? alower->data() : nullptr,
+            aupper.has_value() ? aupper->data() : nullptr, m,
+            threshold.has_value() ? threshold->data() : nullptr,
+            compliance.has_value() ? compliance->data() : nullptr);
+      });
   // Miscellaneous
   Def<traits::mju_muscleGain>(pymodule);
   Def<traits::mju_muscleBias>(pymodule);
@@ -1571,6 +1770,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
   Def<traits::mju_Halton>(pymodule);
   // Skipped: mju_strncpy (doesn't make sense in Python)
   Def<traits::mju_sigmoid>(pymodule);
+  Def<traits::mj_insideSite>(pymodule);
 
   // Derivatives
   Def<traits::mjd_transitionFD>(
@@ -1640,8 +1840,8 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
           throw py::type_error("DsDa should be of shape (nv, nsensordata)");
         }
         if (DmDq.has_value() &&
-            (DmDq->rows() != m->nv || DmDq->cols() != m->nM)) {
-          throw py::type_error("DmDq should be of shape (nv, nM)");
+            (DmDq->rows() != m->nv || DmDq->cols() != m->nC)) {
+          throw py::type_error("DmDq should be of shape (nv, nC)");
         }
         return InterceptMjErrors(::mjd_inverseFD)(
             m, d, eps, flg_actuation,
@@ -1682,7 +1882,9 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
       [](MjDataWrapper& d, int ncon, int nefc, int nJ) {
         raw::MjData* data = d.get();
 
-        auto cleanup = [](raw::MjData* data, int nJ) {
+        // discard all contacts and constraint rows: like mj_clearEfc, clear the
+        // arena pointers and every count that sizes or indexes them
+        auto cleanup = [](raw::MjData* data) {
 #ifdef ADDRESS_SANITIZER
         ASAN_POISON_MEMORY_REGION(
             static_cast<char*>(data->arena),
@@ -1690,12 +1892,18 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
 #endif
           data->parena = 0;
           data->ncon = 0;
-          data->nefc = 0;
-          if (nJ > -1) data->nJ = 0;
+          data->ne = data->nf = data->nl = data->nefc = 0;
+          data->nisland = data->nidof = 0;
+          data->nJ = data->nY = data->nA = 0;
+          data->efm_active = 0;
+          data->nefmT = data->nefmA = data->nefmK = data->nefmL = 0;
+          data->nefmdof = data->nefmcon = 0;
           data->contact = static_cast<raw::MjContact*>(data->arena);
 #define X(type, name, nr, nc) data->name = nullptr;
           MJDATA_ARENA_POINTERS_SOLVER
           MJDATA_ARENA_POINTERS_DUAL
+          MJDATA_ARENA_POINTERS_ISLAND
+          MJDATA_ARENA_POINTERS_EFM
 #undef X
         };
 
@@ -1704,15 +1912,16 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
         const char* error_msg_fmt =
             "Insufficient arena memory, currently allocated memory=\"%s\". "
             "Increase using <size memory=\"X\"/>.";
-        cleanup(data, nJ);
+        if (nJ < 0) nJ = data->nJ;  // by default, keep the current size
+        cleanup(data);
         data->ncon = ncon;
         data->nefc = nefc;
-        if (nJ > -1) data->nJ = nJ;
+        data->nJ = nJ;
         data->contact =
             static_cast<raw::MjContact*>(InterceptMjErrors(::mj_arenaAllocByte)(
                 data, ncon * sizeof(raw::MjContact), alignof(raw::MjContact)));
         if (!data->contact) {
-          cleanup(data, nJ);
+          cleanup(data);
           std::snprintf(error_msg, sizeof(error_msg), error_msg_fmt,
                         mju_writeNumBytes(data->narena));
           throw FatalError(error_msg);
@@ -1726,7 +1935,7 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
   data->name = static_cast<type*>(InterceptMjErrors(::mj_arenaAllocByte)( \
       data, sizeof(type) * (nr) * (nc), alignof(type)));                  \
   if (!data->name) {                                                      \
-    cleanup(data, nJ);                                                    \
+    cleanup(data);                                                        \
     std::snprintf(error_msg, sizeof(error_msg), error_msg_fmt,            \
                   mju_writeNumBytes(data->narena));                       \
     throw FatalError(error_msg);                                          \
@@ -1743,6 +1952,90 @@ PYBIND11_MODULE(_functions, pymodule, pybind11::mod_gil_not_used()) {
 #define MJ_M(x) x
       },
       py::arg("d"), py::arg("ncon"), py::arg("nefc"), py::arg("nJ") = -1,
+      py::call_guard<py::gil_scoped_release>());
+
+  pymodule.def(
+      "_realloc_island",
+      [](MjDataWrapper& d, int nisland, int nidof) {
+        raw::MjData* data = d.get();
+
+        size_t parena_start = data->parena;
+        // Find island block start in arena to reclaim memory on re-allocation.
+        char* min_ptr = nullptr;
+#define X(type, name, nr, nc)                                        \
+  if (data->name &&                                                  \
+      (!min_ptr || reinterpret_cast<char*>(data->name) < min_ptr)) { \
+    min_ptr = reinterpret_cast<char*>(data->name);                   \
+  }
+        MJDATA_ARENA_POINTERS_ISLAND
+#undef X
+
+#undef MJ_M
+#define MJ_M(x) d.model().get()->x
+#undef MJ_D
+#define MJ_D(x) data->x
+        // Reclaim the island block only if no other arena array follows it; a
+        // forward pass allocates the dual and effective-metric arrays after it.
+        if (min_ptr && data->arena) {
+          bool followed = false;
+#define X(type, name, nr, nc)                           \
+  if (data->name && (nr) * (nc) > 0 &&                  \
+      reinterpret_cast<char*>(data->name) >= min_ptr) { \
+    followed = true;                                    \
+  }
+          MJDATA_ARENA_POINTERS_CONTACT
+          MJDATA_ARENA_POINTERS_SOLVER
+          MJDATA_ARENA_POINTERS_DUAL
+          MJDATA_ARENA_POINTERS_EFM
+#undef X
+          if (!followed) {
+            parena_start = min_ptr - static_cast<char*>(data->arena);
+          }
+        }
+
+        auto cleanup = [](raw::MjData* data, size_t target_parena) {
+#define X(type, name, nr, nc) data->name = nullptr;
+          MJDATA_ARENA_POINTERS_ISLAND
+#undef X
+          data->nisland = 0;
+          data->nidof = 0;
+          data->parena = target_parena;
+#ifdef ADDRESS_SANITIZER
+          ASAN_POISON_MEMORY_REGION(
+              static_cast<char*>(data->arena) + target_parena,
+              data->narena - data->pstack - target_parena);
+#endif
+        };
+
+        cleanup(data, parena_start);
+
+        char error_msg[128];
+        error_msg[0] = '\0';
+        const char* error_msg_fmt =
+            "Insufficient arena memory, currently allocated memory=\"%s\". "
+            "Increase using <size memory=\"X\"/>.";
+
+        data->nisland = nisland;
+        data->nidof = nidof;
+
+#define X(type, name, nr, nc)                                             \
+  data->name = static_cast<type*>(InterceptMjErrors(::mj_arenaAllocByte)( \
+      data, sizeof(type) * (nr) * (nc), alignof(type)));                  \
+  if (!data->name) {                                                      \
+    cleanup(data, parena_start);                                          \
+    std::snprintf(error_msg, sizeof(error_msg), error_msg_fmt,            \
+                  mju_writeNumBytes(data->narena));                       \
+    throw FatalError(error_msg);                                          \
+  }
+
+        MJDATA_ARENA_POINTERS_ISLAND
+#undef X
+#undef MJ_D
+#define MJ_D(x) x
+#undef MJ_M
+#define MJ_M(x) x
+      },
+      py::arg("d"), py::arg("nisland"), py::arg("nidof"),
       py::call_guard<py::gil_scoped_release>());
 }  // PYBIND11_MODULE NOLINT(readability/fn_size)
 }  // namespace

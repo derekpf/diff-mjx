@@ -9,37 +9,37 @@ possible in your code contributions.
 Most of this guide involves C/C++ code. For Python, jump to the section
 [below](#python-code). For MuJoCo C/C++, code has three main categories:
 
-1. **C code:** MuJoCo's core codebase. It consists of public headers under
-`include/` and C source files and internal headers under `src/`. This style
-guide primarily concerns itself with this category.
+1.  **C code:** MuJoCo's core codebase. It consists of public headers under
+    `include/` and C source files and internal headers under `src/`. This style
+    guide primarily concerns itself with this category.
 
-2. **Legacy C++:** Files under `src/user/` and `src/xml/`. These do not
-necessarily follow best C++ practices. We intend to gradually replace these with
-new code that follows the [Google C++
-style](https://google.github.io/styleguide/cppguide.html) over time.
+2.  **C++ code:** MuJoCo C++ source files should be formatted using
+    `clang-format` according to their nearest enclosing `.clang-format`
+    configuration (where enabled).
 
-3. **New code:** This includes C++ files under `test/` and `python/` and C#
-files under `unity/`. Added by DeepMind engineers, this code adheres to the
-[Google style](https://google.github.io/styleguide/).
+3.  **Python and other languages:** Python files under `python/` adhere to
+    Google Python style (see [below](#python-code)). C# files under `unity/`
+    adhere to standard C# conventions.
 
 ### General principles
 
 Where any aspect of coding style is not explicitly spelled out in this guide,
 the following principle is followed:
 
-| Maximise consistency with the rest of the code. |
-| --- |
+Maximise consistency with the rest of the code. |
+----------------------------------------------- |
 
 If there is a contradiction between this guide and existing code, the guide
 takes precedence. Additional principles include:
 
-- Follow the [naming conventions](https://mujoco.readthedocs.io/en/latest/programming#naming-convention).
-- Be sparing with horizontal space: Try to keep lines short, avoid line-breaks
-  where possible.
-- Be generous with vertical space: Empty lines between code blocks are good.
-- Keep names short.
-- Inline comments are part of the code, treat them as such.
-- Use American English in comments and documentation.
+-   Follow the
+    [naming conventions](https://mujoco.readthedocs.io/en/latest/programming#naming-convention).
+-   Be sparing with horizontal space: Try to keep lines short, avoid line-breaks
+    where possible.
+-   Be generous with vertical space: Empty lines between code blocks are good.
+-   Keep names short.
+-   Inline comments are part of the code, treat them as such.
+-   Use American English in comments and documentation.
 
 ### Specific rules for C code
 
@@ -68,9 +68,9 @@ MuJoCo makes generous use of short, one-line comments describing the code block
 just below them. They are considered an essential part of the code. Comments
 should be:
 
-- As succinct as possible, while maintaining clarity.
-- Preceded by an empty line, unless at the top of a block.
-- Uncapitalized and not terminated by a full-stop.
+-   As succinct as possible, while maintaining clarity.
+-   Preceded by an empty line, unless at the top of a block.
+-   Uncapitalized and not terminated by a full-stop.
 
 A helpful heuristic regarding in-code comments is that the reader should be able
 to get a sense of what is happening in a function just by reading the comments.
@@ -160,7 +160,28 @@ New code should use the C99 convention. When editing an existing function,
 please move existing variable declarations into local scope. Pull requests
 helping us to complete the migration are very welcome.
 
-### [Python code](#python-code)
+### Error handling in C++ code
+
+`mju_error` does not always abort the process: the Python bindings and the
+model compiler install error handlers which `longjmp` back to a recovery point.
+A `longjmp` skips the destructors of all C++ objects in the frames it unwinds,
+leaking memory and leaving mutexes locked. Therefore, in C++ code:
+
+-   Don't call `mju_error`, or C functions which may call it, while objects with
+    non-trivial destructors (`std::string`, `std::vector`, smart pointers,
+    locks, ...) are alive in the current or any calling C++ frame.
+-   Report errors caused by user input with exceptions or error codes, e.g.
+    `mjCError` in the compiler and `mjXError` in the XML parser. If a public
+    function reports errors with `mju_error`, catch the error at the API
+    boundary, copy the message into a `char` buffer and call `mju_error` after
+    all C++ objects have been destroyed.
+-   Plugin callbacks, decoders and resource providers should not call
+    `mju_error` either. Don't call them while holding a lock.
+-   Test error paths which user input can reach. `MjuErrorMessageFrom` in
+    `test/fixture.h` installs a `longjmp` error handler like the Python
+    bindings; leaks are detected when the tests run under a leak checker.
+
+### Python code
 
 For Python code, run `pyink foo.py` to adhere to Google's
 [Python style guide](https://google.github.io/styleguide/pyguide.html). For

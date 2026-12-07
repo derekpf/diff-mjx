@@ -21,6 +21,7 @@
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjtype.h>
+#include "engine/engine_inline.h"
 #include "engine/engine_plugin.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
@@ -69,7 +70,11 @@ mjtNum boxProjection(mjtNum point[3], const mjtNum box[6]) {
 static int findOct(mjtNum w[8], mjtNum dw[8][3], const mjtNum* oct_aabb,
                    const int* oct_child, const mjtNum p[3]) {
   int stack = 0;
+#ifdef mjUSESINGLE
+  mjtNum eps = 1e-5;
+#else
   mjtNum eps = 1e-8;
+#endif
   int niter = 100;
 
   while (niter-- > 0) {
@@ -102,6 +107,9 @@ static int findOct(mjtNum w[8], mjtNum dw[8][3], const mjtNum* oct_aabb,
         oct_child[8*node+2] == -1 && oct_child[8*node+3] == -1 &&
         oct_child[8*node+4] == -1 && oct_child[8*node+5] == -1 &&
         oct_child[8*node+6] == -1 && oct_child[8*node+7] == -1) {
+      mjtNum inv_cell[3] = {1.0 / (vmax[0] - vmin[0]),
+                            1.0 / (vmax[1] - vmin[1]),
+                            1.0 / (vmax[2] - vmin[2])};
       for (int j = 0; j < 8; j++) {
         if (w) {
           w[j] = (j & 1 ? coord[0] : 1 - coord[0]) *
@@ -111,13 +119,13 @@ static int findOct(mjtNum w[8], mjtNum dw[8][3], const mjtNum* oct_aabb,
         if (dw) {
           dw[j][0] = (j & 1 ? 1 : -1) *
                      (j & 2 ? coord[1] : 1 - coord[1]) *
-                     (j & 4 ? coord[2] : 1 - coord[2]);
+                     (j & 4 ? coord[2] : 1 - coord[2]) * inv_cell[0];
           dw[j][1] = (j & 1 ? coord[0] : 1 - coord[0]) *
                      (j & 2 ? 1 : -1) *
-                     (j & 4 ? coord[2] : 1 - coord[2]);
+                     (j & 4 ? coord[2] : 1 - coord[2]) * inv_cell[1];
           dw[j][2] = (j & 1 ? coord[0] : 1 - coord[0]) *
                      (j & 2 ? coord[1] : 1 - coord[1]) *
-                     (j & 4 ? 1 : -1);
+                     (j & 4 ? 1 : -1) * inv_cell[2];
         }
       }
       return node;
@@ -262,6 +270,9 @@ static mjtNum geomDistance(const mjModel* m, const mjData* d, const mjpPlugin* p
     b[2] = a[2] / size[2];
     mjtNum k0 = mju_norm3(a);
     mjtNum k1 = mju_norm3(b);
+    if (k1 < mjMINVAL) {
+      return -mju_min(size[0], mju_min(size[1], size[2]));
+    }
     return k0 * (k0 - 1.0) / k1;
 
   case mjGEOM_CYLINDER:
@@ -307,7 +318,7 @@ static void geomGradient(mjtNum gradient[3], const mjModel* m, const mjData* d,
 
   case mjGEOM_SPHERE:
     mju_copy3(gradient, x);
-    c = mju_norm3(x);
+    c = mju_max(mju_norm3(x), 1. / mjMAXVAL);
     gradient[0] *= 1. / c;
     gradient[1] *= 1. / c;
     gradient[2] *= 1. / c;
@@ -327,9 +338,18 @@ static void geomGradient(mjtNum gradient[3], const mjModel* m, const mjData* d,
       b[1] = mju_max(a[1], 0);
       b[2] = mju_max(a[2], 0);
       c = mju_norm3(b);
-      gradient[0] = a[0] > 0 ? b[0] / c * x[0] / mju_abs(x[0]) : 0;
-      gradient[1] = a[1] > 0 ? b[1] / c * x[1] / mju_abs(x[1]) : 0;
-      gradient[2] = a[2] > 0 ? b[2] / c * x[2] / mju_abs(x[2]) : 0;
+      if (c == 0) {
+        for (int j=0; j < 3; j++) {
+          if (a[j] == 0) {
+            gradient[j] = x[j] < 0 ? -1 : 1;
+          }
+        }
+        mju_normalize3(gradient);
+      } else {
+        gradient[0] = a[0] > 0 ? b[0] / c * x[0] / mju_abs(x[0]) : 0;
+        gradient[1] = a[1] > 0 ? b[1] / c * x[1] / mju_abs(x[1]) : 0;
+        gradient[2] = a[2] > 0 ? b[2] / c * x[2] / mju_abs(x[2]) : 0;
+      }
     }
     break;
 
@@ -337,7 +357,7 @@ static void geomGradient(mjtNum gradient[3], const mjModel* m, const mjData* d,
     a[0] = x[0];
     a[1] = x[1];
     a[2] = x[2] - mju_clip(x[2], -size[1], size[1]);
-    c = mju_norm3(a);
+    c = mju_max(mju_norm3(a), 1. / mjMAXVAL);
     gradient[0] = a[0] / c;
     gradient[1] = a[1] / c;
     gradient[2] = a[2] / c;
@@ -352,6 +372,10 @@ static void geomGradient(mjtNum gradient[3], const mjModel* m, const mjData* d,
     b[2] = a[2] / size[2];
     mjtNum k0 = mju_norm3(a);
     mjtNum k1 = mju_norm3(b);
+    if (k0 < mjMINVAL || k1 < mjMINVAL) {
+      mju_zero3(gradient);
+      break;
+    }
     mjtNum invK0 = 1. / k0;
     mjtNum invK1 = 1. / k1;
     mjtNum gk0[3] = {b[0]*invK0, b[1]*invK0, b[2]*invK0};
@@ -363,7 +387,11 @@ static void geomGradient(mjtNum gradient[3], const mjModel* m, const mjData* d,
     gradient[0] = gk0[0]*df_dk0 - gk1[0]*df_dk1;
     gradient[1] = gk0[1]*df_dk0 - gk1[1]*df_dk1;
     gradient[2] = gk0[2]*df_dk0 - gk1[2]*df_dk1;
-    mju_normalize3(gradient);
+    if (mju_norm3(gradient) < mjMINVAL) {
+      mju_zero3(gradient);
+    } else {
+      mju_normalize3(gradient);
+    }
     break;
 
   case mjGEOM_CYLINDER:
@@ -522,7 +550,7 @@ static void mapPose(const mjtNum xpos1[3], const mjtNum xquat1[4],
   mjtNum negpos[3], negquat[4], quat12[4];
   mju_negPose(negpos, negquat, xpos2, xquat2);
   mju_mulPose(pos12, quat12, negpos, negquat, xpos1, xquat1);
-  mju_quat2Mat(mat12, quat12);
+  mji_quat2Mat(mat12, quat12);
 }
 
 
@@ -559,7 +587,7 @@ static int addPreContact(mjtNum* points, mjPreContact* con, const mjtNum x[3],
 
   // validate normal - skip if gradient is degenerate (zero or near-zero)
   mjtNum norm_len = mju_normalize3(norm);
-  if (norm_len < mjMINVAL) {
+  if (!(norm_len >= mjMINVAL)) {
     return cnt;  // degenerate gradient, skip this contact
   }
 
@@ -571,7 +599,8 @@ static int addPreContact(mjtNum* points, mjPreContact* con, const mjtNum x[3],
   // construct contact
   con->dist = dist;
   mju_rotVecQuat(con->normal, norm, quat2);
-  mju_scl3(vec, con->normal, - 0.5 * dist);
+  mjtNum scl = flipNormal ? -0.5 * dist : 0.5 * dist;
+  mju_scl3(vec, con->normal, scl);
   mju_rotVecQuat(con->pos, x, quat2);
   mju_zero3(con->tangent);
   mju_addTo3(con->pos, pos2);
@@ -651,7 +680,8 @@ static mjtNum stepGradient(mjtNum x[3], const mjModel* m, const mjSDF* s,
 
     // if no improvement, early stop
     if (dist0 < dist) {
-      return dist;
+      mju_copy3(x, x0);
+      return dist0;
     }
   }
 
@@ -661,28 +691,33 @@ static mjtNum stepGradient(mjtNum x[3], const mjModel* m, const mjSDF* s,
 
 //---------------------------- bounding box vs sdf -------------------------------------------------
 
+// max distance from point to triangle vertices
+static mjtNum maxVertDist(const mjtNum triangle[9], const mjtNum p[3]) {
+  mjtNum diff[3], max_dist2 = 0;
+  for (int i = 0; i < 3; i++) {
+    mju_sub3(diff, triangle + 3*i, p);
+    max_dist2 = mju_max(max_dist2, mju_dot3(diff, diff));
+  }
+  return mju_sqrt(max_dist2);
+}
+
+
 // stricter triangle collision
 static int triangleIntersect(const mjtNum triangle[9], const mjModel* m,
                              const mjSDF* sdf, const mjData* d) {
   mjtNum edges[6];
   mjtNum normal[3], center[3];
-  mjtNum v[9], cross[9], p[3];
+  mjtNum v[9], cross[9], centroid[3], p[3];
   mjtNum kDistanceScl = 10.;
   mjtNum kMinHeight = 0.1;  // minimum tetrahedron height to avoid degeneracy
 
-  // triangle normal
-  mju_sub3(edges+0, triangle+3, triangle);
-  mju_sub3(edges+3, triangle+6, triangle);
-  mju_cross(normal, edges, edges+3);
-  mju_normalize3(normal);
-
   // triangle centroid
-  mju_scl3(p, triangle, 1./3.);
-  mju_addToScl3(p, triangle+3, 1./3.);
-  mju_addToScl3(p, triangle+6, 1./3.);
+  mju_scl3(centroid, triangle, 1./3.);
+  mju_addToScl3(centroid, triangle+3, 1./3.);
+  mju_addToScl3(centroid, triangle+6, 1./3.);
 
   // SDF distance at centroid
-  mjtNum dist_at_centroid = mjc_distance(m, d, sdf, p);
+  mjtNum dist_at_centroid = mjc_distance(m, d, sdf, centroid);
 
   // compute h = offset for fourth point
   mjtNum h = -dist_at_centroid/kDistanceScl;
@@ -690,20 +725,18 @@ static int triangleIntersect(const mjtNum triangle[9], const mjModel* m,
   // if |h| is too small, we'd create a degenerate (nearly-flat) tetrahedron
   // whose circumsphere would be gigantic; fall back to simpler triangle check
   if (mju_abs(h) < kMinHeight) {
-    // simple check: circumcircle of triangle
-    // compute triangle circumradius
-    mjtNum a = mju_dist3(triangle, triangle+3);
-    mjtNum b = mju_dist3(triangle+3, triangle+6);
-    mjtNum c = mju_dist3(triangle+6, triangle);
-    mjtNum s = (a + b + c) / 2.0;
-    mjtNum area = mju_sqrt(s * (s-a) * (s-b) * (s-c));
-    mjtNum circumradius = (a * b * c) / (4.0 * mju_max(area, mjMINVAL));
-
-    // check if centroid is within circumradius of the SDF
-    return dist_at_centroid < circumradius;
+    // check if centroid is within max vertex distance of the SDF
+    return dist_at_centroid < maxVertDist(triangle, centroid);
   }
 
+  // triangle normal
+  mju_sub3(edges+0, triangle+3, triangle);
+  mju_sub3(edges+3, triangle+6, triangle);
+  mju_cross(normal, edges, edges+3);
+  mju_normalize3(normal);
+
   // fourth point: triangle centroid pushed along normal
+  mju_copy3(p, centroid);
   mju_addToScl3(p, normal, -h);
 
   // circumsphere center (of tetrahedron formed by triangle + fourth point)
@@ -720,7 +753,7 @@ static int triangleIntersect(const mjtNum triangle[9], const mjModel* m,
   mjtNum denom = 2.*mju_dot3(v, cross);
   if (mju_abs(denom) < mjMINVAL) {
     // degenerate: fall back to simple distance check
-    return dist_at_centroid < mju_norm3(edges);
+    return dist_at_centroid < maxVertDist(triangle, centroid);
   }
   mju_scl3(center, center, 1./denom);
 
@@ -960,9 +993,9 @@ int mjc_HFieldSDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2
 // collision between a mesh and a signed distance field
 int mjc_MeshSDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtNum margin) {
   const mjtNum* pos1 = d->geom_xpos + 3*g1;
-  const mjtNum* mat1 = d->geom_xmat + 9*g1;
+  const mjtNum* quat1 = d->geom_xquat + 4*g1;
   const mjtNum* pos2 = d->geom_xpos + 3*g2;
-  const mjtNum* mat2 = d->geom_xmat + 9*g2;
+  const mjtNum* sdf_quat = d->geom_xquat + 4*g2;
 
   mjtNum offset[3], rotation[9];
   mjtNum points[3*mjMAXCONPAIR], dist2[mjMAXCONPAIR], candidate[3*mjMAXCONPAIR];
@@ -982,9 +1015,6 @@ int mjc_MeshSDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, 
   sdf.geomtype = &geomtype;
 
   // compute transformation from g1 to g2
-  mjtNum sdf_quat[4], quat1[4];
-  mju_mat2Quat(quat1, mat1);
-  mju_mat2Quat(sdf_quat, mat2);
   mapPose(pos1, quat1, pos2, sdf_quat, offset, rotation);
 
   // set up context for inline BVH processing
@@ -1039,9 +1069,9 @@ int mjc_MeshSDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, 
 // collision between two SDFs
 int mjc_SDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtNum margin) {
   const mjtNum* pos1  = d->geom_xpos + 3*g1;
-  const mjtNum* mat1  = d->geom_xmat + 9*g1;
+  const mjtNum* quat1 = d->geom_xquat + 4*g1;
   const mjtNum* pos2  = d->geom_xpos + 3*g2;
-  const mjtNum* mat2  = d->geom_xmat + 9*g2;
+  const mjtNum* quat2 = d->geom_xquat + 4*g2;
   const mjtNum* size1 = m->geom_aabb + 6*g1;
   const mjtNum* size2 = m->geom_aabb + 6*g2;
 
@@ -1057,11 +1087,8 @@ int mjc_SDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtN
   }
 
   // compute transformations from/to g1 to/from g2
-  mjtNum quat1[4], quat2[4];
   mjtNum offset21[3], rotation21[9], rotation12[9];
   mjtNum offset12[3], offset2[3], rotation2[9];
-  mju_mat2Quat(quat1, mat1);
-  mju_mat2Quat(quat2, mat2);
   mapPose(pos1, quat1, pos1, quat1, offset2, rotation2);
   mapPose(pos2, quat2, pos1, quat1, offset21, rotation21);
   mapPose(pos1, quat1, pos2, quat2, offset12, rotation12);
@@ -1168,9 +1195,8 @@ int mjc_SDF(const mjModel* m, mjData* d, mjPreContact* con, int g1, int g2, mjtN
     sdf.type = mjSDFTYPE_MIDSURFACE;
     cnt = addPreContact(contacts, con + cnt, x, pos2, quat2, dist2, cnt, m, &sdf, d, 0);
 
-    // SHOULD NOT OCCUR
-    if (cnt > mjMAXCONPAIR) {
-      mjERROR("too many contact points");
+    if (cnt >= mjMAXCONPAIR) {
+      break;
     }
   }
 
@@ -1272,10 +1298,8 @@ int mjc_FlexSDF(const mjModel* m, const mjData* d, mjPreContact* con, int* elem,
   sdf.geomtype = &geomtype;
 
   // get SDF pose (once for entire flex)
-  mjtNum sdf_quat[4];
   const mjtNum* sdf_pos = d->geom_xpos + 3*g;
-  const mjtNum* sdf_mat = d->geom_xmat + 9*g;
-  mju_mat2Quat(sdf_quat, sdf_mat);
+  const mjtNum* sdf_quat = d->geom_xquat + 4*g;
 
   // compute world-to-SDF transform (once for entire flex)
   mjtNum rotation[9], offset[3];

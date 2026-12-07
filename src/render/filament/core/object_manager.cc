@@ -18,7 +18,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include <filament/Engine.h>
 #include <filament/IndirectLight.h>
@@ -28,22 +27,29 @@
 #include <math/vec2.h>
 #include <mujoco/mujoco.h>
 #include "render/filament/core/builtins.h"
+#include "render/filament/support/filament_util.h"
 #include "user/user_resource.h"
 
 namespace mujoco {
-
-std::string ResolveFilamentAssetPath(const std::string& filename) {
-  std::string path = "filament:" + filename;
-  return path;
-}
 
 static filament::Material* LoadMaterial(filament::Engine* engine,
                                         std::string_view filename) {
   const std::string path = ResolveFilamentAssetPath(std::string(filename));
   mjResource* resource =
       mju_openResource("", path.c_str(), nullptr, nullptr, 0);
+  if (!resource) {
+    mju_error("Failed to open filament asset '%.*s' at '%s'",
+              static_cast<int>(filename.size()), filename.data(), path.c_str());
+    return nullptr;
+  }
   void* payload = nullptr;
   int size = mju_readResource(resource, const_cast<const void**>(&payload));
+  if (size <= 0 || !payload) {
+    mju_error("Failed to read filament asset '%.*s' (size=%d)",
+              static_cast<int>(filename.size()), filename.data(), size);
+    mju_closeResource(resource);
+    return nullptr;
+  }
   filament::Material::Builder material_builder;
   material_builder.package(payload, size);
   filament::Material* material = material_builder.build(*engine);
@@ -52,15 +58,18 @@ static filament::Material* LoadMaterial(filament::Engine* engine,
 };
 
 ObjectManager::ObjectManager(filament::Engine* engine) : engine_(engine) {
+  builtins_ = std::make_unique<Builtins>(engine_);
+
   materials_[kPbr] = LoadMaterial(engine, "pbr.filamat");
   materials_[kPbrPacked] = LoadMaterial(engine, "pbr_packed.filamat");
   materials_[kPbrTransparent] = LoadMaterial(engine, "pbr_transparent.filamat");
   materials_[kPbrPackedTransparent] =
       LoadMaterial(engine, "pbr_packed_transparent.filamat");
+  materials_[kPbrReflect] = LoadMaterial(engine, "pbr_reflect.filamat");
+  materials_[kPbrPackedReflect] =
+      LoadMaterial(engine, "pbr_packed_reflect.filamat");
   materials_[kPhong2d] = LoadMaterial(engine, "phong_2d.filamat");
   materials_[kPhong2dFade] = LoadMaterial(engine, "phong_2d_fade.filamat");
-  materials_[kPhong2dReflect] =
-      LoadMaterial(engine, "phong_2d_reflect.filamat");
   materials_[kPhong2dUv] = LoadMaterial(engine, "phong_2d_uv.filamat");
   materials_[kPhong2dUvFade] = LoadMaterial(engine, "phong_2d_uv_fade.filamat");
   materials_[kPhong2dUvReflect] =
@@ -77,6 +86,7 @@ ObjectManager::ObjectManager(filament::Engine* engine) : engine_(engine) {
   materials_[kUnlitSegmentation] =
       LoadMaterial(engine, "unlit_segmentation.filamat");
   materials_[kDecor] = LoadMaterial(engine, "decor.filamat");
+  materials_[kDecorFade] = LoadMaterial(engine, "decor_fade.filamat");
   materials_[kUnlitDepth] = LoadMaterial(engine, "unlit_depth.filamat");
   materials_[kUnlitUi] = LoadMaterial(engine, "unlit_ui.filamat");
   materials_[kOutlineComposite] =
@@ -84,6 +94,7 @@ ObjectManager::ObjectManager(filament::Engine* engine) : engine_(engine) {
   materials_[kOutlineFlatten] = LoadMaterial(engine, "outline_flatten.filamat");
   materials_[kOutlineJumpFlood] =
       LoadMaterial(engine, "outline_jumpflood.filamat");
+  materials_[kHaze] = LoadMaterial(engine, "haze.filamat");
 
   static uint8_t black_rgb[3] = {0, 0, 0};
   static uint8_t white_rgb[3] = {255, 255, 255};
@@ -113,7 +124,7 @@ ObjectManager::ObjectManager(filament::Engine* engine) : engine_(engine) {
   fallback_textures_[mjTEXROLE_OPACITY] = fallback_white_;
   fallback_textures_[mjTEXROLE_OCCLUSION] = fallback_white_;
   fallback_textures_[mjTEXROLE_ROUGHNESS] = fallback_white_;
-  fallback_textures_[mjTEXROLE_METALLIC] = fallback_black_;
+  fallback_textures_[mjTEXROLE_METALLIC] = fallback_white_;
   fallback_textures_[mjTEXROLE_NORMAL] = fallback_normal_;
   fallback_textures_[mjTEXROLE_EMISSIVE] = fallback_white_;
   fallback_textures_[mjTEXROLE_ORM] = fallback_orm_;
@@ -140,20 +151,8 @@ filament::Material* ObjectManager::GetMaterial(MaterialType type) const {
   return materials_[type];
 }
 
-Builtins* ObjectManager::GetBuiltins(int nstack, int nslice, int nquad) {
-  // Assumes nstack, nslice, and nquad are non-negative and less than 2^20.
-  std::uint64_t key = (static_cast<uint64_t>(nstack) << 20) |
-                      (static_cast<uint64_t>(nslice) << 40) |
-                      static_cast<uint64_t>(nquad);
-
-  auto iter = builtins_.find(key);
-  if (iter == builtins_.end()) {
-    auto builtins = std::make_unique<Builtins>(engine_, nstack, nslice, nquad);
-    Builtins* ptr = builtins.get();
-    builtins_[key] = std::move(builtins);
-    return ptr;
-  }
-  return iter->second.get();
+Builtins* ObjectManager::GetBuiltins() {
+  return builtins_.get();
 }
 
 const filament::Texture* ObjectManager::GetFallbackTexture(

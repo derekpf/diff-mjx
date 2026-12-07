@@ -4,13 +4,16 @@ Types
 
 MuJoCo defines a large number of types:
 
-- Two :ref:`primitive types<tyPrimitive>`.
+- Four :ref:`primitive types<tyPrimitive>`: :ref:`mjtNum<mjtNum>`, :ref:`mjtByte<mjtByte>`, :ref:`mjtBool<mjtBool>`, and
+  :ref:`mjtSize<mjtSize>`.
+
 - :ref:`C enum types<tyEnums>` used to define categorical values. These can be classified as:
 
   - Enums used in :ref:`mjModel<tyModelEnums>`.
   - Enums used in :ref:`mjData<tyDataEnums>`.
   - Enums for abstract :ref:`visualization<tyVisEnums>`.
-  - Enums used by the :ref:`renderer<tyRenderEnums>`.
+  - Enums used by the :ref:`classic renderer<tyRenderEnums>`.
+  - Enums used by the :ref:`filament renderer<tyFilamentRenderEnums>`.
   - Enums used by the :ref:`mjUI<tyUIEnums>` user interface package.
   - Enums used by :ref:`engine plugins<tyPluginEnums>`.
   - Enums used for :ref:`procedural model manipulation<tySpecEnums>`.
@@ -31,7 +34,8 @@ MuJoCo defines a large number of types:
   - :ref:`Auxiliary struct types<tyAuxStructure>`, also used by the engine.
   - Structs for collecting :ref:`simulation statistics<tyStatStructure>`.
   - Structs for :ref:`abstract visualization<tyVisStructure>`.
-  - Structs used by the :ref:`renderer<tyRenderStructure>`.
+  - Structs used by the :ref:`classic renderer<tyRenderStructure>`.
+  - Structs used by the :ref:`filament renderer<tyFilamentRenderStructure>`.
   - Structs used by the :ref:`UI framework<tyUIStructure>`.
   - Structs used for :ref:`procedural model manipulation<tySpecStructure>`.
   - Structs used by :ref:`engine plugins<tyPluginStructure>`.
@@ -293,6 +297,16 @@ Equality constraint types. These values are used in ``m->eq_type``.
 .. mujoco-include:: mjtEq
 
 
+.. _mjtTendon:
+
+mjtTendon
+~~~~~~~~~
+
+Tendon types. These values are used in ``m->tendon_type``.
+
+.. mujoco-include:: mjtTendon
+
+
 .. _mjtWrap:
 
 mjtWrap
@@ -341,6 +355,27 @@ mjtBias
 Actuator bias types. These values are used in ``m->actuator_biastype``.
 
 .. mujoco-include:: mjtBias
+
+
+.. _mjtCtrlChart:
+
+mjtCtrlChart
+~~~~~~~~~~~~
+
+Orientation input charts of so3 actuators. These values are used in ``m->actuator_ctrlspec``.
+
+.. mujoco-include:: mjtCtrlChart
+
+
+.. _mjtCtrlInput:
+
+mjtCtrlInput
+~~~~~~~~~~~~
+
+Input bitflags of actuators: the input subset of pid and dcmotor actuators, and the declared input of actuators with
+fixed or affine gain. These values are used in ``m->actuator_ctrlspec``.
+
+.. mujoco-include:: mjtCtrlInput
 
 
 .. _mjtObj:
@@ -457,6 +492,26 @@ Types of flex self-collisions midphase.
 .. mujoco-include:: mjtFlexSelf
 
 
+.. _mjtFricMix:
+
+mjtFricMix
+~~~~~~~~~~
+
+Friction mixing rules for equal-priority contact pairs. Used in ``m->opt.fricmix``.
+
+.. mujoco-include:: mjtFricMix
+
+
+.. _mjtSolMix:
+
+mjtSolMix
+~~~~~~~~~
+
+Solver parameter mixing rules for equal-priority contact pairs. Used in ``m->opt.solmix``.
+
+.. mujoco-include:: mjtSolMix
+
+
 .. _mjtSDFType:
 
 mjtSDFType
@@ -563,6 +618,8 @@ mjtLogTopic
 Topic identifiers for informational messages. Used with :ref:`mju_info` for topic-based filtering.
 Topic 0 (``mjTOPIC_NONE``) always passes through the default handler's filter. Other topics must be enabled in
 the :ref:`mjLogConfig` bitmask. Since topics are 1-indexed, the bitmask for topic ``t`` is ``(1 << (t - 1))``.
+The number of filterable topics is given by ``mjNTOPIC``, which is also the length of the string array
+:ref:`mjTOPICSTRING`.
 
 .. mujoco-include:: mjtLogTopic
 
@@ -625,6 +682,7 @@ mjtLabel
 ~~~~~~~~
 
 These are the abstract visualization elements that can have text labels. Used in ``mjvOption.label``.
+The corresponding string array is :ref:`mjLABELSTRING`.
 
 .. mujoco-include:: mjtLabel
 
@@ -635,6 +693,7 @@ mjtFrame
 ~~~~~~~~
 
 These are the MuJoCo objects whose spatial frames can be rendered. Used in ``mjvOption.frame``.
+The corresponding string array is :ref:`mjFRAMESTRING`.
 
 .. mujoco-include:: mjtFrame
 
@@ -645,7 +704,7 @@ mjtVisFlag
 ~~~~~~~~~~
 
 These are indices in the array ``mjvOption.flags``, whose elements enable/disable the visualization of the
-corresponding model or decoration element.
+corresponding model or decoration element. The corresponding string array is :ref:`mjVISSTRING`.
 
 .. mujoco-include:: mjtVisFlag
 
@@ -656,6 +715,7 @@ mjtRndFlag
 ~~~~~~~~~~
 
 These are indices in the array ``mjvScene.flags``, whose elements enable/disable OpenGL rendering effects.
+The corresponding string array is :ref:`mjRNDSTRING`.
 
 .. mujoco-include:: mjtRndFlag
 
@@ -737,7 +797,7 @@ These are the possible font types.
 mjrPixelFormat
 ~~~~~~~~~~~~~~
 
-There are the possible values:
+These are the possible values:
 
 .. mujoco-include:: mjrPixelFormat
 
@@ -746,7 +806,7 @@ There are the possible values:
 mjrVertexAttributeUsage
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-There are the possible values:
+These are the possible values:
 
 .. mujoco-include:: mjrVertexAttributeUsage
 
@@ -755,7 +815,7 @@ There are the possible values:
 mjrVertexAttributeType
 ~~~~~~~~~~~~~~~~~~~~~~
 
-There are the possible values:
+These are the possible values:
 
 .. mujoco-include:: mjrVertexAttributeType
 
@@ -764,7 +824,7 @@ There are the possible values:
 mjrIndexType
 ~~~~~~~~~~~~
 
-There are the possible values:
+These are the possible values:
 
 .. mujoco-include:: mjrIndexType
 
@@ -776,6 +836,84 @@ mjrMeshPrimitiveType
 There are the possible values:
 
 .. mujoco-include:: mjrMeshPrimitiveType
+
+
+.. _tyFilamentRenderEnums:
+
+Filament Rendering
+^^^^^^^^^^^^^^^^^^
+
+The enums below are defined in `mjrfilament.h <https://github.com/google-deepmind/mujoco/blob/main/include/mujoco/mjrfilament.h>`__.
+
+
+.. _mjrGraphicsApi:
+
+mjrGraphicsApi
+~~~~~~~~~~~~~~
+
+The underlying graphics API to use for Filament rendering.
+
+.. mujoco-include:: mjrGraphicsApi
+
+
+.. _mjrDrawMode:
+
+mjrDrawMode
+~~~~~~~~~~~
+
+High-level control for how to draw objects in the scene for Filament rendering.
+
+.. mujoco-include:: mjrDrawMode
+
+
+.. _mjrQuality:
+
+mjrQuality
+~~~~~~~~~~
+
+Rendering quality level that affects performance and visual fidelity for different options.
+
+.. mujoco-include:: mjrQuality
+
+
+.. _mjrToneMapper:
+
+mjrToneMapper
+~~~~~~~~~~~~~
+
+Tone mapping operators available to use for color grading during post-processing.
+
+.. mujoco-include:: mjrToneMapper
+
+
+.. _mjrShadowType:
+
+mjrShadowType
+~~~~~~~~~~~~~
+
+Types of shadow algorithms available to use.
+
+.. mujoco-include:: mjrShadowType
+
+
+.. _mjrAmbientOcclusionType:
+
+mjrAmbientOcclusionType
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Types of ambient occlusion algorithms available to use.
+
+.. mujoco-include:: mjrAmbientOcclusionType
+
+
+.. _mjrDitheringType:
+
+mjrDitheringType
+~~~~~~~~~~~~~~~~
+
+Types of dithering algorithms available to use.
+
+.. mujoco-include:: mjrDitheringType
 
 
 .. _tyUIEnums:
@@ -879,6 +1017,26 @@ Whether to align free joints with the inertial frame.
 
 .. mujoco-include:: mjtAlignFree
 
+.. _mjtPassthrough:
+
+mjtPassthrough
+~~~~~~~~~~~~~~
+
+Which assets the compiler leaves :ref:`by reference<CAssetReference>` instead of loading into :ref:`mjModel`, a
+bitmask; see :ref:`compiler/passthrough<compiler-passthrough>`.
+
+.. mujoco-include:: mjtPassthrough
+
+.. _mjtEmbed:
+
+mjtEmbed
+~~~~~~~~
+
+Whether an asset's payload is in the model or the asset is :ref:`by reference<CAssetReference>`; see
+:ref:`texture/embed<asset-texture-embed>`.
+
+.. mujoco-include:: mjtEmbed
+
 .. _mjtInertiaFromGeom:
 
 mjtInertiaFromGeom
@@ -915,6 +1073,15 @@ Type of built-in procedural mesh.
 
 .. mujoco-include:: mjtMeshBuiltin
 
+.. _mjtFlexSection:
+
+mjtFlexSection
+~~~~~~~~~~~~~~
+
+Cross-section of 1D flex :ref:`elasticity<flex-elasticity>`, see :ref:`section<flex-elasticity-section>`.
+
+.. mujoco-include:: mjtFlexSection
+
 .. _mjtConflict:
 
 mjtConflict
@@ -923,6 +1090,26 @@ mjtConflict
 Conflict resolution mode for attach.
 
 .. mujoco-include:: mjtConflict
+
+.. _mjtScaling:
+
+mjtScaling
+~~~~~~~~~~
+
+Physical policy of a frame's :ref:`scale<frame-scale>`, see :ref:`scaling<frame-scaling>`.
+
+.. mujoco-include:: mjtScaling
+
+.. _mjtActuator:
+
+mjtActuator
+~~~~~~~~~~~
+
+The :ref:`actuator element<actuator>` an actuator is written with: :ref:`general<actuator-general>` or one of its
+:ref:`shortcuts<CActShortcuts>`. Set by the ``mjs_setTo*`` functions and by the parser; shortcut parameters are inherited
+only from a default written with the same shortcut.
+
+.. mujoco-include:: mjtActuator
 
 
 .. _mjtCTimer:
@@ -1286,6 +1473,16 @@ This structure specifies the attributes for a single vertex.
 
 
 
+.. _mjrRendererInfo:
+
+mjrRendererInfo
+~~~~~~~~~~~~~~~
+
+This structure contains information about the available renderer and its current context.
+
+.. mujoco-include:: mjrRendererInfo
+
+
 .. _mjrContext:
 
 mjrContext
@@ -1294,6 +1491,432 @@ mjrContext
 This structure contains the custom OpenGL rendering context, with the ids of all OpenGL resources uploaded to the GPU.
 
 .. mujoco-include:: mjrContext
+
+
+.. _tyFilamentRenderStructure:
+
+Filament Rendering
+^^^^^^^^^^^^^^^^^^
+
+The names of these struct types are prefixed with ``mjrf``. They are defined in
+`mjrfilament.h <https://github.com/google-deepmind/mujoco/blob/main/include/mujoco/mjrfilament.h>`__.
+
+There are seven key types defined by this API: :ref:`mjrfContext<mjrfContext>`, :ref:`mjrfTexture<mjrfTexture>`,
+:ref:`mjrfMesh<mjrfMesh>`, :ref:`mjrfLight<mjrfLight>`, :ref:`mjrfRenderable<mjrfRenderable>`,
+:ref:`mjrfScene<mjrfScene>`, and :ref:`mjrfRenderTarget<mjrfRenderTarget>`.
+
+Each object is created using a `create` function and destroyed using a `destroy` function, e.g. `mjrf_createTexture` and
+`mjrf_destroyTexture`. All objects require a :ref:`Context<mjrfContext>` in order to be created (with the exception of
+the :ref:`Context<mjrfContext>` object itself). Additionally, the `create` functions accept a pointer to a configuration
+struct (e.g. `mjrTextureConfig`) which describes the parameters for the object to be created. Each of these structs has
+a corresponding `default` function (e.g. `mjrf_defaultTextureConfig`) which can be used to initialize the struct to
+default values. The default values are assumed to be `0` or `NULL` unless otherwise specified.
+
+
+.. _mjrfContext:
+
+mjrfContext
+~~~~~~~~~~~
+
+The Context is the main entry point for the filament rendering library. It manages all the core filament objects that
+are responsible for the rendering of an image. All other objects (e.g. Textures, Meshes, Scenes, etc.) need a Context in
+order to be created.
+
+Otherwise, the main function to use with the Context is :ref:`mjrf_render()<mjrf_render>` which performs the actual
+rendering of an image.
+
+Filament uses a separate thread for rendering. However, despite that, this API is not thread-safe; calls are expected to
+be made from a single thread. Due to the asynchronous nature of filament, some APIs provide handles or callbacks to
+signal when an operation is complete. (Note: for WASM builds, filament does not use a separate thread.)
+
+There are two key differences between the :ref:`mjrfContext<mjrfContext>` and the classic :ref:`mjrContext<mjrContext>`.
+Firstly, the filament context will manage the underlying graphics context itself. This means users do not need to
+initialize EGL or similar libraries beforehand. Secondly, the filament context is independent of a MuJoCo model. That
+means you can use a single :ref:`mjrfContext<mjrfContext>` instance to render images for multiple models.
+
+.. _mjrfContextConfig:
+
+mjrfContextConfig
+~~~~~~~~~~~~~~~~~
+
+Parameters for creating :ref:`filament graphics context<mjrfContext>`.
+
+.. mujoco-include:: mjrfContextConfig
+
+
+.. _mjrfTexture:
+
+mjrfTexture
+~~~~~~~~~~~
+
+A texture is a 2D or 3D (cubemap) image that adds visual detail to a rendered model, such as color or bumpiness, without
+increasing geometric complexity. A texture is simply a memory buffer holds pixel data, as well as metadata such as the
+dimensions of the image or the format of the pixels (e.g. 8-bit RGB).
+
+.. _mjrfTextureConfig:
+
+mjrfTextureConfig
+~~~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`texture<mjrfTexture>`.
+
+.. mujoco-include:: mjrfTextureConfig
+
+
+.. _mjrfTextureData:
+
+mjrfTextureData
+~~~~~~~~~~~~~~~
+
+Binary data payload for a :ref:`texture<mjrfTexture>`.
+
+.. mujoco-include:: mjrfTextureData
+
+
+.. _mjrfMesh:
+
+mjrfMesh
+~~~~~~~~
+
+A mesh describes the surface geometry of an object to be rendered. It is defined as a collection of vertices (i.e. a
+VertexBuffer), a set of indices (i.e. an IndexBuffer) that describes the order in which the vertices should be
+processed, and a primitive type that defined how the vertices are to be interpreted (e.g. triangles, lines, etc.) when
+rendering the surface.
+
+Filament does not directly support normals. Instead, it encodes the normal, tangent, and bitangent into a 4-component
+quaternion describing the "orientation" of the vertex. Ideally, you should preprocess your assets to generate this data
+offline, but we will compute it on the fly if needed (at a performance cost).
+
+Vertex data may or may not be interleaved. Interleaved data assumes that the attributes are packed in the order
+specified in the attributes array, with no padding in-between. Additionally, the `data` pointer for each attribute is
+assumed to point to the first element of that type. For non-interleaved data, each attribute is assumed to be stored in
+a separate array.
+
+Additionally, the bounds of the mesh should be computed in order to allow the filament renderer to perform frustum-based
+culling. Alternatively, the bounds can be computed at runtime (though there is a small performance cost). If no bounds
+are provided (or calculated), then frustum culling will not be performed.
+
+
+.. _mjrfMeshConfig:
+
+mjrfMeshConfig
+~~~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`mesh<mjrfMesh>`.
+
+.. mujoco-include:: mjrfMeshConfig
+
+
+.. _mjrfMeshData:
+
+mjrfMeshData
+~~~~~~~~~~~~
+
+Binary data for a :ref:`mesh<mjrfMesh>`.
+
+.. mujoco-include:: mjrfMeshData
+
+
+.. _mjrfScene:
+
+mjrfScene
+~~~~~~~~~
+
+A Scene is a collection of :ref:`Lights<mjrfLight>` and :ref:`Renderables<mjrfRenderable>` that describes what is to be
+rendered.
+
+
+.. _mjrfSceneParams:
+
+mjrfSceneParams
+~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`scene<mjrfScene>`.
+
+.. mujoco-include: mjrfSceneParams
+
+
+.. _mjrfLight:
+
+mjrfLight
+~~~~~~~~~
+
+A light is a source of illumination. (Without lights, a rendered image will be completely black.) There are several
+different types of lights such as directional, spot, point, and image lights.
+
+The primary light in a scene is the image light (also sometimes known as the environment light). This is a light that
+"surrounds" the entire scene and is defined as a 3D texture. Each "pixel" of the cubemap is interpreted as the color of
+projected into the scene from a particular direction.
+
+The texture used for image-based lighting can be generated using filament's `cmgen` tool. The tool should be configured
+to output a KTX file from your source image. This tool calculates additional data (i.e. the spherical harmonics) and
+encodes that information into the KTX file.
+
+Directional lights are the next most common type of light and is usually used to simulate the sun; a uniformly colored
+light that is emitted in a single direction.
+
+Filament only supports a single image and directional light. You can define as many point or spot lights as you want.
+Each light source (except image based lights) may or may not cast shadows. Each shadow-casting light incurs a
+performance cost.
+
+
+.. _mjrfLightParams:
+
+mjrfLightParams
+~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`light<mjrfLight>`.
+
+.. mujoco-include:: mjrfLightParams
+
+
+.. _mjrfRenderable:
+
+mjrfRenderable
+~~~~~~~~~~~~~~
+
+A renderable is a single object that is to be drawn. It is defined as a combination of a :ref:`mjrfMesh<mjrfMesh>`
+(i.e. the shape or surface geometry, as described above) and a :ref:`mjrfMaterial<mjrfMaterial>` (i.e. a description of
+how the surface interacts with lights to product the final visual appearance).
+
+
+.. _mjrfRenderableParams:
+
+mjrfRenderableParams
+~~~~~~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`renderable<mjrfRenderable>`.
+
+.. mujoco-include:: mjrfRenderableParams
+
+
+.. _mjrfMaterial:
+
+mjrfMaterial
+~~~~~~~~~~~~
+
+Materials describe the properties of the surface of a renderable, effectively dictating how the surface interacts with
+lights to produce a final pixel color in the output image. Different lighting models will be applied to the surface
+depending on the values of the material properties. There there are three lighting models currently supported:
+
+1. Metallic-roughness (PBR): this is the preferred model for rendering models based standard
+metallic-roughness workflows.
+
+2. Specular-glossiness (non-PBR): this is a legacy model designed to be compatible with classic
+:ref:`mjr<ClassicRendering>` renderer, though it is not 100% identical.
+
+3. Unlit: this model ignores lighting and is used for rendering UX or decorative elements like
+contact forces and labels.
+
+.. mujoco-include:: mjrfMaterial
+
+
+.. _mjrfRenderTarget:
+
+mjrfRenderTarget
+~~~~~~~~~~~~~~~~
+
+A RenderTarget is a memory buffer that holds the results of a rendering operation. (This is an alternative to rendering
+directly to the screen.)
+
+
+.. _mjrfRenderTargetConfig:
+
+mjrfRenderTargetConfig
+~~~~~~~~~~~~~~~~~~~~~~
+
+Parameters for creating a :ref:`render target<mjrfRenderTarget>`.
+
+.. mujoco-include:: mjrfRenderTargetConfig
+
+
+.. _mjrfRenderRequest:
+
+mjrfRenderRequest
+~~~~~~~~~~~~~~~~~
+
+A single rendering operation.
+
+.. mujoco-include:: mjrfRenderRequest
+
+
+.. _mjrfReadRequest:
+
+mjrfReadRequest
+~~~~~~~~~~~~~~~~~~~~~
+
+A single pixel read operation.
+
+.. mujoco-include:: mjrfReadRequest
+
+
+.. _mjrfFrameStats:
+
+mjrfFrameStats
+~~~~~~~~~~~~~~
+
+Information about a single frame of rendering.
+
+.. mujoco-include:: mjrfFrameStats
+
+
+.. _mjrfAmbientOcclusionOpts:
+
+mjrfAmbientOcclusionOpts
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Rendering options for ambient occlusion. Ambient occlusion is a rendering effect that simulates the blocking of ambient
+light in small spaces.
+
+.. mujoco-include:: mjrfAmbientOcclusionOpts
+
+
+.. _mjrfAntialiasingOpts:
+
+mjrfAntialiasingOpts
+~~~~~~~~~~~~~~~~~~~~
+
+Rendering options for antialiasing used to reduce or eliminate the jagged appearance of lines and edges in a rendered
+image.
+
+.. mujoco-include:: mjrfAntialiasingOpts
+
+
+.. _mjrfBloomOpts:
+
+mjrfBloomOpts
+~~~~~~~~~~~~~
+
+Rendering options for bloom effects. This effect simulates the scattering of intense lights by cameras or the human eye.
+
+.. mujoco-include:: mjrfBloomOpts
+
+
+.. _mjrfColorGradingOpts:
+
+mjrfColorGradingOpts
+~~~~~~~~~~~~~~~~~~~~
+
+Rendering options for color grading (e.g. tone mapping, color correction, etc.). Color grading allows you to adjust the
+final appearance of a rendered image by adjusting parameters such as exposure, contrast, saturation, and white
+balance. It also determines how the HDR (high dynamic range) colours processed by the GPU are converted to LDR (low
+dynamic range) colours that can be displayed on a monitor.
+
+.. mujoco-include:: mjrfColorGradingOpts
+
+
+.. _mjrfDepthOfFieldOpts:
+
+mjrfDepthOfFieldOpts
+~~~~~~~~~~~~~~~~~~~~
+
+Rendering options for depth of field effects for simulating camera focus.
+
+.. mujoco-include:: mjrfDepthOfFieldOpts
+
+
+.. _mjrfDitheringOpts:
+
+mjrfDitheringOpts
+~~~~~~~~~~~~~~~~~
+
+Rendering options for dithering effects. Helps improve smoothness of gradients by adding noise into the final rendered
+image.
+
+.. mujoco-include:: mjrfDitheringOpts
+
+
+.. _mjrfFogOpts:
+
+mjrfFogOpts
+~~~~~~~~~~~
+
+Rendering options for fog effects which can help with depth perception and reduces any "popping" of distance objects.
+
+.. mujoco-include:: mjrfFogOpts
+
+
+.. _mjrfHazeOpts:
+
+mjrfHazeOpts
+~~~~~~~~~~~~
+
+Rendering options for haze effects. The haze is a special effect that can be added infinite planes such that they blend
+nicely with the skybox.
+
+.. mujoco-include:: mjrfHazeOpts
+
+
+.. _mjrfHeadlightOpts:
+
+mjrfHeadlightOpts
+~~~~~~~~~~~~~~~~~
+
+Rendering options for the headlight. The headlight is a special "extra" light that can be used to inspect areas of the
+scene that are dimly lit.
+
+.. mujoco-include:: mjrfHeadlightOpts
+
+
+.. _mjrfMaterialOpts:
+
+mjrfMaterialOpts
+~~~~~~~~~~~~~~~~
+
+Rendering options for configuring how the shader materials interpret material properties such as color, specularity,
+etc.
+
+.. mujoco-include:: mjrfMaterialOpts
+
+
+.. _mjrfReflectionOpts:
+
+mjrfReflectionOpts
+~~~~~~~~~~~~~~~~~~
+
+Rendering options for reflections. Reflections can only be applied to planes with that have a reflective material.
+
+.. mujoco-include:: mjrfReflectionOpts
+
+
+.. _mjrfShadowOpts:
+
+mjrfShadowOpts
+~~~~~~~~~~~~~~
+
+Rendering options for shadows including whether to use hard or soft shadows.
+
+.. mujoco-include:: mjrfShadowOpts
+
+
+.. _mjrfSkyboxOpts:
+
+mjrfSkyboxOpts
+~~~~~~~~~~~~~~
+
+Rendering options for the skybox.
+
+.. mujoco-include:: mjrfSkyboxOpts
+
+
+.. _mjrfVignetteOpts:
+
+mjrfVignetteOpts
+~~~~~~~~~~~~~~~~
+
+Rendering options for vignette effects which darkens the edges of an image similar to a camera lens.
+
+.. mujoco-include:: mjrfVignetteOpts
+
+
+.. _mjrfRenderOpts:
+
+mjrfRenderOpts
+~~~~~~~~~~~~~~
+
+All rendering options combined into a single struct.
+
+.. mujoco-include:: mjrfRenderOpts
 
 
 .. _tyUIStructure:
@@ -1515,6 +2138,15 @@ mjsFlex
 ~~~~~~~
 
 Flex specification.
+
+The experimental integer ``elastic3d`` selects the material for non-interpolated 3D flexes: ``0`` (the default) is
+Saint Venant-Kirchhoff (StVK) elasticity, and ``1`` is simplified Stable Neo-Hookean (SNH) elasticity. Other values are rejected.
+SNH requires the :ref:`discrete integrator<option-integrator>`. The setting is available only through :ref:`mjSpec`,
+with no MJCF attribute. Specs with SNH enabled cannot be saved to MJCF; compiled models can be saved to MJB.
+SNH projects each element's material Hessian to positive semidefiniteness before mapping it to vertex coordinates.
+The discrete solver and Rayleigh damping reuse this projected operator. Energy and elastic forces are unchanged and
+remain defined through inversion. Material damping has non-positive instantaneous power, but projection does not
+guarantee inversion-free motion or stability at arbitrary timesteps.
 
 .. mujoco-include:: mjsFlex
 
@@ -1818,6 +2450,47 @@ This data structure defines an encoder. It contains a set of callbacks used for 
 
 
 
+.. _tyBatchStructure:
+
+Batched simulation
+^^^^^^^^^^^^^^^^^^
+
+These types are used by the :ref:`batch API<Batchedsimulation>`, declared in `mjbatch.h
+<https://github.com/google-deepmind/mujoco/blob/main/include/mujoco/mjbatch.h>`__.
+
+
+.. _mjBatch:
+
+mjBatch
+~~~~~~~
+
+An opaque handle to ``nsim`` simulations of one model and the thread pool that runs them, created by
+:ref:`mjb_makeBatch` and freed by :ref:`mjb_deleteBatch`. See :ref:`Batched simulation<siBatch>`.
+
+
+.. _mjBatchConfig:
+
+mjBatchConfig
+~~~~~~~~~~~~~
+
+The parameters of :ref:`mjb_makeBatch`, set to their defaults by :ref:`mjb_defaultConfig`.
+
+.. mujoco-include:: mjBatchConfig
+
+
+.. _mjBatchRecord:
+
+mjBatchRecord
+~~~~~~~~~~~~~
+
+A field or state recorded by :ref:`mjb_rollout` after every substep. ``buf`` holds ``n x nstep x size`` values for the
+``n`` simulations of the call, in call order, where ``size`` is the field's number of elements per simulation, or
+``mj_stateSize(m, spec)`` for a state given by the :ref:`mjtState` bits ``spec``, in which case the values are
+:ref:`mjtNum`.
+
+.. mujoco-include:: mjBatchRecord
+
+
 
 .. _tyFunction:
 
@@ -2026,12 +2699,13 @@ mjfDecode
 
 .. code-block:: C
 
-   typedef mjSpec* (*mjfDecode)(mjResource* resource, const mjVFS* vfs);
+   typedef mjSpec* (*mjfDecode)(mjResource* resource, const mjVFS* vfs, char* error, int error_sz);
 
 
 This callback is given an opened resource, and is responsible for decoding it into a :ref:`mjSpec`.
 Ownership of the resource and the returned spec is responsibility of the caller.
-When decoding fails, the callback should return NULL.
+When decoding fails, the callback should return NULL and, if ``error`` is not NULL, write a description of the
+failure into ``error`` (of size ``error_sz``).
 
 .. _mjfCanDecode:
 
@@ -2060,6 +2734,27 @@ mjfEncode
 This callback populates the :ref:`mjResource<mjResource>` `data` member with bytes representing the
 given spec in the format associated with the owning plugin. This may be called with the associated
 compiled :ref:`mjModel`.
+
+
+.. _tyBatchCallbacks:
+
+Batch callbacks
+^^^^^^^^^^^^^^^
+
+This function type is used by the :ref:`batch API<Batchedsimulation>`.
+
+
+.. _mjfBatchFunc:
+
+mjfBatchFunc
+~~~~~~~~~~~~
+
+.. code-block:: C
+
+   typedef void (*mjfBatchFunc)(const mjModel* m, mjData* d, int sim, void* arg);
+
+This is the function type run by :ref:`mjb_apply` on simulation ``sim``, on a batch thread. The model has the
+simulation's per-simulation fields applied, and ``d`` holds its state.
 
 
 .. _tyNotes:

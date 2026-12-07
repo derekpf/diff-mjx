@@ -16,6 +16,11 @@
 
 #include "src/engine/engine_sleep.h"
 
+#include <atomic>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -23,6 +28,7 @@
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <mujoco/mjmodel.h>
+#include <mujoco/mjplugin.h>
 #include <mujoco/mujoco.h>
 #include "test/fixture.h"
 
@@ -242,7 +248,7 @@ TEST_F(SleepTest, WakingUnaffectedBySleeping) {
   for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
     m->opt.jacobian = jacobian;
     for (mjtIntegrator integrator :  // TODO: b/457674312 - Add support for RK4.
-         {mjINT_EULER, mjINT_IMPLICITFAST, mjINT_IMPLICIT}) {
+         {mjINT_EULER, mjINT_IMPLICITFAST, mjINT_IMPLICIT, mjINT_DISCRETE}) {
       m->opt.integrator = integrator;
 
       // make data with sleeping enabled
@@ -352,7 +358,7 @@ TEST_F(SleepTest, SleepingUnaffectedByWaking) {
 
     // TODO: b/457674312 - Add support for RK4.
     for (mjtIntegrator integrator :
-         {mjINT_EULER, mjINT_IMPLICITFAST, mjINT_IMPLICIT}) {
+         {mjINT_EULER, mjINT_IMPLICITFAST, mjINT_IMPLICIT, mjINT_DISCRETE}) {
       m->opt.integrator = integrator;
 
       // make data with sleeping enabled
@@ -501,10 +507,10 @@ TEST_F(SleepTest, Equality) {
   mj_deleteModel(m);
 }
 
-// Test that the midpoint integrator doesn't break the sleep qvel=0 invariant.
-// A standalone free body (eligible for midpoint) with high viscosity should
+// Test that the free-body implicit (gyroscopic) solve doesn't break the sleep
+// qvel=0 invariant. A standalone free body with high viscosity should
 // eventually go to sleep, and after sleeping, qvel/qacc must be exactly zero.
-TEST_F(SleepTest, MidpointSleepZeroVelocity) {
+TEST_F(SleepTest, FreeBodySleepZeroVelocity) {
   static constexpr char xml[] = R"(
   <mujoco>
     <option integrator="implicitfast" viscosity="10"
@@ -554,15 +560,117 @@ TEST_F(SleepTest, MidpointSleepZeroVelocity) {
 static const char* const kInitIslandFailModel =
     "engine/testdata/sleep/init_island_fail.xml";
 
+// trees marked sleep='init' that cannot be slept compile with a warning and
+// start awake
 TEST_F(SleepTest, InitIslandFail) {
   const std::string xml_path = GetTestDataFilePath(kInitIslandFailModel);
+  mock_warning_handler.ExpectWarnings(
+      "3 trees were marked as sleep='init' but only 0 could be slept. Body "
+      "'asleep_init0' (id=1) is the root of the first tree that could not be "
+      "slept.");
   char error[1024];
   mjModel* m = mj_loadXML(xml_path.c_str(), 0, error, sizeof(error));
-  EXPECT_THAT(m, IsNull());
-  EXPECT_THAT(error,
-              HasSubstr("3 trees were marked as sleep='init' but only 0 could "
-                        "be slept.\nBody 'asleep_init0' (id=1) is the root of "
-                        "the first tree that could not be slept."));
+  ASSERT_THAT(m, NotNull()) << error;
+  mjData* d = mj_makeData(m);
+  ASSERT_THAT(d, NotNull());
+  for (int i = 0; i < m->ntree; i++) {
+    EXPECT_LT(d->tree_asleep[i], 0) << i;
+  }
+  mj_deleteData(d);
+  mj_deleteModel(m);
+}
+
+// applied force keeps a tree awake
+void PushControl(const mjModel* m, mjData* d) { d->qfrc_applied[0] = 1; }
+
+// MuJoCo allocations not yet freed, counted by CountingMalloc and CountingFree
+std::atomic<int> live_allocations = 0;
+
+void* CountingMalloc(std::size_t size) {
+  live_allocations++;
+  return std::malloc(size);
+}
+
+void CountingFree(void* block) {
+  live_allocations--;
+  std::free(block);
+}
+
+// passive plugin whose instance data is allocated by init and read by compute
+int RegisterDataPlugin() {
+  mjpPlugin plugin;
+  mjp_defaultPlugin(&plugin);
+  plugin.name = "mujoco.test.sleepdata";
+  plugin.capabilityflags |= mjPLUGIN_PASSIVE;
+  plugin.nstate = +[](const mjModel* m, int instance) { return 1; };
+  plugin.init = +[](const mjModel* m, mjData* d, int instance) {
+    d->plugin_data[instance] =
+        reinterpret_cast<uintptr_t>(mju_malloc(sizeof(mjtNum)));
+    return 0;
+  };
+  plugin.destroy = +[](mjData* d, int instance) {
+    mju_free(reinterpret_cast<void*>(d->plugin_data[instance]));
+    d->plugin_data[instance] = 0;
+  };
+  plugin.reset = +[](const mjModel* m, mjtNum* plugin_state, void* plugin_data,
+                     int instance) { *static_cast<mjtNum*>(plugin_data) = 0; };
+  plugin.compute = +[](const mjModel* m, mjData* d, int instance, int type) {
+    *reinterpret_cast<mjtNum*>(d->plugin_data[instance]) += 1;
+  };
+  return mjp_registerPlugin(&plugin);
+}
+
+// a reset that cannot put sleep='init' trees to sleep warns and leaves them
+// awake, allocating and freeing nothing
+TEST_F(SleepTest, InitFailureWarnsAndLeavesTreesAwake) {
+  static const int plugin_slot = RegisterDataPlugin();
+  ASSERT_GE(plugin_slot, 0);
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <extension>
+      <plugin plugin="mujoco.test.sleepdata">
+        <instance name="data"/>
+      </plugin>
+    </extension>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <body sleep="init">
+        <freejoint/>
+        <geom size=".1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model, NotNull());
+  mju_user_malloc = CountingMalloc;
+  mju_user_free = CountingFree;
+  mjData* d = mj_makeData(model.get());
+  int allocated = live_allocations;
+  EXPECT_GE(d->tree_asleep[0], 0);
+  mock_warning_handler.ExpectWarnings("could be slept");
+  mjcb_control = PushControl;
+  mj_resetData(model.get(), d);
+  EXPECT_LT(d->tree_asleep[0], 0);
+  EXPECT_EQ(live_allocations, allocated);
+  mj_resetDataKeyframe(model.get(), d, -1);
+  EXPECT_LT(d->tree_asleep[0], 0);
+  EXPECT_EQ(live_allocations, allocated);
+  mjData* d2 = mj_makeData(model.get());
+  EXPECT_THAT(d2, NotNull());
+  if (d2) {
+    EXPECT_LT(d2->tree_asleep[0], 0);
+    mj_step(model.get(), d2);
+    mj_deleteData(d2);
+  }
+  EXPECT_EQ(live_allocations, allocated);
+  mjcb_control = nullptr;
+  mj_deleteData(d);
+  EXPECT_EQ(live_allocations, 0);
+  mju_user_malloc = nullptr;
+  mju_user_free = nullptr;
 }
 
 // Test that a constrained flex eventually goes to sleep.
@@ -755,6 +863,233 @@ TEST_F(SleepTest, HollowVsSolidSleep) {
   mj_deleteModel(m);
 }
 
+// Test sleep/wake lifecycle with elastic flexes under the discrete integrator
+// (both CG and Newton solvers).
+TEST_F(SleepTest, FlexSleepDiscrete) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" viscosity="2" sleep_tolerance="0.1">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".05 .05 .05"
+                radius=".01" dim="2" mass=".3" pos="0 0 .01" dof="full">
+        <contact selfcollide="none"/>
+        <edge equality="true" solref="0.02 1"/>
+        <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="bend" thickness="0.01"/>
+      </flexcomp>
+      <flexcomp name="hollow" type="grid" count="2 2 2" spacing=".05 .05 .05"
+                radius=".01" dim="3" mass=".4" pos="0.5 0 .035" dof="trilinear">
+        <contact selfcollide="none"/>
+        <edge equality="strain" solref="0.02 1"/>
+      </flexcomp>
+      <body name="ball" pos="0 0.01 0.5">
+        <freejoint/>
+        <geom type="sphere" size=".03" mass=".1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  int cloth_id = mj_name2id(m.get(), mjOBJ_FLEX, "cloth");
+  int hollow_id = mj_name2id(m.get(), mjOBJ_FLEX, "hollow");
+  ASSERT_GE(cloth_id, 0);
+  ASSERT_GE(hollow_id, 0);
+
+  for (mjtSolver solver : {mjSOL_CG, mjSOL_NEWTON}) {
+    m->opt.solver = solver;
+    MjDataPtr d = MakeData(m);
+
+    // phase 1: cloth and hollow flexes settle onto the plane and fall asleep
+    // before the ball reaches them
+    for (int step = 0; step < 500; step++) {
+      mj_step(m.get(), d.get());
+      if (mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id) == mjS_ASLEEP &&
+          mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, hollow_id) ==
+              mjS_ASLEEP) {
+        break;
+      }
+    }
+    ASSERT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id), mjS_ASLEEP)
+        << "solver " << solver;
+    ASSERT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, hollow_id),
+              mjS_ASLEEP)
+        << "solver " << solver;
+
+    // phase 2: falling ball impacts cloth and wakes it while hollow stays
+    // asleep
+    for (int step = 0; step < 2000; step++) {
+      mj_step(m.get(), d.get());
+      if (mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id) == mjS_AWAKE) {
+        break;
+      }
+    }
+    EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id), mjS_AWAKE)
+        << "solver " << solver;
+    EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, hollow_id),
+              mjS_ASLEEP)
+        << "solver " << solver;
+
+    // phase 3: everything settles back to sleep
+    for (int step = 0; step < 5000; step++) {
+      mj_step(m.get(), d.get());
+      if (d->ntree_awake == 0) {
+        break;
+      }
+    }
+    EXPECT_EQ(d->ntree_awake, 0) << "solver " << solver;
+  }
+}
+
+// Test sleep/wake lifecycle with purely passive elastic flexes (no equality
+// constraints, both non-interpolated and trilinear interpolated, including a
+// pinned node 0 and a zero-contact floating flex) under the discrete
+// integrator.
+TEST_F(SleepTest, PassiveFlexSleepDiscrete) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" viscosity="2" sleep_tolerance="0.1">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <flexcomp name="passive_cloth" type="grid" count="3 3 1" spacing=".05 .05 .05"
+                radius=".01" dim="2" mass=".3" pos="0 0 .01" dof="full">
+        <pin id="0"/>
+        <contact selfcollide="none"/>
+        <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+      </flexcomp>
+      <flexcomp name="passive_solid" type="grid" count="2 2 2" spacing=".05 .05 .05"
+                radius=".01" dim="3" mass=".4" pos="0.5 0 .06" dof="trilinear">
+        <pin id="0"/>
+        <contact selfcollide="none"/>
+        <elasticity young="2e3" poisson="0.2" damping="0.2"/>
+      </flexcomp>
+      <body name="ball_cloth" pos="0 0.01 0.5">
+        <freejoint/>
+        <geom type="sphere" size=".03" mass=".1"/>
+      </body>
+      <body name="ball_solid" pos="0.52 0.02 1.2">
+        <freejoint/>
+        <geom type="sphere" size=".03" mass=".1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  int cloth_id = mj_name2id(m.get(), mjOBJ_FLEX, "passive_cloth");
+  int solid_id = mj_name2id(m.get(), mjOBJ_FLEX, "passive_solid");
+  ASSERT_GE(cloth_id, 0);
+  ASSERT_GE(solid_id, 0);
+  EXPECT_EQ(m->flex_edgeequality[cloth_id], 0);
+  EXPECT_EQ(m->flex_edgeequality[solid_id], 0);
+
+  for (mjtSolver solver : {mjSOL_CG, mjSOL_NEWTON}) {
+    m->opt.solver = solver;
+    MjDataPtr d = MakeData(m);
+
+    // phase 1: both passive flexes settle and fall asleep before the balls
+    // reach them
+    for (int step = 0; step < 500; step++) {
+      mj_step(m.get(), d.get());
+      if (mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id) == mjS_ASLEEP &&
+          mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, solid_id) == mjS_ASLEEP) {
+        break;
+      }
+    }
+    ASSERT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id), mjS_ASLEEP)
+        << "solver " << solver;
+    ASSERT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, solid_id), mjS_ASLEEP)
+        << "solver " << solver;
+
+    // phase 2: ball_cloth impacts passive_cloth and wakes all of its trees
+    // while passive_solid stays asleep
+    for (int step = 0; step < 2000; step++) {
+      mj_step(m.get(), d.get());
+      if (mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id) == mjS_AWAKE) {
+        break;
+      }
+    }
+    EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, cloth_id), mjS_AWAKE)
+        << "solver " << solver;
+    EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, solid_id), mjS_ASLEEP)
+        << "solver " << solver;
+
+    // phase 3: ball_solid impacts passive_solid (whose node 0 is pinned) and
+    // wakes all of its dynamic node trees
+    for (int step = 0; step < 2000; step++) {
+      mj_step(m.get(), d.get());
+      if (mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, solid_id) == mjS_AWAKE) {
+        break;
+      }
+    }
+    EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, solid_id), mjS_AWAKE)
+        << "solver " << solver;
+
+    // phase 4: everything settles back to sleep
+    for (int step = 0; step < 5000; step++) {
+      mj_step(m.get(), d.get());
+      if (d->ntree_awake == 0) {
+        break;
+      }
+    }
+    EXPECT_EQ(d->ntree_awake, 0) << "solver " << solver;
+  }
+
+  // also verify a zero-contact floating passive flex sleeps and wakes as one
+  // cycle when a single vertex is perturbed
+  static constexpr char free_xml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" viscosity="5" sleep_tolerance="0.05">
+      <flag sleep="enable" gravity="disable" contact="disable"/>
+    </option>
+    <worldbody>
+      <flexcomp name="free_cloth" type="grid" count="2 2 1" spacing=".05 .05 .05"
+                radius=".01" dim="2" mass=".2" dof="full">
+        <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr mf = LoadModelFromString(free_xml, error, sizeof(error));
+  ASSERT_THAT(mf.get(), NotNull()) << error;
+  MjDataPtr df = MakeData(mf);
+  df->qvel[0] = 0.01;
+  for (int step = 0; step < 500; step++) {
+    mj_step(mf.get(), df.get());
+    if (df->ntree_awake == 0) {
+      break;
+    }
+  }
+  ASSERT_EQ(df->ntree_awake, 0);
+  // Switching to a non-metric integrator at runtime wakes the passive flex and
+  // prevents individual vertices from sleeping without the metric union
+  mf->opt.integrator = mjINT_EULER;
+  for (int step = 0; step < 200; step++) {
+    mj_step(mf.get(), df.get());
+  }
+  EXPECT_EQ(df->ntree_awake, mf->ntree);
+
+  // Switching back to discrete allows the passive flex to sleep again as one
+  // cycle, and perturbing one vertex wakes all 4 vertex trees
+  mf->opt.integrator = mjINT_DISCRETE;
+  for (int step = 0; step < 500; step++) {
+    mj_step(mf.get(), df.get());
+    if (df->ntree_awake == 0) {
+      break;
+    }
+  }
+  ASSERT_EQ(df->ntree_awake, 0);
+  df->qvel[0] = 1.0;
+  mj_step(mf.get(), df.get());
+  EXPECT_EQ(df->ntree_awake, mf->ntree);
+}
+
 // Test that a sleeping flex touching a non-world static body doesn't crash.
 TEST_F(SleepTest, FlexStaticContact) {
   const std::string xml_path =
@@ -788,6 +1123,551 @@ TEST_F(SleepTest, FlexMocapContact) {
 
   mj_deleteData(d);
   mj_deleteModel(m);
+}
+
+// mocap bodies are their own weld root: dragging into a sleeping tree wakes it
+TEST_F(SleepTest, MocapWakes) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <body name="hand" mocap="true" pos="2 0 .1">
+        <geom type="sphere" size=".1"/>
+        <body name="finger">
+          <geom type="sphere" size=".05" pos=".1 0 0"/>
+        </body>
+      </body>
+      <body name="box" pos="0 0 .1">
+        <freejoint/>
+        <geom type="box" size=".1 .1 .1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+
+  // mocap body is its own weld root, static child inherits it,
+  // box is its own (jointed)
+  int hand = mj_name2id(m.get(), mjOBJ_BODY, "hand");
+  int finger = mj_name2id(m.get(), mjOBJ_BODY, "finger");
+  EXPECT_EQ(m->body_weldid[hand], hand);
+  EXPECT_EQ(m->body_weldid[finger], hand);
+
+  // let the box fall asleep
+  MjDataPtr d = MakeData(m);
+  int steps = 0;
+  while (d->ntree_awake > 0 && steps++ < 10000) {
+    mj_step(m.get(), d.get());
+  }
+  ASSERT_EQ(d->ntree_awake, 0);
+
+  // drag the mocap hand into the sleeping box: box wakes
+  d->mocap_pos[0] = 0;
+  mj_step(m.get(), d.get());
+  EXPECT_EQ(d->ntree_awake, 1);
+}
+
+// mocap bodies do not generate contacts with static bodies or each other
+TEST_F(SleepTest, MocapNoStaticContacts) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <body mocap="true" pos="0 0 .05">
+        <geom type="sphere" size=".1"/>
+      </body>
+      <body mocap="true" pos=".05 0 .05">
+        <geom type="sphere" size=".1"/>
+      </body>
+      <geom type="box" size=".1 .1 .1" pos="-.05 0 .05"/>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // everything interpenetrates, nothing can move: no contacts
+  mj_forward(m.get(), d.get());
+  EXPECT_EQ(d->ncon, 0);
+}
+
+// a plane on a mocap body collides like a plane on a static body
+TEST_F(SleepTest, MocapPlane) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body mocap="true">
+        <geom type="plane" size="5 5 .1"/>
+      </body>
+      <body pos="0 0 .5">
+        <freejoint/>
+        <geom type="box" size=".1 .1 .1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // box falls onto the mocap plane and rests on it
+  while (d->time < 2) {
+    mj_step(m.get(), d.get());
+  }
+  EXPECT_GT(d->ncon, 0);
+  EXPECT_NEAR(d->qpos[2], 0.1, 1e-3);
+}
+
+// a tree welded by equality to a mocap body is woken when asleep
+TEST_F(SleepTest, MocapWeldEqualityWakes) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <body name="target" mocap="true" pos="2 0 .5">
+        <geom type="sphere" size=".05" contype="0" conaffinity="0"/>
+      </body>
+      <body name="box" pos="0 0 .1">
+        <freejoint/>
+        <geom type="box" size=".1 .1 .1"/>
+      </body>
+    </worldbody>
+    <equality>
+      <weld name="grab" body1="target" body2="box" active="false"/>
+    </equality>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // equality inactive: box falls asleep on the floor
+  int steps = 0;
+  while (d->ntree_awake > 0 && steps++ < 10000) {
+    mj_step(m.get(), d.get());
+  }
+  ASSERT_EQ(d->ntree_awake, 0);
+
+  // activate the weld to the mocap body: box wakes
+  d->eq_active[mj_name2id(m.get(), mjOBJ_EQUALITY, "grab")] = 1;
+  mj_step(m.get(), d.get());
+  EXPECT_EQ(d->ntree_awake, 1);
+}
+
+// plugin whose init runs kinematics before mj_resetData, like the cable plugin
+// state: xpos of the last body, computed at init
+void RegisterKinematicsPlugin() {
+  mjpPlugin plugin;
+  mjp_defaultPlugin(&plugin);
+  plugin.name = "mujoco.test.kinematics";
+  plugin.nstate = +[](const mjModel* m, int instance) { return 3; };
+  plugin.init = +[](const mjModel* m, mjData* d, int instance) {
+    mju_copy(d->qpos, m->qpos0, m->nq);
+    mj_kinematics(m, d);
+    mju_copy3(d->plugin_state + m->plugin_stateadr[instance],
+              d->xpos + 3 * (m->nbody - 1));
+    return 0;
+  };
+  mjp_registerPlugin(&plugin);
+}
+
+// plugin init sees all trees awake and static bodies posed
+TEST_F(SleepTest, PluginInitKinematics) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <extension>
+      <plugin plugin="mujoco.test.kinematics">
+        <instance name="kinematics"/>
+      </plugin>
+    </extension>
+    <worldbody>
+      <body>
+        <joint/>
+        <geom size=".1"/>
+      </body>
+      <body pos="0 0 1">
+        <body pos="1 0 0">
+          <joint/>
+          <geom size=".1"/>
+        </body>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  RegisterKinematicsPlugin();
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+
+  // zero-filled buffers: uninitialized sleep state would put both trees in one
+  // sleep cycle through tree 0; mjData buffers must be 64-byte aligned
+  mju_user_malloc = +[](size_t size) {
+    void* ptr = ::operator new(size, std::align_val_t(64));
+    std::memset(ptr, 0, size);
+    return ptr;
+  };
+  mju_user_free =
+      +[](void* ptr) { ::operator delete(ptr, std::align_val_t(64)); };
+  mjData* d = mj_makeData(m.get());
+  mj_forward(m.get(), d);
+  EXPECT_EQ(AsVector(d->plugin_state, 3),
+            AsVector(d->xpos + 3 * (m->nbody - 1), 3));
+  mj_deleteData(d);
+  mju_user_malloc = nullptr;
+  mju_user_free = nullptr;
+}
+
+// tactile sensors reference mjOBJ_MESH without aborting in mj_sleepState
+TEST_F(SleepTest, TactileSensorSleepState) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <asset>
+      <mesh name="sensor_mesh"
+            vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+            face="0 2 1  0 1 3  0 3 2  1 2 3"/>
+    </asset>
+    <worldbody>
+      <geom name="static_sensor_geom" type="mesh" mesh="sensor_mesh"/>
+      <body name="awake_collider" pos="0.1 0.1 0.05">
+        <freejoint/>
+        <geom type="sphere" size="0.2"/>
+      </body>
+      <body name="sleeping_body" pos="5 0 1" sleep="init">
+        <freejoint/>
+        <geom name="sleeping_sensor_geom" type="mesh" mesh="sensor_mesh"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <tactile geom="static_sensor_geom" mesh="sensor_mesh"/>
+      <tactile geom="sleeping_sensor_geom" mesh="sensor_mesh"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  mj_forward(m.get(), d.get());
+  EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_MESH, 0), mjS_STATIC);
+  EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_SENSOR, 0), mjS_AWAKE);
+  EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_SENSOR, 1), mjS_ASLEEP);
+
+  // static tactile sensor still detects penetration from awake_collider
+  MjDataPtr d_nosleep = MakeData(m);
+  m->opt.enableflags &= ~mjENBL_SLEEP;
+  mj_forward(m.get(), d_nosleep.get());
+  for (int k = 0; k < m->sensor_dim[0]; k++) {
+    EXPECT_EQ(d->sensordata[k], d_nosleep->sensordata[k]);
+  }
+}
+
+// 2-tree tendon with frictionloss wakes sleeping tree when coupled tree moves
+TEST_F(SleepTest, WakeTendonFrictionloss) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0" timestep="0.01">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <body name="b0" pos="0 0 0">
+        <joint name="j0" type="slide" axis="1 0 0"/>
+        <geom size="0.1" mass="1"/>
+      </body>
+      <body name="b1" pos="0 1 0">
+        <joint name="j1" type="slide" axis="1 0 0"/>
+        <geom size="0.1" mass="1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t" frictionloss="5.0">
+        <joint joint="j0" coef="1"/>
+        <joint joint="j1" coef="-1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m_sleep = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m_sleep.get(), NotNull()) << error;
+  MjDataPtr d_sleep = MakeData(m_sleep);
+  mj_forward(m_sleep.get(), d_sleep.get());
+  d_sleep->tree_asleep[1] = 1;
+  mj_updateSleep(m_sleep.get(), d_sleep.get());
+  ASSERT_EQ(d_sleep->tree_awake[1], 0);
+
+  MjModelPtr m_nosleep = LoadModelFromString(xml, error, sizeof(error));
+  m_nosleep->opt.enableflags &= ~mjENBL_SLEEP;
+  MjDataPtr d_nosleep = MakeData(m_nosleep);
+
+  d_sleep->qvel[0] = 2.0;
+  d_nosleep->qvel[0] = 2.0;
+
+  mj_step(m_sleep.get(), d_sleep.get());
+  mj_step(m_nosleep.get(), d_nosleep.get());
+
+  EXPECT_EQ(d_sleep->tree_awake[1], 1);
+  EXPECT_NEAR(d_sleep->qvel[0], d_nosleep->qvel[0], MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d_sleep->qvel[1], d_nosleep->qvel[1], MjTol(1e-12, 1e-5));
+}
+
+// flex equality wakes all sleeping trees, and mj_sleepState(mjOBJ_FLEX) checks
+// all vertices
+TEST_F(SleepTest, WakeEqualityFlexMultipleSleepingTreesAndSleepState) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0" timestep="0.01">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <body name="v0" pos="0 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom type="sphere" size="0.05" mass="1" contype="0" conaffinity="0"/>
+      </body>
+      <body name="v1" pos="1 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom type="sphere" size="0.05" mass="1" contype="0" conaffinity="0"/>
+      </body>
+      <body name="v2" pos="2 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom type="sphere" size="0.05" mass="1" contype="0" conaffinity="0"/>
+      </body>
+    </worldbody>
+    <deformable>
+      <flex name="chain" dim="1" body="v0 v1 v2" element="0 1 1 2"/>
+    </deformable>
+    <equality>
+      <flex flex="chain"/>
+    </equality>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+  d->tree_asleep[0] = 0;
+  d->tree_asleep[2] = 2;
+  mj_updateSleep(m.get(), d.get());
+
+  // before mj_wakeEquality: v0 and v2 are asleep, v1 is awake -> flex must
+  // report AWAKE
+  EXPECT_EQ(d->tree_awake[0], 0);
+  EXPECT_EQ(d->tree_awake[1], 1);
+  EXPECT_EQ(d->tree_awake[2], 0);
+  EXPECT_EQ(mj_sleepState(m.get(), d.get(), mjOBJ_FLEX, 0), mjS_AWAKE);
+
+  // mj_forward triggers mj_wakeEquality, which must wake BOTH v0 and v2
+  d->qvel[1] = 1.0;
+  mj_step(m.get(), d.get());
+  EXPECT_EQ(d->tree_awake[0], 1);
+  EXPECT_EQ(d->tree_awake[1], 1);
+  EXPECT_EQ(d->tree_awake[2], 1);
+}
+
+// site-transmission actuator with refsite checks sleep state of both site and
+// refsite
+TEST_F(SleepTest, SiteActuatorRefsiteSleepState) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0" timestep="0.01">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <site name="world_site1" pos="0 0 0"/>
+      <site name="world_site2" pos="0 1 0"/>
+      <body name="moving_ref" pos="0 0 0">
+        <joint name="j_ref" type="slide" axis="0 0 1"/>
+        <geom type="sphere" size="0.1" mass="1"/>
+        <site name="ref_site" pos="0 0 0"/>
+      </body>
+      <body name="sleeper" pos="3 0 0" sleep="init">
+        <freejoint/>
+        <geom type="sphere" size="0.1" mass="1"/>
+        <site name="sleep_site" pos="0 0 0"/>
+      </body>
+    </worldbody>
+    <actuator>
+      <general site="world_site1" refsite="ref_site" gear="1 0 0 0 0 0"/>
+      <general site="world_site1" refsite="sleep_site" gear="1 0 0 0 0 0"/>
+      <general site="world_site1" refsite="world_site2" gear="1 0 0 0 0 0"/>
+    </actuator>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d_sleep = MakeData(m);
+
+  d_sleep->qpos[0] = 0.5;
+  d_sleep->qvel[0] = 1.2;
+  d_sleep->ctrl[0] = 3.0;
+  mj_forward(m.get(), d_sleep.get());
+
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_ACTUATOR, 0),
+            mjS_AWAKE);
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_ACTUATOR, 1),
+            mjS_ASLEEP);
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_ACTUATOR, 2),
+            mjS_STATIC);
+
+  MjDataPtr d_nosleep = MakeData(m);
+  mj_copyData(d_nosleep.get(), m.get(), d_sleep.get());
+  m->opt.enableflags &= ~mjENBL_SLEEP;
+  mj_forward(m.get(), d_nosleep.get());
+
+  EXPECT_NEAR(d_sleep->actuator_length[0], d_nosleep->actuator_length[0],
+              MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d_sleep->actuator_velocity[0], d_nosleep->actuator_velocity[0],
+              MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d_sleep->qfrc_actuator[0], d_nosleep->qfrc_actuator[0],
+              MjTol(1e-12, 1e-5));
+}
+
+// subtree contact and insidesite sensors on a static parent body remain awake
+// when a descendant kinematic tree is awake
+TEST_F(SleepTest, SubtreeSensorStaticParentWithAwakeChild) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom name="floor" type="plane" size="5 5 .1"/>
+      <site name="zone" type="box" size=".5 .5 .5" pos="0 0 .1"/>
+      <body name="container" pos="0 0 1">
+        <body name="ball" pos="0 0 0">
+          <joint type="slide" axis="0 0 1"/>
+          <geom type="sphere" size=".15"/>
+        </body>
+      </body>
+      <body name="sleeper" pos="3 0 1" sleep="init">
+        <freejoint/>
+        <geom type="sphere" size=".1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <contact subtree1="container" geom2="floor"/>
+      <insidesite site="zone" objtype="body" objname="container"/>
+      <insidesite site="zone" objtype="xbody" objname="container" enclosed="true"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d_sleep = MakeData(m);
+  ASSERT_EQ(d_sleep->ntree_awake, 1);
+  ASSERT_LT(d_sleep->nbody_awake, m->nbody);
+
+  // move awake child ball down into the site and into contact with the floor
+  d_sleep->qpos[0] = -0.9;
+  mj_forward(m.get(), d_sleep.get());
+
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_SENSOR, 0), mjS_AWAKE);
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_SENSOR, 1), mjS_AWAKE);
+  EXPECT_EQ(mj_sleepState(m.get(), d_sleep.get(), mjOBJ_SENSOR, 2), mjS_AWAKE);
+
+  MjDataPtr d_nosleep = MakeData(m);
+  mj_copyData(d_nosleep.get(), m.get(), d_sleep.get());
+  m->opt.enableflags &= ~mjENBL_SLEEP;
+  mj_forward(m.get(), d_nosleep.get());
+
+  EXPECT_EQ(d_nosleep->sensordata[0], 1);
+  EXPECT_EQ(d_nosleep->sensordata[1], 1);
+  EXPECT_EQ(d_sleep->sensordata[0], d_nosleep->sensordata[0]);
+  EXPECT_EQ(d_sleep->sensordata[1], d_nosleep->sensordata[1]);
+  EXPECT_NEAR(d_sleep->sensordata[2], d_nosleep->sensordata[2],
+              MjTol(1e-12, 1e-5));
+}
+
+// mjTOPIC_SLEEP debug logging safely clamps buffer position when >300 trees
+// sleep and wake
+TEST_F(SleepTest, SleepTopicLoggingTruncatesSafelyWithManyTrees) {
+  constexpr int kNumTrees = 350;
+  string xml =
+      R"(<mujoco><option gravity="0 0 0"><flag sleep="enable"/></option><worldbody>)";
+  for (int i = 0; i < kNumTrees; i++) {
+    xml += "<body pos=\"" + std::to_string(i) +
+           " 0 0\">"
+           "<joint name=\"j" +
+           std::to_string(i) +
+           "\" type=\"slide\" axis=\"1 0 0\"/>"
+           "<geom type=\"sphere\" size=\"0.05\" mass=\"1\" contype=\"0\" "
+           "conaffinity=\"0\"/>"
+           "</body>";
+  }
+  xml += "</worldbody><equality>";
+  for (int i = 0; i + 1 < kNumTrees; i++) {
+    xml += "<joint joint1=\"j" + std::to_string(i) + "\" joint2=\"j" +
+           std::to_string(i + 1) + "\"/>";
+  }
+  xml += "</equality></mujoco>";
+
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  static vector<string>* subjects = nullptr;
+  vector<string> captured;
+  subjects = &captured;
+
+  mjLogConfig orig_cfg = mju_getLogConfig();
+  mjLogConfig cfg = orig_cfg;
+  cfg.logto_console = false;
+  cfg.logto_file = false;
+  cfg.topics = (1 << (mjTOPIC_SLEEP - 1));
+  mju_setLogConfig(cfg);
+  mjfLogHandler prev_handler = mju_setLogHandler(+[](const mjLogMessage* msg) {
+    if (subjects && msg->topic == mjTOPIC_SLEEP) {
+      subjects->emplace_back(msg->subject);
+    }
+  });
+
+  // mark all 350 coupled trees ready to sleep (-1); step 1 sleeps the 350-tree
+  // island via mj_sleepTrees, step 2 wakes it via mj_wakeIsland
+  for (int i = 0; i < kNumTrees; i++) {
+    d->tree_asleep[i] = -1;
+  }
+  mj_step(m.get(), d.get());
+  int ntree_after_sleep = d->ntree_awake;
+
+  d->qvel[0] = 1.0;
+  mj_step(m.get(), d.get());
+  int ntree_after_wake = d->ntree_awake;
+
+  mju_setLogHandler(prev_handler);
+  mju_setLogConfig(orig_cfg);
+  subjects = nullptr;
+
+  EXPECT_EQ(ntree_after_sleep, 0);
+  EXPECT_EQ(ntree_after_wake, kNumTrees);
+#ifndef MJ_DISABLE_DEBUG_TRACING
+  ASSERT_EQ(captured.size(), 2);
+  EXPECT_THAT(captured[0], HasSubstr("slept trees 0 1 2"));
+  EXPECT_THAT(captured[1], HasSubstr("woke due to perturbation trees 0 1 2"));
+  EXPECT_LT(captured[0].size(), 1024u);
+  EXPECT_LT(captured[1].size(), 1024u);
+#endif
 }
 
 }  // namespace

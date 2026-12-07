@@ -24,7 +24,7 @@ set(MSVC_INCREMENTAL_DEFAULT ON)
 
 project(
   mujoco_samples
-  VERSION 3.10.1
+  VERSION 4.1.0
   DESCRIPTION "MuJoCo samples binaries"
   HOMEPAGE_URL "https://mujoco.org"
 )
@@ -46,11 +46,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/../cmake")
 
 if(SAMPLE_STANDALONE)
   include(SampleOptions)
-else()
-  enforce_mujoco_macosx_min_version()
+elseif(APPLE)
+  add_compile_options(${MUJOCO_MACOS_COMPILE_OPTIONS})
 endif()
 include(SampleDependencies)
 
@@ -74,18 +75,24 @@ endif()
 add_executable(compile compile.cc)
 target_compile_options(compile PUBLIC ${MUJOCO_SAMPLE_COMPILE_OPTIONS})
 target_link_libraries(compile Threads::Threads)
-target_link_options(compile PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
+target_link_options(
+  compile PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS} ${MUJOCO_MACOS_LINK_OPTIONS}
+)
 
 # Build sample binaries
 add_executable(dependencies dependencies.cc)
 target_compile_options(dependencies PUBLIC ${MUJOCO_SAMPLE_COMPILE_OPTIONS})
 target_link_libraries(dependencies Threads::Threads)
-target_link_options(dependencies PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
+target_link_options(
+  dependencies PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS} ${MUJOCO_MACOS_LINK_OPTIONS}
+)
 
 add_executable(testspeed testspeed.cc)
 target_compile_options(testspeed PUBLIC ${MUJOCO_SAMPLE_COMPILE_OPTIONS})
 target_link_libraries(testspeed Threads::Threads)
-target_link_options(testspeed PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
+target_link_options(
+  testspeed PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS} ${MUJOCO_MACOS_LINK_OPTIONS}
+)
 
 target_link_libraries(compile mujoco::mujoco)
 target_link_libraries(dependencies mujoco::mujoco)
@@ -101,24 +108,48 @@ target_link_libraries(
   glfw
   Threads::Threads
 )
-target_link_options(basic PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
-
-add_executable(record record.cc array_safety.h)
-target_compile_options(record PUBLIC ${MUJOCO_SAMPLE_COMPILE_OPTIONS})
-target_link_libraries(
-  record
-  mujoco::mujoco
-  glfw
-  Threads::Threads
+target_link_options(
+  basic PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS} ${MUJOCO_MACOS_LINK_OPTIONS}
 )
-target_link_options(record PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
+
+if(MUJOCO_USE_FILAMENT AND NOT SAMPLE_STANDALONE)
+  add_executable(render render.cc)
+  target_compile_options(render PUBLIC ${MUJOCO_SAMPLE_COMPILE_OPTIONS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(render PRIVATE -Wno-gnu-anonymous-struct -Wno-nested-anon-types)
+  endif()
+  target_link_libraries(
+    render
+    mujoco::mujoco
+    mujoco::filament
+    lodepng
+    Threads::Threads
+  )
+  target_link_options(render PRIVATE ${MUJOCO_SAMPLE_LINK_OPTIONS})
+  if(APPLE AND DEFINED MUJOCO_MACOSX_VERSION_MIN)
+    # Omit -Wl,-no_weak_imports: Filament uses guarded @available(...) checks.
+    target_link_options(render PRIVATE -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN})
+  endif()
+
+  # Deploy Filament assets (compiled shaders, IBL) next to the binary so the
+  # Filament backend can load them at runtime.
+  add_dependencies(render mujoco_filament_assets)
+  add_custom_command(
+    TARGET render POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      ${CMAKE_BINARY_DIR}/src/render/filament/assets
+      $<TARGET_FILE_DIR:render>/assets
+    COMMENT "Deploying Filament assets for render sample")
+endif()
 
 if(APPLE AND MUJOCO_BUILD_MACOS_FRAMEWORKS)
   embed_in_bundle(basic simulate)
   embed_in_bundle(compile simulate)
   embed_in_bundle(dependencies simulate)
-  embed_in_bundle(record simulate)
   embed_in_bundle(testspeed simulate)
+  if(MUJOCO_USE_FILAMENT AND NOT SAMPLE_STANDALONE)
+    embed_in_bundle(render simulate)
+  endif()
 endif()
 
 # Do not install if macOS Bundles are created as RPATH is managed manually there.
@@ -131,13 +162,19 @@ if(_INSTALL_SAMPLES)
   include(TargetAddRpath)
 
   # Add support to RPATH for the samples.
+  set(MUJOCO_INSTALL_SAMPLES
+      basic
+      compile
+      dependencies
+      testspeed
+  )
+  if(MUJOCO_USE_FILAMENT AND NOT SAMPLE_STANDALONE)
+    list(APPEND MUJOCO_INSTALL_SAMPLES render)
+  endif()
+
   target_add_rpath(
     TARGETS
-    basic
-    compile
-    dependencies
-    record
-    testspeed
+    ${MUJOCO_INSTALL_SAMPLES}
     INSTALL_DIRECTORY
     "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}"
     LIB_DIRS
@@ -147,11 +184,7 @@ if(_INSTALL_SAMPLES)
   )
 
   install(
-    TARGETS basic
-            compile
-            dependencies
-            record
-            testspeed
+    TARGETS ${MUJOCO_INSTALL_SAMPLES}
     EXPORT ${PROJECT_NAME}
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT samples
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT samples

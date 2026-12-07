@@ -90,7 +90,7 @@ def fwd_velocity(m: Model, d: Data) -> Data:
   if not isinstance(m._impl, ModelJAX) or not isinstance(d._impl, DataJAX):
     raise ValueError('fwd_velocity requires JAX backend implementation.')
 
-  d = d.tree_replace({
+  d = d.tree_replace({  # pyrefly: ignore[bad-assignment]
       '_impl.actuator_velocity': d._impl.actuator_moment @ d.qvel,
       '_impl.ten_velocity': d._impl.ten_J @ d.qvel,
   })
@@ -99,6 +99,59 @@ def fwd_velocity(m: Model, d: Data) -> Data:
   d = smooth.rne(m, d)
   d = smooth.tendon_bias(m, d)
   return d
+
+
+def _wrap_period(m: Model) -> jax.Array:
+  """Returns period of rotational transmission for wrap-eligible servos."""
+  is_servo_type = (
+      (m.actuator_gaintype == GainType.FIXED)
+      & (m.actuator_biastype == BiasType.AFFINE)
+      & np.isin(
+          m.actuator_dyntype,
+          (
+              DynType.NONE,
+              DynType.INTEGRATOR,
+              DynType.FILTER,
+              DynType.FILTEREXACT,
+          ),
+      )
+  )
+  is_site_ref = (m.actuator_trntype == TrnType.SITE) & (
+      m.actuator_trnid[:, 1] >= 0
+  )
+  is_jnt = np.isin(
+      m.actuator_trntype, (TrnType.JOINT, TrnType.JOINTINPARENT)
+  )
+  if m.njnt:
+    jnt_ids = np.clip(m.actuator_trnid[:, 0], 0, m.njnt - 1)
+    is_ball_jnt = is_jnt & (m.jnt_type[jnt_ids] == JointType.BALL)
+  else:
+    is_ball_jnt = np.zeros(m.nu, dtype=bool)
+
+  if not np.any(is_servo_type & (is_site_ref | is_ball_jnt)):
+    return jp.zeros((m.nu,))
+
+  is_servo = is_servo_type & (
+      m.actuator_gainprm[:, 0] == -m.actuator_biasprm[:, 1]
+  )
+  pure_rot_site = is_site_ref & jp.all(m.actuator_gear[:, :3] == 0, axis=1)
+  site_period = 2 * jp.pi * jax.vmap(math.norm)(m.actuator_gear[:, 3:])
+  ball_period = 2 * jp.pi * jax.vmap(math.norm)(m.actuator_gear[:, :3])
+  period = jp.where(
+      pure_rot_site, site_period, jp.where(is_ball_jnt, ball_period, 0.0)
+  )
+  return jp.where(is_servo, period, 0.0)
+
+
+def _wrap_setpoint(
+    u: jax.Array, length: jax.Array, period: jax.Array
+) -> jax.Array:
+  """Returns representative of setpoint u nearest to length, given period."""
+  err = u - length
+  x = jp.where(period > 0, err / jp.where(period > 0, period, 1.0), 0.0)
+  # Round half away from zero to match MuJoCo C mju_round / round()
+  rounded = jp.sign(x) * jp.floor(jp.abs(x) + 0.5)
+  return jp.where(period > 0, u - period * rounded, u)
 
 
 @named_scope
@@ -122,13 +175,14 @@ def fwd_actuation(m: Model, d: Data) -> Data:
     ctrl = jp.clip(ctrl, ctrlrange[:, 0], ctrlrange[:, 1])
 
   # act_dot for stateful actuators
-  def get_act_dot(dyn_typ, dyn_prm, ctrl, act):
+  def get_act_dot(dyn_typ, dyn_prm, ctrl, act, period):
     if dyn_typ == DynType.NONE:
       act_dot = jp.array(0.0)
     elif dyn_typ == DynType.INTEGRATOR:
       act_dot = ctrl
     elif dyn_typ in (DynType.FILTER, DynType.FILTEREXACT):
-      act_dot = (ctrl - act) / jp.clip(dyn_prm[0], mujoco.mjMINVAL)
+      u = _wrap_setpoint(ctrl, act, period)
+      act_dot = (u - act) / jp.clip(dyn_prm[0], mujoco.mjMINVAL)
     elif dyn_typ == DynType.MUSCLE:
       act_dot = support.muscle_dynamics(ctrl, act, dyn_prm)
     else:
@@ -140,12 +194,13 @@ def fwd_actuation(m: Model, d: Data) -> Data:
     act_dot = scan.flat(
         m,
         get_act_dot,
-        'uuua',
+        'uuuau',
         'a',
         m.actuator_dyntype,
         m.actuator_dynprm,
         ctrl,
         d.act,
+        _wrap_period(m),
         group_by='u',
     )
 
@@ -153,6 +208,7 @@ def fwd_actuation(m: Model, d: Data) -> Data:
   if m.na:
     act_last_dim = d.act[m.actuator_actadr + m.actuator_actnum - 1]
     ctrl_act = jp.where(m.actuator_actadr == -1, ctrl, act_last_dim)
+  ctrl_act = _wrap_setpoint(ctrl_act, d.actuator_length, _wrap_period(m))
 
   def get_force(*args):
     gain_t, gain_p, bias_t, bias_p, len_, vel, ctrl_act, len_range, acc0 = args
@@ -229,7 +285,7 @@ def fwd_actuation(m: Model, d: Data) -> Data:
 
   qfrc_actuator = d._impl.actuator_moment.T @ force
 
-  if m.ngravcomp:
+  if m.flg_gravcomp:
     # actuator-level gravity compensation, skip if added as passive force
     qfrc_actuator += d.qfrc_gravcomp * m.jnt_actgravcomp[m.dof_jntid]
 
@@ -287,6 +343,48 @@ def _integrate_pos(
   return jp.concatenate(qs) if qs else jp.empty((0,))
 
 
+@named_scope
+def _rk_correct_vel(
+    jnt_typs: Sequence[str], qvel: jax.Array, dqvel: jax.Array, dt: jax.Array
+) -> jax.Array:
+  """Runge-Kutta-Munthe-Kaas (RKMK) correction of an RK stage velocity.
+
+  Orientations are written as q = q0 * exp(rot) and RK integrates the rotation
+  vector rot, so the order of the tableau is kept; the rate of rot is not the
+  angular velocity but dexp^{-1}_{-rot} of it. Maps the rotational dofs of ball
+  and free joints in qvel to rotation vector rates, given the stage position
+  increment velocity dqvel (rot = dt * dqvel); other dofs are unchanged.
+
+  Args:
+    jnt_typs: joint types
+    qvel: stage velocity
+    dqvel: stage position increment velocity
+    dt: timestep
+
+  Returns:
+    corrected stage velocity
+  """
+  vs, vi = [], 0
+
+  for jnt_typ in jnt_typs:
+    if jnt_typ == JointType.FREE:
+      ang = math.deriv_expmap(
+          dt * dqvel[vi + 3 : vi + 6], qvel[vi + 3 : vi + 6]
+      )
+      vs.append(jp.concatenate([qvel[vi : vi + 3], ang]))
+      vi += 6
+    elif jnt_typ == JointType.BALL:
+      vs.append(math.deriv_expmap(dt * dqvel[vi : vi + 3], qvel[vi : vi + 3]))
+      vi += 3
+    elif jnt_typ in (JointType.HINGE, JointType.SLIDE):
+      vs.append(qvel[vi : vi + 1])
+      vi += 1
+    else:
+      raise RuntimeError(f'unrecognized joint type: {jnt_typ}')
+
+  return jp.concatenate(vs) if vs else jp.empty((0,))
+
+
 def _next_activation(m: Model, d: Data, act_dot: jax.Array) -> jax.Array:
   """Returns the next act given the current act_dot, after clamping."""
   act = d.act
@@ -300,17 +398,27 @@ def _next_activation(m: Model, d: Data, act_dot: jax.Array) -> jax.Array:
       jp.array([-jp.inf, jp.inf]),
   )
 
-  def fn(dyntype, dynprm, act, act_dot, actrange):
+  def fn(dyntype, dynprm, act, act_dot, actrange, length, period):
     if dyntype == DynType.FILTEREXACT:
       tau = jp.clip(dynprm[0], min=mujoco.mjMINVAL)
       act = act + act_dot * tau * (1 - jp.exp(-m.opt.timestep / tau))
     else:
       act = act + act_dot * m.opt.timestep
     act = jp.clip(act, actrange[0], actrange[1])
+    if dyntype in (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT):
+      act = _wrap_setpoint(act, length, period)
     return act
 
-  args = (m.actuator_dyntype, m.actuator_dynprm, act, act_dot, actrange)
-  act = scan.flat(m, fn, 'uuaau', 'a', *args, group_by='u')
+  args = (
+      m.actuator_dyntype,
+      m.actuator_dynprm,
+      act,
+      act_dot,
+      actrange,
+      d.actuator_length,
+      _wrap_period(m),
+  )
+  act = scan.flat(m, fn, 'uuaauuu', 'a', *args, group_by='u')
 
   return act.reshape(m.na)
 
@@ -358,7 +466,7 @@ def euler(m: Model, d: Data) -> Data:
     else:
       M = d._impl.M + jp.diag(m.opt.timestep * m.dof_damping)
     dh = d.tree_replace({'_impl.M': M})
-    dh = smooth.factor_m(m, dh)
+    dh = smooth.factor_m(m, dh)  # pyrefly: ignore[bad-argument-type]
     qfrc = d.qfrc_smooth + d.qfrc_constraint
     qacc = smooth.solve_m(m, dh, qfrc)
   return _advance(m, d, d.act_dot, qacc)
@@ -374,12 +482,15 @@ def rungekutta4(m: Model, d: Data) -> Data:
   T = d.time + C * m.opt.timestep
   # pylint: enable=invalid-name
 
-  kqvel = d.qvel  # intermediate RK solution
+  kqvel = d.qvel  # intermediate RK solution, with the RKMK correction
   # RK solutions sum
   qvel, qacc, act_dot = jax.tree_util.tree_map(
       lambda k: B[0] * k, (kqvel, d.qacc, d.act_dot)
   )
   integrate_fn = lambda *args: _integrate_pos(*args, dt=m.opt.timestep)
+  correct_fn = lambda *args: _rk_correct_vel(*args, dt=m.opt.timestep)
+  # the RKMK correction is the identity without ball or free joints
+  has_rot_jnt = any(t in (JointType.FREE, JointType.BALL) for t in m.jnt_type)
 
   def f(carry, x):
     qvel, qacc, act_dot, kqvel, d = carry
@@ -392,7 +503,14 @@ def rungekutta4(m: Model, d: Data) -> Data:
     kact = d0.act + dact_dot * m.opt.timestep
     kqvel = d0.qvel + dqacc * m.opt.timestep
     d = d.replace(qpos=kqpos, qvel=kqvel, act=kact, time=t)
-    d = forward(m, d)
+    if m.opt.precontact_solimp is None:
+      d = _forward(m, d, skip_sensor=True)
+    else:
+      d = _precontact_forward(m, d, skip_sensor=True)
+
+    # RKMK: map the stage angular velocities to rotation vector rates
+    if has_rot_jnt:
+      kqvel = scan.flat(m, correct_fn, 'jvv', 'v', m.jnt_type, kqvel, dqvel)
 
     qvel += b * kqvel
     qacc += b * d.qacc
@@ -404,9 +522,16 @@ def rungekutta4(m: Model, d: Data) -> Data:
   out, _ = jax.lax.scan(f, (qvel, qacc, act_dot, kqvel, d), abt, unroll=3)
   qvel, qacc, act_dot, _, d1 = out
 
-  d = d1.replace(qpos=d0.qpos, qvel=d0.qvel, act=d0.act, time=d0.time)
-  d = _advance(m, d, act_dot, qacc, qvel)
-  return d
+  d = d1.replace(
+      qpos=d0.qpos,
+      qvel=d0.qvel,
+      act=d0.act,
+      time=d0.time,
+      actuator_length=d0.actuator_length,
+  )
+  return _advance(m, d, act_dot, qacc, qvel).replace(
+      qacc=qacc, qacc_warmstart=d1.qacc
+  )
 
 
 @named_scope
@@ -430,30 +555,29 @@ def implicit(m: Model, d: Data) -> Data:
 
 
 @named_scope
-def _forward(m: Model, d: Data, soft: bool) -> Data:
-  """Forward dynamics."""
-  if m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED:
-    from mujoco.mjx.warp import forward as mjxw_forward  # pylint: disable=g-import-not-at-top  # pytype: disable=import-error
-    return mjxw_forward.forward(m, d)
-
+def _forward(m: Model, d: Data, soft: bool = False, skip_sensor: bool = False) -> Data:
+  """Internal JAX forward dynamics with optional sensor skipping."""
   if not isinstance(m._impl, ModelJAX) or not isinstance(d._impl, DataJAX):
     raise ValueError('forward requires JAX backend implementation.')
 
   if not soft:
     m = nominal_model(m)
   d = fwd_position(m, d, soft=soft)
-  d = sensor.sensor_pos(m, d)
+  if not skip_sensor:
+    d = sensor.sensor_pos(m, d)
   d = fwd_velocity(m, d)
-  d = sensor.sensor_vel(m, d)
+  if not skip_sensor:
+    d = sensor.sensor_vel(m, d)
   d = fwd_actuation(m, d)
   d = fwd_acceleration(m, d)
 
-  if d._impl.efc_J.size == 0:
+  if d._impl.efc_J.size == 0:  # pyrefly: ignore[missing-attribute]
     d = d.replace(qacc=d.qacc_smooth)
     return d
 
   d = named_scope(solver.solve)(m, d)
-  d = sensor.sensor_acc(m, d)
+  if not skip_sensor:
+    d = sensor.sensor_acc(m, d)
 
   return d
 
@@ -465,7 +589,7 @@ def nominal_model(m: Model) -> Model:
   return m.replace(opt=m.opt.replace(precontact_solimp=None))
 
 
-def _precontact_forward(m: Model, d: Data) -> Data:
+def _precontact_forward(m: Model, d: Data, skip_sensor: bool = False) -> Data:
   """Nominal forward dynamics that differentiate the precontact rows.
 
   The precontact layer only adds impedance to contact rows outside the
@@ -474,9 +598,11 @@ def _precontact_forward(m: Model, d: Data) -> Data:
   Only the rows, the solve and the acceleration sensors run twice.
   """
   d = fwd_position(m, d)
-  d = sensor.sensor_pos(m, d)
+  if not skip_sensor:
+    d = sensor.sensor_pos(m, d)
   d = fwd_velocity(m, d)
-  d = sensor.sensor_vel(m, d)
+  if not skip_sensor:
+    d = sensor.sensor_vel(m, d)
   d = fwd_actuation(m, d)
   d = fwd_acceleration(m, d)
 
@@ -485,8 +611,11 @@ def _precontact_forward(m: Model, d: Data) -> Data:
 
   d_soft = constraint.make_constraint(m, d, soft=True)
   m_hard = nominal_model(m)
-  d_hard = sensor.sensor_acc(m_hard, named_scope(solver.solve)(m_hard, d))
-  d_soft = sensor.sensor_acc(m, named_scope(solver.solve)(m, d_soft))
+  d_hard = named_scope(solver.solve)(m_hard, d)
+  d_soft = named_scope(solver.solve)(m, d_soft)
+  if not skip_sensor:
+    d_hard = sensor.sensor_acc(m_hard, d_hard)
+    d_soft = sensor.sensor_acc(m, d_soft)
   return math.straight_through(d_hard, d_soft)
 
 
@@ -499,11 +628,13 @@ def forward(m: Model, d: Data) -> Data:
   smoothing of in-contact contacts) are straight-through: the forward pass is
   nominal and only the gradients see them.
   """
-  if (
-      m.opt.precontact_solimp is None
-      or (m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED)
-  ):
-    return _forward(m, d, soft=False)
+  if m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED:
+    from mujoco.mjx.warp import forward as mjxw_forward  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+
+    return support.sync_warp_xmat(mjxw_forward.forward(m, d))
+
+  if m.opt.precontact_solimp is None:
+    return _forward(m, d)
   return _precontact_forward(m, d)
 
 
@@ -511,8 +642,9 @@ def forward(m: Model, d: Data) -> Data:
 def step(m: Model, d: Data) -> Data:
   """Advance simulation."""
   if m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED:
-    from mujoco.mjx.warp import forward as mjxw_forward  # pylint: disable=g-import-not-at-top  # pytype: disable=import-error
-    return mjxw_forward.step(m, d)
+    from mujoco.mjx.warp import forward as mjxw_forward  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+
+    return support.sync_warp_xmat(mjxw_forward.step(m, d))
 
   d = forward(m, d)
 

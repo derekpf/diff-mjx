@@ -15,9 +15,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <map>
 #include <memory>
-#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,23 +38,24 @@
 #include <mujoco/experimental/usd/mjcPhysics/siteAPI.h>
 #include <mujoco/experimental/usd/mjcPhysics/tendon.h>
 #include <mujoco/experimental/usd/mjcPhysics/tokens.h>
+#include <mujoco/experimental/usd/utils.h>
 #include <mujoco/mujoco.h>
 #include "kinematic_tree.h"
 #include "material_parsing.h"
+#include "newton_tokens.h"
 #include <pxr/base/gf/declare.h>
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/tf/staticData.h>
-#include <pxr/base/tf/staticTokens.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/common.h>
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/primFlags.h>
-#include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/capsule.h>
 #include <pxr/usd/usdGeom/cube.h>
@@ -74,37 +75,22 @@
 #include <pxr/usd/usdPhysics/joint.h>
 #include <pxr/usd/usdPhysics/massAPI.h>
 #include <pxr/usd/usdPhysics/materialAPI.h>
+#include <pxr/usd/usdPhysics/meshCollisionAPI.h>
 #include <pxr/usd/usdPhysics/prismaticJoint.h>
 #include <pxr/usd/usdPhysics/revoluteJoint.h>
 #include <pxr/usd/usdPhysics/rigidBodyAPI.h>
 #include <pxr/usd/usdPhysics/scene.h>
 #include <pxr/usd/usdPhysics/sphericalJoint.h>
+#include <pxr/usd/usdPhysics/tokens.h>
 #include <pxr/usd/usdShade/material.h>
 #include <pxr/usd/usdShade/materialBindingAPI.h>
 
+using mujoco::NewtonTokens;
+using mujoco::usd::SetUsdPrimPathUserValue;
 using pxr::MjcPhysicsTokens;
 using pxr::TfToken;
 template <typename T>
 using TfStaticData = pxr::TfStaticData<T>;
-
-// clang-format off
-TF_DEFINE_PRIVATE_TOKENS(kNewtonTokens,
-  ((NewtonMaterialAPI, "NewtonMaterialAPI"))
-  ((NewtonMeshCollisionAPI, "NewtonMeshCollisionAPI"))
-  ((newtonMaxSolverIterations, "newton:maxSolverIterations"))
-  ((newtonTimeStepsPerSecond, "newton:timeStepsPerSecond"))
-  ((newtonGravityEnabled, "newton:gravityEnabled"))
-  ((newtonContactMargin, "newton:contactMargin"))
-  ((newtonContactGap, "newton:contactGap"))
-  ((newtonMaxHullVertices, "newton:maxHullVertices"))
-  ((newtonTorsionalFriction, "newton:torsionalFriction"))
-  ((newtonRollingFriction, "newton:rollingFriction"))
-  ((newtonMimicJoint, "newton:mimicJoint"))
-  ((newtonMimicCoef0, "newton:mimicCoef0"))
-  ((newtonMimicCoef1, "newton:mimicCoef1"))
-  ((NewtonMimicAPI, "NewtonMimicAPI"))
-);
-// clang-format on
 
 struct UsdCaches {
   pxr::UsdGeomXformCache xform_cache;
@@ -113,24 +99,29 @@ struct UsdCaches {
   std::map<pxr::SdfPath, mjsMaterial*> parsed_materials;
 };
 
-constexpr const char* kUsdPrimPathKey = "usd_primpath";
-
-void SetUsdPrimPathUserValue(mjsElement* element,
-                             const pxr::SdfPath& prim_path) {
-  // The value is a pointer to a newly allocated SdfPath, which will be deleted
-  // when the mjsElement is deleted.
-  const pxr::SdfPath* usd_primpath = new pxr::SdfPath(prim_path);
-  mjs_setUserValueWithCleanup(
-      element, kUsdPrimPathKey, usd_primpath,
-      [](const void* data) { delete static_cast<const pxr::SdfPath*>(data); });
-}
-
-pxr::SdfPath GetUsdPrimPathUserValue(mjsElement* element) {
-  const void* user_data = mjs_getUserValue(element, kUsdPrimPathKey);
-  if (user_data) {
-    return *static_cast<const pxr::SdfPath*>(user_data);
+std::string GetStageModelName(const pxr::UsdStageRefPtr& stage) {
+  pxr::UsdPrim default_prim = stage->GetDefaultPrim();
+  if (default_prim) {
+    std::string display_name = default_prim.GetDisplayName();
+    if (!display_name.empty()) {
+      return display_name;
+    }
+    std::string prim_name = default_prim.GetName().GetString();
+    if (!prim_name.empty()) {
+      return prim_name;
+    }
   }
-  return pxr::SdfPath();
+
+  pxr::SdfLayerHandle root_layer = stage->GetRootLayer();
+  if (root_layer && !root_layer->IsAnonymous()) {
+    std::string layer_stem =
+        pxr::TfStringGetBeforeSuffix(root_layer->GetDisplayName());
+    if (!layer_stem.empty()) {
+      return layer_stem;
+    }
+  }
+
+  return "";
 }
 
 void SetDoubleArrFromGfVec3d(double* to, const pxr::GfVec3d& from) {
@@ -190,6 +181,62 @@ bool IsUniformScale(const pxr::GfVec3d& scale) {
          fabs(scale[1] - scale[2]) < epsilon;
 }
 
+template <typename Shape, typename Element>
+bool ParseAxialPrimitive(const Shape& shape, const char* name,
+                         mjtGeom geom_type, const pxr::GfVec3d& scale,
+                         Element* element) {
+  element->type = geom_type;
+  double radius;
+  if (!shape.GetRadiusAttr().template Get<double>(&radius)) {
+    mju_error("Could not get %s radius attr.", name);
+    return false;
+  }
+
+  double height;
+  if (!shape.GetHeightAttr().template Get<double>(&height)) {
+    mju_error("Could not get %s height attr.", name);
+    return false;
+  }
+
+  TfToken axis = pxr::UsdGeomTokens->z;
+  shape.GetAxisAttr().Get(&axis);
+
+  // Scale radius and half-height using the radial and axial components for the
+  // authored USD axis, and rotate local +Z to align with X or Y when needed.
+  double radial_scale_a = std::abs(scale[0]);
+  double radial_scale_b = std::abs(scale[1]);
+  double axial_scale = std::abs(scale[2]);
+  pxr::GfQuatd axis_rot = pxr::GfQuatd::GetIdentity();
+  if (axis == pxr::UsdGeomTokens->x) {
+    radial_scale_a = std::abs(scale[1]);
+    radial_scale_b = std::abs(scale[2]);
+    axial_scale = std::abs(scale[0]);
+    axis_rot =
+        pxr::GfRotation(pxr::GfVec3d::ZAxis(), pxr::GfVec3d::XAxis()).GetQuat();
+  } else if (axis == pxr::UsdGeomTokens->y) {
+    radial_scale_a = std::abs(scale[0]);
+    radial_scale_b = std::abs(scale[2]);
+    axial_scale = std::abs(scale[1]);
+    axis_rot =
+        pxr::GfRotation(pxr::GfVec3d::ZAxis(), pxr::GfVec3d::YAxis()).GetQuat();
+  }
+  if (std::abs(radial_scale_a - radial_scale_b) >= 1e-6) {
+    mju_warning(
+        "Non-uniform radial scale on %s prim %s; using max radial scale.", name,
+        shape.GetPath().GetText());
+  }
+  double radial_scale = std::max(radial_scale_a, radial_scale_b);
+
+  element->size[0] = radial_scale * radius;
+  element->size[1] = axial_scale * height / 2.0;
+  element->size[2] = 0;
+
+  pxr::GfQuatd current_rot(element->quat[0], element->quat[1], element->quat[2],
+                           element->quat[3]);
+  SetDoubleArrFromGfQuatd(element->quat, current_rot * axis_rot);
+  return true;
+}
+
 template <typename T>
 bool MaybeParseGeomPrimitive(const pxr::UsdPrim& prim, T* element,
                              pxr::UsdGeomXformCache& xform_cache) {
@@ -215,58 +262,11 @@ bool MaybeParseGeomPrimitive(const pxr::UsdPrim& prim, T* element,
       element->size[2] = scale[2] * radius;
     }
   } else if (prim.IsA<pxr::UsdGeomCylinder>()) {
-    auto cylinder = pxr::UsdGeomCylinder(prim);
-    element->type = mjGEOM_CYLINDER;
-    double radius;
-    if (!cylinder.GetRadiusAttr().Get<double>(&radius)) {
-      mju_error("Could not get cylinder radius attr.");
-      return false;
-    }
-
-    double height;
-    if (!cylinder.GetHeightAttr().Get<double>(&height)) {
-      mju_error("Could not get cylinder height attr.");
-      return false;
-    }
-    element->size[0] = scale[0] * radius;
-    element->size[1] = scale[1] * height / 2.0f;
-    element->size[2] = 0;
+    return ParseAxialPrimitive(pxr::UsdGeomCylinder(prim), "cylinder",
+                               mjGEOM_CYLINDER, scale, element);
   } else if (prim.IsA<pxr::UsdGeomCapsule>()) {
-    auto capsule = pxr::UsdGeomCapsule(prim);
-    element->type = mjGEOM_CAPSULE;
-    double radius;
-    if (!capsule.GetRadiusAttr().Get<double>(&radius)) {
-      mju_error("Could not get capsule radius attr.");
-      return false;
-    }
-
-    double height;
-    if (!capsule.GetHeightAttr().Get<double>(&height)) {
-      mju_error("Could not get capsule height attr.");
-      return false;
-    }
-    element->size[0] = scale[0] * radius;
-    element->size[1] = scale[1] * height / 2.0f;
-    element->size[2] = 0;
-
-    TfToken axis;
-    capsule.GetAxisAttr().Get(&axis);
-
-    // Mujoco (and USD) capsules are aligned with Z by default.
-    // When USD axis is X or Y, we apply a rotation to align with the Z axis.
-    pxr::GfQuatd axis_rot(1.0);
-    if (axis == pxr::UsdGeomTokens->x) {
-      axis_rot = pxr::GfRotation(pxr::GfVec3d::XAxis(), pxr::GfVec3d::ZAxis())
-                     .GetQuat();
-    } else if (axis == pxr::UsdGeomTokens->y) {
-      axis_rot = pxr::GfRotation(pxr::GfVec3d::YAxis(), pxr::GfVec3d::ZAxis())
-                     .GetQuat();
-    }
-
-    pxr::GfQuatd current_rot(element->quat[0], element->quat[1],
-                             element->quat[2], element->quat[3]);
-    pxr::GfQuatd new_rot = current_rot * axis_rot;
-    SetDoubleArrFromGfQuatd(element->quat, new_rot);
+    return ParseAxialPrimitive(pxr::UsdGeomCapsule(prim), "capsule",
+                               mjGEOM_CAPSULE, scale, element);
   } else if (prim.IsA<pxr::UsdGeomCube>()) {
     element->type = mjGEOM_BOX;
     auto cube = pxr::UsdGeomCube(prim);
@@ -488,22 +488,22 @@ void ParseUsdPhysicsScene(mjSpec* spec,
 
   // Parse Newton scene attributes if present (works for Newton-only files)
   pxr::UsdPrim scene_prim = physics_scene.GetPrim();
-  auto newton_iterations = scene_prim.GetAttribute(
-      kNewtonTokens->newtonMaxSolverIterations);
+  auto newton_iterations =
+      scene_prim.GetAttribute(NewtonTokens->newtonMaxSolverIterations);
   if (newton_iterations && newton_iterations.HasAuthoredValue()) {
     int val;
     newton_iterations.Get(&val);
     if (val >= 0) spec->option.iterations = val;
   }
-  auto newton_timesteps = scene_prim.GetAttribute(
-      kNewtonTokens->newtonTimeStepsPerSecond);
+  auto newton_timesteps =
+      scene_prim.GetAttribute(NewtonTokens->newtonTimeStepsPerSecond);
   if (newton_timesteps && newton_timesteps.HasAuthoredValue()) {
     int val;
     newton_timesteps.Get(&val);
     if (val > 0) spec->option.timestep = 1.0 / val;
   }
-  auto newton_gravity = scene_prim.GetAttribute(
-      kNewtonTokens->newtonGravityEnabled);
+  auto newton_gravity =
+      scene_prim.GetAttribute(NewtonTokens->newtonGravityEnabled);
   if (newton_gravity && newton_gravity.HasAuthoredValue()) {
     bool enabled;
     newton_gravity.Get(&enabled);
@@ -524,9 +524,10 @@ void ParseUsdPhysicsScene(mjSpec* spec,
     double timestep;
     timestep_attr.Get(&timestep);
     spec->option.timestep = timestep;
-    mju_warning("Scene '%s' uses deprecated mjc:option:timestep. "
-                "Please migrate to newton:timeStepsPerSecond.",
-                scene_prim.GetPath().GetText());
+    mju_warning(
+        "Scene '%s' uses deprecated mjc:option:timestep. "
+        "Please migrate to newton:timeStepsPerSecond.",
+        scene_prim.GetPath().GetText());
   }
 
   double impratio;
@@ -548,6 +549,10 @@ void ParseUsdPhysicsScene(mjSpec* spec,
   double ccd_tolerance;
   mjc_physics_scene.GetCCDToleranceAttr().Get(&ccd_tolerance);
   spec->option.ccd_tolerance = ccd_tolerance;
+
+  double sleep_tolerance;
+  mjc_physics_scene.GetSleepToleranceAttr().Get(&sleep_tolerance);
+  spec->option.sleep_tolerance = sleep_tolerance;
 
   pxr::GfVec3d wind;
   mjc_physics_scene.GetWindAttr().Get(&wind);
@@ -647,9 +652,10 @@ void ParseUsdPhysicsScene(mjSpec* spec,
     int iterations;
     iterations_attr.Get(&iterations);
     spec->option.iterations = iterations;
-    mju_warning("Scene '%s' uses deprecated mjc:option:iterations. "
-                "Please migrate to newton:maxSolverIterations.",
-                scene_prim.GetPath().GetText());
+    mju_warning(
+        "Scene '%s' uses deprecated mjc:option:iterations. "
+        "Please migrate to newton:maxSolverIterations.",
+        scene_prim.GetPath().GetText());
   }
 
   int ls_iterations;
@@ -709,9 +715,10 @@ void ParseUsdPhysicsScene(mjSpec* spec,
     } else {
       spec->option.disableflags &= ~mjDSBL_GRAVITY;
     }
-    mju_warning("Scene '%s' uses deprecated mjc:flag:gravity. "
-                "Please migrate to newton:gravityEnabled.",
-                scene_prim.GetPath().GetText());
+    mju_warning(
+        "Scene '%s' uses deprecated mjc:flag:gravity. "
+        "Please migrate to newton:gravityEnabled.",
+        scene_prim.GetPath().GetText());
   }
 
   bool clampctrl_flag;
@@ -777,6 +784,18 @@ void ParseUsdPhysicsScene(mjSpec* spec,
   bool multiccd_flag;
   mjc_physics_scene.GetMultiCCDFlagAttr().Get(&multiccd_flag);
   spec->option.disableflags |= (!multiccd_flag ? mjDSBL_MULTICCD : 0);
+
+  pxr::VtArray<int> actuatorgroupdisable;
+  mjc_physics_scene.GetActuatorGroupDisableAttr().Get(&actuatorgroupdisable);
+  for (int group : actuatorgroupdisable) {
+    if (group >= 0 && group < mjNGROUP) {
+      spec->option.disableactuator |= (1 << group);
+    }
+  }
+
+  bool sleep_flag;
+  mjc_physics_scene.GetSleepFlagAttr().Get(&sleep_flag);
+  spec->option.enableflags |= (sleep_flag ? mjENBL_SLEEP : 0);
 
   // Compiler attributes
   auto auto_limits_attr = mjc_physics_scene.GetAutoLimitsAttr();
@@ -877,18 +896,27 @@ void ParseUsdPhysicsScene(mjSpec* spec,
 
 void ParseUsdPhysicsMassAPIForBody(mjsBody* body,
                                    const pxr::UsdPhysicsMassAPI& mass_api) {
+  bool has_mass = false;
+  bool has_com = false;
+  bool has_diagonal_inertia = false;
+
   auto mass_attr = mass_api.GetMassAttr();
   if (mass_attr.HasAuthoredValue()) {
     float mass;
     mass_attr.Get(&mass);
     body->mass = mass;
+    has_mass = mass > 0;
   }
 
   auto com_attr = mass_api.GetCenterOfMassAttr();
   if (com_attr.HasAuthoredValue()) {
     pxr::GfVec3f com;
     com_attr.Get(&com);
-    SetDoubleArrFromGfVec3d(body->ipos, com);
+    if (std::isfinite(com[0]) && std::isfinite(com[1]) &&
+        std::isfinite(com[2])) {
+      SetDoubleArrFromGfVec3d(body->ipos, com);
+      has_com = true;
+    }
   }
 
   auto principle_axes_attr = mass_api.GetPrincipalAxesAttr();
@@ -903,6 +931,25 @@ void ParseUsdPhysicsMassAPIForBody(mjsBody* body,
     pxr::GfVec3f diag_inertia;
     diag_inertia_attr.Get(&diag_inertia);
     SetDoubleArrFromGfVec3d(body->inertia, diag_inertia);
+    has_diagonal_inertia =
+        diag_inertia[0] > 0 && diag_inertia[1] > 0 && diag_inertia[2] > 0;
+  }
+
+  if (has_mass && has_diagonal_inertia) {
+    body->explicitinertial = true;
+    if (!has_com) {
+      SetDoubleArrFromGfVec3d(body->ipos, pxr::GfVec3d(0, 0, 0));
+    }
+  }
+
+  auto newton_inertia_attr =
+      mass_api.GetPrim().GetAttribute(NewtonTokens->newtonInertia);
+  if (newton_inertia_attr && newton_inertia_attr.HasAuthoredValue()) {
+    pxr::VtDoubleArray inertia;
+    newton_inertia_attr.Get(&inertia);
+    if (inertia.size() == 6) {
+      std::copy(inertia.begin(), inertia.end(), body->fullinertia);
+    }
   }
 }
 
@@ -923,15 +970,47 @@ void ParseUsdPhysicsMassAPIForGeom(mjsGeom* geom,
   }
 }
 
-void ParseMjcPhysicsCollisionAPI(
-    mjsGeom* geom, const pxr::MjcPhysicsCollisionAPI& collision_api) {
-  auto shell_inertia_attr = collision_api.GetShellInertiaAttr();
-  if (shell_inertia_attr.HasAuthoredValue()) {
+void ParseNewtonMassAPIForGeom(mjsGeom* geom, const pxr::UsdPrim& prim) {
+  // Mesh inertia belongs to the mesh asset. Setting shell inertia on its geom
+  // is invalid in MuJoCo; ParseMjcPhysicsMeshCollisionAPI handles the mass
+  // model.
+  if (prim.IsA<pxr::UsdGeomMesh>()) {
+    return;
+  }
+
+  auto shell_inertia_attr =
+      prim.GetAttribute(MjcPhysicsTokens->mjcShellinertia);
+  auto newton_mass_model_attr =
+      prim.GetAttribute(NewtonTokens->newtonMassModel);
+
+  bool shell_inertia_authored =
+      shell_inertia_attr && shell_inertia_attr.HasAuthoredValue();
+  bool newton_mass_model_authored =
+      newton_mass_model_attr && newton_mass_model_attr.HasAuthoredValue();
+
+  if (shell_inertia_authored) {
     bool shell_inertia;
     shell_inertia_attr.Get(&shell_inertia);
     geom->typeinertia = shell_inertia ? mjtGeomInertia::mjINERTIA_SHELL
                                       : mjtGeomInertia::mjINERTIA_VOLUME;
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:shellinertia. "
+        "Please migrate to NewtonMassAPI's newton:massModel.",
+        prim.GetPath().GetText());
+  } else if (newton_mass_model_authored) {
+    pxr::TfToken mass_model;
+    newton_mass_model_attr.Get(&mass_model);
+    if (mass_model == MjcPhysicsTokens->shell) {
+      geom->typeinertia = mjtGeomInertia::mjINERTIA_SHELL;
+    } else {
+      geom->typeinertia = mjtGeomInertia::mjINERTIA_VOLUME;
+    }
   }
+}
+
+void ParseMjcPhysicsCollisionAPI(
+    mjsGeom* geom, const pxr::MjcPhysicsCollisionAPI& collision_api) {
+  ParseNewtonMassAPIForGeom(geom, collision_api.GetPrim());
 
   auto group_attr = collision_api.GetGroupAttr();
   if (group_attr.HasAuthoredValue()) {
@@ -948,11 +1027,6 @@ void ParseMjcPhysicsCollisionAPI(
     condim_attr.Get(&geom->condim);
   }
 
-  auto solmix_attr = collision_api.GetSolMixAttr();
-  if (solmix_attr.HasAuthoredValue()) {
-    solmix_attr.Get(&geom->solmix);
-  }
-
   auto solref_attr = collision_api.GetSolRefAttr();
   if (solref_attr.HasAuthoredValue()) {
     pxr::VtDoubleArray solref;
@@ -965,7 +1039,7 @@ void ParseMjcPhysicsCollisionAPI(
       mju_warning(
           "solref attribute for geom %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(geom->element)->c_str(), solref.size(), mjNREF);
+          mjs_getString(mjs_getName(geom->element)), solref.size(), mjNREF);
     }
   }
 
@@ -981,7 +1055,7 @@ void ParseMjcPhysicsCollisionAPI(
       mju_warning(
           "solimp attribute for geom %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(geom->element)->c_str(), solimp.size(), mjNIMP);
+          mjs_getString(mjs_getName(geom->element)), solimp.size(), mjNIMP);
     }
   }
 
@@ -992,22 +1066,25 @@ void ParseMjcPhysicsCollisionAPI(
 
   if (mjc_margin_authored) {
     margin_attr.Get(&geom->margin);
-    mju_warning("Prim '%s' uses deprecated mjc:margin. "
-                "Please migrate to newton:contactMargin and newton:contactGap.",
-                collision_api.GetPrim().GetPath().GetText());
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:margin. "
+        "Please migrate to newton:contactMargin and newton:contactGap.",
+        collision_api.GetPrim().GetPath().GetText());
   }
   if (mjc_gap_authored) {
     gap_attr.Get(&geom->gap);
-    mju_warning("Prim '%s' uses deprecated mjc:gap. "
-                "Please migrate to newton:contactGap.",
-                collision_api.GetPrim().GetPath().GetText());
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:gap. "
+        "Please migrate to newton:contactGap.",
+        collision_api.GetPrim().GetPath().GetText());
   }
 
-  // Newton collision fallback: newton:contactMargin + newton:contactGap -> margin, gap
+  // Newton collision fallback: newton:contactMargin + newton:contactGap ->
+  // margin, gap
   if (!mjc_margin_authored || !mjc_gap_authored) {
     pxr::UsdPrim prim = collision_api.GetPrim();
-    auto newton_margin = prim.GetAttribute(kNewtonTokens->newtonContactMargin);
-    auto newton_gap = prim.GetAttribute(kNewtonTokens->newtonContactGap);
+    auto newton_margin = prim.GetAttribute(NewtonTokens->newtonContactMargin);
+    auto newton_gap = prim.GetAttribute(NewtonTokens->newtonContactGap);
     float n_margin = 0, n_gap = 0;
     bool has_newton_margin = newton_margin && newton_margin.HasAuthoredValue();
     bool has_newton_gap = newton_gap && newton_gap.HasAuthoredValue();
@@ -1025,7 +1102,14 @@ void ParseMjcPhysicsCollisionAPI(
 void ParseMjcPhysicsMeshCollisionAPI(
     mjsMesh* mesh, const pxr::MjcPhysicsMeshCollisionAPI& mesh_collision_api) {
   auto inertia_attr = mesh_collision_api.GetInertiaAttr();
-  if (inertia_attr.HasAuthoredValue()) {
+  auto newton_mass_model_attr =
+      mesh_collision_api.GetPrim().GetAttribute(NewtonTokens->newtonMassModel);
+
+  bool inertia_authored = inertia_attr.HasAuthoredValue();
+  bool newton_mass_model_authored =
+      newton_mass_model_attr && newton_mass_model_attr.HasAuthoredValue();
+
+  if (inertia_authored) {
     pxr::TfToken inertia;
     inertia_attr.Get(&inertia);
     if (inertia == MjcPhysicsTokens->shell) {
@@ -1037,17 +1121,48 @@ void ParseMjcPhysicsMeshCollisionAPI(
     } else {
       mesh->inertia = mjtMeshInertia::mjMESH_INERTIA_LEGACY;
     }
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:inertia. "
+        "Please migrate to NewtonMassAPI's newton:massModel.",
+        mesh_collision_api.GetPrim().GetPath().GetText());
+  } else {
+    pxr::TfToken mass_model;
+    bool is_shell = false;
+    if (newton_mass_model_authored) {
+      newton_mass_model_attr.Get(&mass_model);
+      if (mass_model == MjcPhysicsTokens->shell) {
+        mesh->inertia = mjtMeshInertia::mjMESH_INERTIA_SHELL;
+        is_shell = true;
+      } else {
+        mesh->inertia = mjtMeshInertia::mjMESH_INERTIA_EXACT;
+      }
+    }
+
+    // MuJoCo does not support shell inertia computation of convex
+    // representation.
+    if (!is_shell) {
+      pxr::UsdPhysicsMeshCollisionAPI usd_mesh_api(
+          mesh_collision_api.GetPrim());
+      pxr::TfToken approx;
+      usd_mesh_api.GetApproximationAttr().Get(&approx);
+      if (approx == pxr::UsdPhysicsTokens->convexHull) {
+        mesh->inertia = mjtMeshInertia::mjMESH_INERTIA_CONVEX;
+      } else {
+        mesh->inertia = mjtMeshInertia::mjMESH_INERTIA_EXACT;
+      }
+    }
   }
 
   auto maxhullvert_attr = mesh_collision_api.GetMaxHullVertAttr();
   auto newton_maxhull = mesh_collision_api.GetPrim().GetAttribute(
-      kNewtonTokens->newtonMaxHullVertices);
+      NewtonTokens->newtonMaxHullVertices);
   if (maxhullvert_attr.HasAuthoredValue()) {
     maxhullvert_attr.Get(&mesh->maxhullvert);
     if (!newton_maxhull || !newton_maxhull.HasAuthoredValue()) {
-      mju_warning("Prim '%s' uses deprecated mjc:maxhullvert. "
-                  "Please migrate to newton:maxHullVertices.",
-                  mesh_collision_api.GetPrim().GetPath().GetText());
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:maxhullvert. "
+          "Please migrate to newton:maxHullVertices.",
+          mesh_collision_api.GetPrim().GetPath().GetText());
     }
   } else if (newton_maxhull && newton_maxhull.HasAuthoredValue()) {
     int val;
@@ -1059,10 +1174,6 @@ void ParseMjcPhysicsMeshCollisionAPI(
 void ParseMjcPhysicsTendon(mjSpec* spec, const pxr::MjcPhysicsTendon& tendon) {
   pxr::UsdPrim prim = tendon.GetPrim();
   pxr::UsdStageRefPtr stage = prim.GetStage();
-  mjsTendon* mj_tendon = mjs_addTendon(spec, nullptr);
-  mjs_setName(mj_tendon->element, prim.GetPath().GetAsString().c_str());
-
-  SetUsdPrimPathUserValue(mj_tendon->element, prim.GetPath());
 
   pxr::TfToken type;
   tendon.GetTypeAttr().Get(&type);
@@ -1130,10 +1241,15 @@ void ParseMjcPhysicsTendon(mjSpec* spec, const pxr::MjcPhysicsTendon& tendon) {
     // Check that for N targets we have 0 or N elements in coef:
     if (!coefs.empty() && coefs.size() != n_targets) {
       mju_warning(
-          "Spatial tendon %s has %lu coefs but %lu wrap targets, skipping.",
+          "Fixed tendon %s has %lu coefs but %lu wrap targets, skipping.",
           prim.GetPath().GetAsString().c_str(), coefs.size(), n_targets);
+      return;
     }
   }
+
+  mjsTendon* mj_tendon = mjs_addTendon(spec, nullptr);
+  mjs_setName(mj_tendon->element, prim.GetPath().GetAsString().c_str());
+  SetUsdPrimPathUserValue(mj_tendon->element, prim.GetPath());
 
   int last_segment = 0;
   for (int i = 0; i < n_targets; ++i) {
@@ -1150,10 +1266,11 @@ void ParseMjcPhysicsTendon(mjSpec* spec, const pxr::MjcPhysicsTendon& tendon) {
             "Tendon %s has at least %d segments but only %lu divisors, "
             "skipping.",
             prim.GetPath().GetAsString().c_str(), segment + 1, divisors.size());
+        mjs_delete(spec, mj_tendon->element);
         return;
       }
 
-      if (segment > last_segment) {
+      if (segment > last_segment || (i == 0 && divisors[segment] != 1.0)) {
         mjsWrap* pulley_wrap = mjs_wrapPulley(mj_tendon, divisors[segment]);
         mjs_setString(pulley_wrap->info, ("Pulley between segments: " +
                                           std::to_string(last_segment) +
@@ -1182,6 +1299,7 @@ void ParseMjcPhysicsTendon(mjSpec* spec, const pxr::MjcPhysicsTendon& tendon) {
               "skipping.",
               prim.GetPath().GetAsString().c_str(), side_site_index,
               side_site_paths.size());
+          mjs_delete(spec, mj_tendon->element);
           return;
         }
         if (side_site_index >= 0) {
@@ -1193,6 +1311,7 @@ void ParseMjcPhysicsTendon(mjSpec* spec, const pxr::MjcPhysicsTendon& tendon) {
     } else {
       mju_warning("Tendon %s has an invalid wrap target type, skipping.",
                   prim.GetPath().GetAsString().c_str());
+      mjs_delete(spec, mj_tendon->element);
       return;
     }
     mjs_setString(wrap->info, ("Prim: " + wrap_target.GetAsString()).c_str());
@@ -1426,7 +1545,7 @@ void ParseMjcPhysicsActuator(mjSpec* spec,
 
   auto setLimitedField = [](mjsActuator* mj_act,
                             const pxr::UsdAttribute& usd_attribute,
-                            int* mj_limited_field) {
+                            mjtLimited* mj_limited_field) {
     if (usd_attribute.HasAuthoredValue()) {
       pxr::TfToken limited;
       usd_attribute.Get(&limited);
@@ -1595,7 +1714,7 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
       mju_warning(
           "springdamper attribute for joint %s has incorrect size %zu, "
           "expected 2.",
-          mjs_getName(mj_joint->element)->c_str(), springdamper.size());
+          mjs_getString(mjs_getName(mj_joint->element)), springdamper.size());
     }
   }
 
@@ -1611,7 +1730,8 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
       mju_warning(
           "solreflimit attribute for joint %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(mj_joint->element)->c_str(), solreflimit.size(), mjNREF);
+          mjs_getString(mjs_getName(mj_joint->element)), solreflimit.size(),
+          mjNREF);
     }
   }
 
@@ -1627,7 +1747,8 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
       mju_warning(
           "solimplimit attribute for joint %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(mj_joint->element)->c_str(), solimplimit.size(), mjNIMP);
+          mjs_getString(mjs_getName(mj_joint->element)), solimplimit.size(),
+          mjNIMP);
     }
   }
 
@@ -1643,7 +1764,7 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
       mju_warning(
           "solreffriction attribute for joint %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(mj_joint->element)->c_str(), solreffriction.size(),
+          mjs_getString(mjs_getName(mj_joint->element)), solreffriction.size(),
           mjNREF);
     }
   }
@@ -1660,7 +1781,7 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
       mju_warning(
           "solimpfriction attribute for joint %s has incorrect size %zu, "
           "expected %d.",
-          mjs_getName(mj_joint->element)->c_str(), solimpfriction.size(),
+          mjs_getString(mjs_getName(mj_joint->element)), solimpfriction.size(),
           mjNIMP);
     }
   }
@@ -1726,25 +1847,75 @@ void ParseMjcPhysicsJointAPI(mjsJoint* mj_joint,
     mj_joint->springref = springref;
   }
 
-  auto armature_attr = joint_api.GetMjcArmatureAttr();
-  if (armature_attr.HasAuthoredValue()) {
-    double armature;
-    armature_attr.Get(&armature);
+  auto mjc_armature_attr =
+      joint_api.GetPrim().GetAttribute(MjcPhysicsTokens->mjcArmature);
+  auto mjc_damping_attr =
+      joint_api.GetPrim().GetAttribute(MjcPhysicsTokens->mjcDamping);
+  auto mjc_frictionloss_attr =
+      joint_api.GetPrim().GetAttribute(MjcPhysicsTokens->mjcFrictionloss);
+
+  auto newton_armature_attr =
+      joint_api.GetPrim().GetAttribute(NewtonTokens->newtonArmature);
+  auto newton_damping_attr =
+      joint_api.GetPrim().GetAttribute(NewtonTokens->newtonDamping);
+  auto newton_friction_attr =
+      joint_api.GetPrim().GetAttribute(NewtonTokens->newtonFriction);
+
+  bool mjc_armature_authored =
+      mjc_armature_attr && mjc_armature_attr.HasAuthoredValue();
+  bool mjc_damping_authored =
+      mjc_damping_attr && mjc_damping_attr.HasAuthoredValue();
+  bool mjc_frictionloss_authored =
+      mjc_frictionloss_attr && mjc_frictionloss_attr.HasAuthoredValue();
+
+  bool newton_armature_authored =
+      newton_armature_attr && newton_armature_attr.HasAuthoredValue();
+  bool newton_damping_authored =
+      newton_damping_attr && newton_damping_attr.HasAuthoredValue();
+  bool newton_friction_authored =
+      newton_friction_attr && newton_friction_attr.HasAuthoredValue();
+
+  if (mjc_armature_authored) {
+    mjc_armature_attr.Get(&mj_joint->armature);
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:armature. "
+        "Please migrate to newton:armature.",
+        joint_api.GetPrim().GetPath().GetText());
+  } else if (newton_armature_authored) {
+    float armature;
+    newton_armature_attr.Get(&armature);
     mj_joint->armature = armature;
   }
 
-  auto damping_attr = joint_api.GetMjcDampingAttr();
-  if (damping_attr.HasAuthoredValue()) {
+  if (mjc_damping_authored) {
     double damping;
-    damping_attr.Get(&damping);
+    mjc_damping_attr.Get(&damping);
     mj_joint->damping[0] = damping;
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:damping. "
+        "Please migrate to newton:damping.",
+        joint_api.GetPrim().GetPath().GetText());
+  } else if (newton_damping_authored) {
+    float damping;
+    newton_damping_attr.Get(&damping);
+    // Newton angular damping is per degree; MuJoCo damping is per radian,
+    // regardless of the compiler's angle setting.
+    mj_joint->damping[0] =
+        mj_joint->type == mjJNT_HINGE ? damping * 180.0 / mjPI : damping;
   }
 
-  auto frictionloss_attr = joint_api.GetMjcFrictionlossAttr();
-  if (frictionloss_attr.HasAuthoredValue()) {
+  if (mjc_frictionloss_authored) {
     double frictionloss;
-    frictionloss_attr.Get(&frictionloss);
+    mjc_frictionloss_attr.Get(&frictionloss);
     mj_joint->frictionloss = frictionloss;
+    mju_warning(
+        "Prim '%s' uses deprecated mjc:frictionloss. "
+        "Please migrate to newton:friction.",
+        joint_api.GetPrim().GetPath().GetText());
+  } else if (newton_friction_authored) {
+    float friction;
+    newton_friction_attr.Get(&friction);
+    mj_joint->frictionloss = friction;
   }
 }
 
@@ -1783,14 +1954,15 @@ void ParseMjcPhysicsMaterialAPI(
   // mjc:torsionalfriction with deprecation warning. If both are authored,
   // mjc takes precedence for backwards compatibility.
   auto mjc_torsional = material_api.GetTorsionalFrictionAttr();
-  auto newton_torsional = material_prim.GetAttribute(
-      kNewtonTokens->newtonTorsionalFriction);
+  auto newton_torsional =
+      material_prim.GetAttribute(NewtonTokens->newtonTorsionalFriction);
   if (mjc_torsional.HasAuthoredValue()) {
     mjc_torsional.Get(&geom->friction[1]);
     if (!newton_torsional || !newton_torsional.HasAuthoredValue()) {
-      mju_warning("Prim '%s' uses deprecated mjc:torsionalfriction. "
-                  "Please migrate to newton:torsionalFriction.",
-                  material_prim.GetPath().GetText());
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:torsionalfriction. "
+          "Please migrate to newton:torsionalFriction.",
+          material_prim.GetPath().GetText());
     }
   } else if (newton_torsional && newton_torsional.HasAuthoredValue()) {
     float val;
@@ -1800,19 +1972,31 @@ void ParseMjcPhysicsMaterialAPI(
 
   // Rolling friction: same deprecation/fallback pattern.
   auto mjc_rolling = material_api.GetRollingFrictionAttr();
-  auto newton_rolling = material_prim.GetAttribute(
-      kNewtonTokens->newtonRollingFriction);
+  auto newton_rolling =
+      material_prim.GetAttribute(NewtonTokens->newtonRollingFriction);
   if (mjc_rolling.HasAuthoredValue()) {
     mjc_rolling.Get(&geom->friction[2]);
     if (!newton_rolling || !newton_rolling.HasAuthoredValue()) {
-      mju_warning("Prim '%s' uses deprecated mjc:rollingfriction. "
-                  "Please migrate to newton:rollingFriction.",
-                  material_prim.GetPath().GetText());
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:rollingfriction. "
+          "Please migrate to newton:rollingFriction.",
+          material_prim.GetPath().GetText());
     }
   } else if (newton_rolling && newton_rolling.HasAuthoredValue()) {
     float val;
     newton_rolling.Get(&val);
     geom->friction[2] = val;
+  }
+
+  // Contact adhesion: newton:contactAdhesion -> geom->adhesion
+  auto newton_adhesion =
+      material_prim.GetAttribute(NewtonTokens->newtonContactAdhesion);
+  if (newton_adhesion && newton_adhesion.HasAuthoredValue()) {
+    float val;
+    newton_adhesion.Get(&val);
+    if (val >= 0.0f) {
+      geom->adhesion = val;
+    }
   }
 }
 
@@ -1844,13 +2028,17 @@ void ParseDisplayColorAndOpacity(const pxr::UsdPrim& prim, mjsGeom* geom) {
   }
 }
 
-void ParseUsdGeomGprim(mjSpec* spec, const pxr::UsdPrim& gprim,
-                       const pxr::UsdPrim& body_prim, mjsBody* parent,
-                       UsdCaches& caches) {
+mjsGeom* ParseUsdGeomGprim(mjSpec* spec, const pxr::UsdPrim& gprim,
+                           const pxr::UsdPrim& body_prim, mjsBody* parent,
+                           UsdCaches& caches) {
   mjsGeom* geom = mjs_addGeom(parent, nullptr);
   mjs_setName(geom->element, gprim.GetPath().GetAsString().c_str());
   geom->contype = 0;
   geom->conaffinity = 0;
+  if (!body_prim.IsPseudoRoot() ||
+      gprim.HasAPI<pxr::MjcPhysicsImageableAPI>()) {
+    geom->density = 0;
+  }
 
   SetUsdPrimPathUserValue(geom->element, gprim.GetPath());
 
@@ -1858,11 +2046,16 @@ void ParseUsdGeomGprim(mjSpec* spec, const pxr::UsdPrim& gprim,
   SetLocalPoseFromPrim(gprim, body_prim, geom, caches.xform_cache);
   if (!MaybeParseGeomPrimitive(gprim, geom, caches.xform_cache)) {
     mjsMesh* mesh = ParseUsdMesh(spec, gprim, geom, caches.xform_cache);
-    if (mesh != nullptr && gprim.HasAPI<pxr::MjcPhysicsMeshCollisionAPI>()) {
+    if (mesh != nullptr &&
+        (gprim.HasAPI<pxr::MjcPhysicsMeshCollisionAPI>() ||
+         gprim.HasAPI(NewtonTokens->NewtonMeshCollisionAPI) ||
+         gprim.HasAPI(NewtonTokens->NewtonMassAPI))) {
       ParseMjcPhysicsMeshCollisionAPI(mesh,
                                       pxr::MjcPhysicsMeshCollisionAPI(gprim));
     }
   }
+
+  ParseNewtonMassAPIForGeom(geom, gprim);
 
   pxr::UsdShadeMaterial bound_material =
       pxr::UsdShadeMaterialBindingAPI(gprim).ComputeBoundMaterial(
@@ -1881,10 +2074,18 @@ void ParseUsdGeomGprim(mjSpec* spec, const pxr::UsdPrim& gprim,
       }
     }
     if (material) {
-      mjs_setString(geom->material, mjs_getName(material->element)->c_str());
+      mjs_setString(geom->material,
+                    mjs_getString(mjs_getName(material->element)));
     }
   }
 
+  if (gprim.HasAPI<pxr::UsdPhysicsMassAPI>()) {
+    ParseUsdPhysicsMassAPIForGeom(geom, pxr::UsdPhysicsMassAPI(gprim));
+  }
+
+  if (gprim.HasAPI<pxr::MjcPhysicsCollisionAPI>()) {
+    ParseMjcPhysicsCollisionAPI(geom, pxr::MjcPhysicsCollisionAPI(gprim));
+  }
   if (gprim.HasAPI<pxr::MjcPhysicsImageableAPI>()) {
     auto imageable_api = pxr::MjcPhysicsImageableAPI(gprim);
     auto group_attr = imageable_api.GetGroupAttr();
@@ -1892,6 +2093,8 @@ void ParseUsdGeomGprim(mjSpec* spec, const pxr::UsdPrim& gprim,
       group_attr.Get(&geom->group);
     }
   }
+
+  return geom;
 }
 
 void ParseUsdPhysicsCollider(mjSpec* spec,
@@ -1915,6 +2118,7 @@ void ParseUsdPhysicsCollider(mjSpec* spec,
 
   SetUsdPrimPathUserValue(geom->element, prim.GetPath());
 
+  ParseNewtonMassAPIForGeom(geom, prim);
   if (prim.HasAPI<pxr::MjcPhysicsCollisionAPI>()) {
     ParseMjcPhysicsCollisionAPI(geom, pxr::MjcPhysicsCollisionAPI(prim));
   }
@@ -1926,7 +2130,7 @@ void ParseUsdPhysicsCollider(mjSpec* spec,
     pxr::UsdPrim bound_material_prim = bound_material.GetPrim();
     if (bound_material_prim.HasAPI<pxr::UsdPhysicsMaterialAPI>() ||
         bound_material_prim.HasAPI<pxr::MjcPhysicsMaterialAPI>() ||
-        bound_material_prim.HasAPI(kNewtonTokens->NewtonMaterialAPI)) {
+        bound_material_prim.HasAPI(NewtonTokens->NewtonMaterialAPI)) {
       ParseUsdPhysicsMaterialAPI(
           geom, pxr::UsdPhysicsMaterialAPI(bound_material_prim));
       ParseMjcPhysicsMaterialAPI(
@@ -1946,7 +2150,8 @@ void ParseUsdPhysicsCollider(mjSpec* spec,
       }
     }
     if (material) {
-      mjs_setString(geom->material, mjs_getName(material->element)->c_str());
+      mjs_setString(geom->material,
+                    mjs_getString(mjs_getName(material->element)));
     }
   }
 
@@ -1964,9 +2169,9 @@ void ParseUsdPhysicsCollider(mjSpec* spec,
 
   if (!MaybeParseGeomPrimitive(prim, geom, caches.xform_cache)) {
     mjsMesh* mesh = ParseUsdMesh(spec, prim, geom, caches.xform_cache);
-    if (mesh != nullptr &&
-        (prim.HasAPI<pxr::MjcPhysicsMeshCollisionAPI>() ||
-         prim.HasAPI(kNewtonTokens->NewtonMeshCollisionAPI))) {
+    if (mesh != nullptr && (prim.HasAPI<pxr::MjcPhysicsMeshCollisionAPI>() ||
+                            prim.HasAPI(NewtonTokens->NewtonMeshCollisionAPI) ||
+                            prim.HasAPI(NewtonTokens->NewtonMassAPI))) {
       ParseMjcPhysicsMeshCollisionAPI(mesh,
                                       pxr::MjcPhysicsMeshCollisionAPI(prim));
     }
@@ -1975,7 +2180,15 @@ void ParseUsdPhysicsCollider(mjSpec* spec,
 
 void ParseJointEnabled(mjsEquality* eq, const pxr::UsdPhysicsJoint& joint) {
   bool jointEnabled = true;
-  joint.GetJointEnabledAttr().Get(&jointEnabled);
+  if (eq->type == mjEQ_JOINT) {
+    // Mimic activation is independent of the follower joint's enabled state.
+    // An unauthored mimic flag uses the schema default of true.
+    joint.GetPrim()
+        .GetAttribute(NewtonTokens->newtonMimicEnabled)
+        .Get(&jointEnabled);
+  } else {
+    joint.GetJointEnabledAttr().Get(&jointEnabled);
+  }
   eq->active = jointEnabled ? 1 : 0;
 }
 
@@ -2017,8 +2230,8 @@ void ParseMjcEqualityAPISolverParams(
 
 void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
                      pxr::UsdGeomXformCache& xform_cache) {
-  if (prim.HasAPI<pxr::MjcPhysicsEqualityJointAPI>() ||
-      prim.HasAPI(kNewtonTokens->NewtonMimicAPI)) {
+  if (prim.HasAPI(NewtonTokens->NewtonMimicAPI) ||
+      prim.HasAPI<pxr::MjcPhysicsEqualityJointAPI>()) {
     pxr::MjcPhysicsEqualityJointAPI eq_joint_api(prim);
     mjsEquality* eq = mjs_addEquality(spec, nullptr);
     eq->type = mjEQ_JOINT;
@@ -2029,47 +2242,54 @@ void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     eq->objtype = mjOBJ_JOINT;
     mjs_setString(eq->name1, prim.GetPath().GetAsString().c_str());
 
-    // Target joint: prefer newton:mimicJoint, fall back to deprecated mjc:target
+    // Authored MJC aliases take precedence over Newton properties, as for
+    // joint parameters. Schema defaults are not authored overrides.
+    auto mjc_target = prim.GetRelationship(MjcPhysicsTokens->mjcTarget);
+    auto newton_target = prim.GetRelationship(NewtonTokens->newtonMimicJoint);
     pxr::SdfPathVector targets;
-    auto newton_mimic_rel = prim.GetRelationship(kNewtonTokens->newtonMimicJoint);
-    if (newton_mimic_rel && newton_mimic_rel.GetTargets(&targets) && !targets.empty()) {
+    if (mjc_target && mjc_target.HasAuthoredTargets()) {
+      // An explicitly empty target also wins: it constrains joint1 to a
+      // constant rather than introducing a coupling to the Newton target.
+      mjc_target.GetTargets(&targets);
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:target. "
+          "Please migrate to newton:mimicJoint.",
+          prim.GetPath().GetText());
+    } else if (newton_target) {
+      newton_target.GetTargets(&targets);
+    }
+    if (!targets.empty()) {
       mjs_setString(eq->name2, targets[0].GetAsString().c_str());
-    } else {
-      auto mjc_target_rel = prim.GetRelationship(MjcPhysicsTokens->mjcTarget);
-      if (mjc_target_rel && mjc_target_rel.GetTargets(&targets) && !targets.empty()) {
-        mjs_setString(eq->name2, targets[0].GetAsString().c_str());
-        mju_warning("Prim '%s' uses deprecated mjc:target. "
-                    "Please migrate to newton:mimicJoint.",
-                    prim.GetPath().GetText());
-      }
     }
 
-    // Coefficients: prefer Newton, fall back to deprecated MJC
-    auto newton_coef0 = prim.GetAttribute(kNewtonTokens->newtonMimicCoef0);
-    auto newton_coef1 = prim.GetAttribute(kNewtonTokens->newtonMimicCoef1);
-    if (newton_coef0 && newton_coef0.HasAuthoredValue()) {
+    auto mjc_coef0 = eq_joint_api.GetCoef0Attr();
+    auto mjc_coef1 = eq_joint_api.GetCoef1Attr();
+    auto newton_coef0 = prim.GetAttribute(NewtonTokens->newtonMimicCoef0);
+    auto newton_coef1 = prim.GetAttribute(NewtonTokens->newtonMimicCoef1);
+    if (mjc_coef0 && mjc_coef0.HasAuthoredValue()) {
+      mjc_coef0.Get(&eq->data[0]);
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:coef0. "
+          "Please migrate to newton:mimicCoef0.",
+          prim.GetPath().GetText());
+    } else if (newton_coef0 && newton_coef0.HasAuthoredValue()) {
       float val;
       newton_coef0.Get(&val);
-      eq->data[0] = val;
-    } else {
-      eq_joint_api.GetCoef0Attr().Get(&eq->data[0]);
-      if (eq_joint_api.GetCoef0Attr().HasAuthoredValue()) {
-        mju_warning("Prim '%s' uses deprecated mjc:coef0. "
-                    "Please migrate to newton:mimicCoef0.",
-                    prim.GetPath().GetText());
-      }
+      // USD revolute offsets are degrees. MuJoCo equality coefficients use
+      // radians regardless of compiler.angle; legacy MJC values already do.
+      eq->data[0] =
+          prim.IsA<pxr::UsdPhysicsRevoluteJoint>() ? val * mjPI / 180.0 : val;
     }
-    if (newton_coef1 && newton_coef1.HasAuthoredValue()) {
+    if (mjc_coef1 && mjc_coef1.HasAuthoredValue()) {
+      mjc_coef1.Get(&eq->data[1]);
+      mju_warning(
+          "Prim '%s' uses deprecated mjc:coef1. "
+          "Please migrate to newton:mimicCoef1.",
+          prim.GetPath().GetText());
+    } else if (newton_coef1 && newton_coef1.HasAuthoredValue()) {
       float val;
       newton_coef1.Get(&val);
       eq->data[1] = val;
-    } else {
-      eq_joint_api.GetCoef1Attr().Get(&eq->data[1]);
-      if (eq_joint_api.GetCoef1Attr().HasAuthoredValue()) {
-        mju_warning("Prim '%s' uses deprecated mjc:coef1. "
-                    "Please migrate to newton:mimicCoef1.",
-                    prim.GetPath().GetText());
-      }
     }
     eq_joint_api.GetCoef2Attr().Get(&eq->data[2]);
     eq_joint_api.GetCoef3Attr().Get(&eq->data[3]);
@@ -2101,7 +2321,8 @@ void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     }
   } else if (prim.IsA<pxr::UsdPhysicsFixedJoint>() ||
              prim.IsA<pxr::UsdPhysicsSphericalJoint>()) {
-    // Handle fixed joints as weld constraints, spherical joints as connect constraints
+    // Handle fixed joints as weld constraints, spherical joints as connect
+    // constraints
     pxr::UsdPhysicsJoint joint(prim);
     // A fixed joint means the bodies are welded.
     pxr::UsdRelationship body0_rel = joint.GetBody0Rel();
@@ -2124,8 +2345,10 @@ void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     }
 
     // Map default prim to world body (empty path means world in MuJoCo).
-    bool body0_is_world = body0_path.IsEmpty() || body0_path == default_prim_path;
-    bool body1_is_world = body1_path.IsEmpty() || body1_path == default_prim_path;
+    bool body0_is_world =
+        body0_path.IsEmpty() || body0_path == default_prim_path;
+    bool body1_is_world =
+        body1_path.IsEmpty() || body1_path == default_prim_path;
 
     auto body0_prim = stage->GetPrimAtPath(body0_path);
     auto body1_prim = stage->GetPrimAtPath(body1_path);
@@ -2157,9 +2380,14 @@ void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
       mjs_setString(eq->name2, body1_path.GetAsString().c_str());
       eq->objtype = mjOBJ_SITE;
     } else {
-      // For body welds, use "world" for the world body, otherwise use the USD path.
-      mjs_setString(eq->name1, body0_is_world ? "world" : body0_path.GetAsString().c_str());
-      mjs_setString(eq->name2, body1_is_world ? "world" : body1_path.GetAsString().c_str());
+      // For body welds, use "world" for the world body, otherwise use the USD
+      // path.
+      mjs_setString(eq->name1, body0_is_world
+                                   ? "world"
+                                   : body0_path.GetAsString().c_str());
+      mjs_setString(eq->name2, body1_is_world
+                                   ? "world"
+                                   : body1_path.GetAsString().c_str());
       eq->objtype = mjOBJ_BODY;
     }
 
@@ -2223,14 +2451,17 @@ void ParseConstraint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     auto relpose_quat = localRot0 * localRot1.GetConjugate();
     relpose_quat.Normalize();
 
-    if (prim.HasAPI<pxr::MjcPhysicsEqualityConnectAPI>()) {
+    if (prim.IsA<pxr::UsdPhysicsSphericalJoint>() ||
+        prim.HasAPI<pxr::MjcPhysicsEqualityConnectAPI>()) {
       eq->type = mjEQ_CONNECT;
       eq->data[0] = localPos0[0];
       eq->data[1] = localPos0[1];
       eq->data[2] = localPos0[2];
 
-      pxr::MjcPhysicsEqualityAPI equality_api(prim);
-      ParseMjcEqualityAPISolverParams(eq, equality_api, prim);
+      if (prim.HasAPI<pxr::MjcPhysicsEqualityConnectAPI>()) {
+        pxr::MjcPhysicsEqualityAPI equality_api(prim);
+        ParseMjcEqualityAPISolverParams(eq, equality_api, prim);
+      }
     } else {
       eq->data[0] = localPos1[0];
       eq->data[1] = localPos1[1];
@@ -2314,14 +2545,15 @@ void ParseUsdPhysicsJoint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
 
     float lower, upper;
     if (revolute.GetLowerLimitAttr().Get(&lower) &&
-        revolute.GetUpperLimitAttr().Get(&upper)) {
+        revolute.GetUpperLimitAttr().Get(&upper) &&
+        !(std::isinf(lower) && lower < 0 && std::isinf(upper) && upper > 0)) {
       mj_joint->limited = mjLIMITED_TRUE;
       if (spec->compiler.degree) {
         mj_joint->range[0] = lower;
         mj_joint->range[1] = upper;
       } else {
-        mj_joint->range[0] = lower * std::numbers::pi / 180.0;
-        mj_joint->range[1] = upper * std::numbers::pi / 180.0;
+        mj_joint->range[0] = lower * mjPI / 180.0;
+        mj_joint->range[1] = upper * mjPI / 180.0;
       }
     }
   } else if (prim.IsA<pxr::UsdPhysicsPrismaticJoint>()) {
@@ -2343,7 +2575,8 @@ void ParseUsdPhysicsJoint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     }
     float lower, upper;
     if (prismatic.GetLowerLimitAttr().Get(&lower) &&
-        prismatic.GetUpperLimitAttr().Get(&upper)) {
+        prismatic.GetUpperLimitAttr().Get(&upper) &&
+        !(std::isinf(lower) && lower < 0 && std::isinf(upper) && upper > 0)) {
       mj_joint->limited = mjLIMITED_TRUE;
       mj_joint->range[0] = lower;
       mj_joint->range[1] = upper;
@@ -2369,30 +2602,32 @@ void ParseUsdPhysicsJoint(mjSpec* spec, const pxr::UsdPrim& prim, mjsBody* body,
     SetDoubleArrFromGfVec3d(mj_joint->axis, rotated_axis);
   }
 
-  if (prim.HasAPI<pxr::MjcPhysicsJointAPI>()) {
+  if (prim.HasAPI<pxr::MjcPhysicsJointAPI>() ||
+      prim.HasAPI(NewtonTokens->NewtonJointAPI)) {
     ParseMjcPhysicsJointAPI(mj_joint, pxr::MjcPhysicsJointAPI(prim));
   }
 }
 
-void ParseMjcPhysicsSite(mjSpec* spec, const pxr::MjcPhysicsSiteAPI& site_api,
-                         const pxr::UsdPrim& parent_prim, mjsBody* parent,
-                         pxr::UsdGeomXformCache& xform_cache) {
-  auto prim = site_api.GetPrim();
+void ParseSite(mjSpec* spec, const pxr::UsdPrim& prim,
+               const pxr::UsdPrim& parent_prim, mjsBody* parent,
+               pxr::UsdGeomXformCache& xform_cache) {
   mjsSite* site = mjs_addSite(parent, 0);
-  mjs_setName(site->element,
-              site_api.GetPrim().GetPath().GetAsString().c_str());
-  SetLocalPoseFromPrim(site_api.GetPrim(), parent_prim, site, xform_cache);
+  mjs_setName(site->element, prim.GetPath().GetAsString().c_str());
+  SetLocalPoseFromPrim(prim, parent_prim, site, xform_cache);
 
   SetUsdPrimPathUserValue(site->element, prim.GetPath());
 
-  auto group_attr = site_api.GetGroupAttr();
-  if (group_attr.HasAuthoredValue()) {
-    group_attr.Get(&site->group);
+  if (prim.HasAPI<pxr::MjcPhysicsSiteAPI>()) {
+    auto site_api = pxr::MjcPhysicsSiteAPI(prim);
+    auto group_attr = site_api.GetGroupAttr();
+    if (group_attr.HasAuthoredValue()) {
+      group_attr.Get(&site->group);
+    }
   }
 
   // Convert USD type to MuJoCo type.
   if (!MaybeParseGeomPrimitive(prim, site, xform_cache)) {
-    mju_error("Prim with SiteAPI has unsupported typej %s",
+    mju_error("Prim with SiteAPI has unsupported type %s",
               prim.GetTypeName().GetString().c_str());
     return;
   }
@@ -2408,9 +2643,8 @@ void ParseMjcPhysicsKeyframe(mjSpec* spec,
   auto mpos_attr = keyframe.GetMjcMposAttr();
   auto mquat_attr = keyframe.GetMjcMquatAttr();
 
-  auto setKeyframeData = [](mjsKey* key, const pxr::UsdAttribute& attr,
-                            std::vector<double>** key_data,
-                            double* time = nullptr) {
+  auto setKeyframeData = [](const pxr::UsdAttribute& attr,
+                            mjDoubleVec* key_data, double* time = nullptr) {
     if (attr.HasAuthoredValue()) {
       pxr::VtDoubleArray data;
       if (time == nullptr) {
@@ -2418,7 +2652,7 @@ void ParseMjcPhysicsKeyframe(mjSpec* spec,
       } else {
         attr.Get(&data, *time);
       }
-      *key_data = new std::vector<double>(data.begin(), data.end());
+      mjs_setDouble(key_data, data.cdata(), static_cast<int>(data.size()));
     }
   };
 
@@ -2434,12 +2668,12 @@ void ParseMjcPhysicsKeyframe(mjSpec* spec,
     SetUsdPrimPathUserValue(key->element, prim.GetPath());
 
     mjs_setName(key->element, prim.GetName().GetString().c_str());
-    setKeyframeData(key, qpos_attr, &key->qpos);
-    setKeyframeData(key, qvel_attr, &key->qvel);
-    setKeyframeData(key, act_attr, &key->act);
-    setKeyframeData(key, ctrl_attr, &key->ctrl);
-    setKeyframeData(key, mpos_attr, &key->mpos);
-    setKeyframeData(key, mquat_attr, &key->mquat);
+    setKeyframeData(qpos_attr, key->qpos);
+    setKeyframeData(qvel_attr, key->qvel);
+    setKeyframeData(act_attr, key->act);
+    setKeyframeData(ctrl_attr, key->ctrl);
+    setKeyframeData(mpos_attr, key->mpos);
+    setKeyframeData(mquat_attr, key->mquat);
   } else {
     // If time samples, we create a keyframe for each time sample.
     std::vector<double> times;
@@ -2454,23 +2688,40 @@ void ParseMjcPhysicsKeyframe(mjSpec* spec,
           prim.GetName().GetString() + "_" + std::to_string(keyframe_id++);
       mjs_setName(key->element, key_name.c_str());
       key->time = time;
-      setKeyframeData(key, qpos_attr, &key->qpos, &time);
-      setKeyframeData(key, qvel_attr, &key->qvel, &time);
-      setKeyframeData(key, act_attr, &key->act, &time);
-      setKeyframeData(key, ctrl_attr, &key->ctrl, &time);
-      setKeyframeData(key, mpos_attr, &key->mpos, &time);
-      setKeyframeData(key, mquat_attr, &key->mquat, &time);
+      setKeyframeData(qpos_attr, key->qpos, &time);
+      setKeyframeData(qvel_attr, key->qvel, &time);
+      setKeyframeData(act_attr, key->act, &time);
+      setKeyframeData(ctrl_attr, key->ctrl, &time);
+      setKeyframeData(mpos_attr, key->mpos, &time);
+      setKeyframeData(mquat_attr, key->mquat, &time);
     }
   }
 }
 
 void ParseUsdFilteredPairsAPI(mjSpec* spec, const pxr::UsdPrim& prim) {
   pxr::SdfPathVector filtered_bodies;
-  pxr::UsdPhysicsFilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets(&filtered_bodies);
+  pxr::UsdPhysicsFilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets(
+      &filtered_bodies);
   for (const auto& filtered_body : filtered_bodies) {
     mjsExclude* exclude = mjs_addExclude(spec);
     mjs_setString(exclude->bodyname1, prim.GetPath().GetAsString().c_str());
     mjs_setString(exclude->bodyname2, filtered_body.GetAsString().c_str());
+  }
+}
+
+void ParseNewtonArticulationRootAPI(mjSpec* spec, const pxr::UsdPrim& prim) {
+  auto add_mobility_attr =
+      prim.GetAttribute(NewtonTokens->newtonJointsAddMobility);
+  if (add_mobility_attr && add_mobility_attr.HasAuthoredValue()) {
+    bool add_mobility;
+    add_mobility_attr.Get(&add_mobility);
+    if (!add_mobility) {
+      mju_warning(
+          "Prim '%s' has newton:jointsAddMobility set to false, but MuJoCo "
+          "only supports reduced-coordinate formulations where joints add "
+          "mobility. Joints will be treated as adding mobility.",
+          prim.GetPath().GetText());
+    }
   }
 }
 
@@ -2487,12 +2738,11 @@ mjsBody* ParseUsdPhysicsRigidbody(
     ParseUsdPhysicsMassAPIForBody(body, pxr::UsdPhysicsMassAPI(prim));
   }
 
-  // The value is a pointer to a newly allocated SdfPath, which will be deleted
-  // when the mjsElement is deleted.
-  const pxr::SdfPath* usd_primpath = new pxr::SdfPath(prim.GetPath());
-  mjs_setUserValueWithCleanup(
-      body->element, kUsdPrimPathKey, usd_primpath,
-      [](const void* data) { delete static_cast<const pxr::SdfPath*>(data); });
+  if (prim.HasAPI(NewtonTokens->NewtonArticulationRootAPI)) {
+    ParseNewtonArticulationRootAPI(spec, prim);
+  }
+
+  SetUsdPrimPathUserValue(body->element, prim.GetPath());
 
   if (prim.HasAPI<pxr::UsdPhysicsFilteredPairsAPI>()) {
     ParseUsdFilteredPairsAPI(spec, prim);
@@ -2518,6 +2768,37 @@ bool IsObjectInPhysicsScene(const T& object,
 
 // Helper type to store all the prims that belong to a body.
 using BodyPrimMap = std::map<pxr::SdfPath, std::vector<pxr::SdfPath>>;
+
+bool HasAuthoredMassOrDensity(const pxr::UsdPrim& prim) {
+  if (!prim.HasAPI<pxr::UsdPhysicsMassAPI>()) {
+    return false;
+  }
+  pxr::UsdPhysicsMassAPI mass_api(prim);
+  return mass_api.GetMassAttr().HasAuthoredValue() ||
+         mass_api.GetDensityAttr().HasAuthoredValue();
+}
+
+bool BodySubtreeHasMass(mjsBody* body) {
+  if (body->explicitinertial || body->mass > 0) {
+    return true;
+  }
+  for (mjsElement* el = mjs_firstChild(body, mjOBJ_GEOM, 0); el != nullptr;
+       el = mjs_nextChild(body, el, 0)) {
+    mjsGeom* geom = mjs_asGeom(el);
+    if (geom->mass > 0 || geom->density > 0) {
+      return true;
+    }
+  }
+  for (mjsElement* el = mjs_firstChild(body, mjOBJ_BODY, 0); el != nullptr;
+       el = mjs_nextChild(body, el, 0)) {
+    mjsBody* child = mjs_asBody(el);
+    if (mjs_firstChild(child, mjOBJ_JOINT, 0) == nullptr &&
+        BodySubtreeHasMass(child)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // Recursively traverses the kinematic tree, creating bodies, joints, and geoms
 // in the mjSpec.
@@ -2562,10 +2843,14 @@ void PopulateSpecFromTree(pxr::UsdStageRefPtr stage, mjSpec* spec,
           ? stage->GetPseudoRoot()
           : stage->GetPrimAtPath(current_node->body_path);
 
+  std::vector<mjsGeom*> unauthored_visual_geoms;
   for (const auto& gprim_path : current_node->visual_gprims) {
     auto gprim = stage->GetPrimAtPath(gprim_path);
-    ParseUsdGeomGprim(spec, gprim, body_prim_for_xform, current_mj_body,
-                      caches);
+    mjsGeom* geom = ParseUsdGeomGprim(spec, gprim, body_prim_for_xform,
+                                      current_mj_body, caches);
+    if (!HasAuthoredMassOrDensity(gprim)) {
+      unauthored_visual_geoms.push_back(geom);
+    }
   }
 
   for (const auto& collider_path : current_node->colliders) {
@@ -2575,9 +2860,8 @@ void PopulateSpecFromTree(pxr::UsdStageRefPtr stage, mjSpec* spec,
   }
 
   for (const auto& site_path : current_node->sites) {
-    ParseMjcPhysicsSite(
-        spec, pxr::MjcPhysicsSiteAPI(stage->GetPrimAtPath(site_path)),
-        body_prim_for_xform, current_mj_body, caches.xform_cache);
+    ParseSite(spec, stage->GetPrimAtPath(site_path), body_prim_for_xform,
+              current_mj_body, caches.xform_cache);
   }
 
   // Recurse through children.
@@ -2585,12 +2869,34 @@ void PopulateSpecFromTree(pxr::UsdStageRefPtr stage, mjSpec* spec,
     PopulateSpecFromTree(stage, spec, current_mj_body, current_node,
                          child_node.get(), caches);
   }
+
+  if (!unauthored_visual_geoms.empty() &&
+      mjs_firstChild(current_mj_body, mjOBJ_JOINT, 0) != nullptr &&
+      !BodySubtreeHasMass(current_mj_body)) {
+    mju_warning(
+        "Body '%s' has only visual gprims and no colliders or explicit "
+        "inertia; falling back to default density on visual geoms.",
+        current_node->body_path.GetText());
+    mjsGeom default_geom;
+    mjs_defaultGeom(&default_geom);
+    for (mjsGeom* geom : unauthored_visual_geoms) {
+      geom->density = default_geom.density;
+    }
+  }
 }
 
 mjSpec* ParseStage(const pxr::UsdStageRefPtr stage) {
   mjSpec* spec = mj_makeSpec();
+  std::string model_name = GetStageModelName(stage);
+  if (!model_name.empty()) {
+    mjs_setString(spec->modelname, model_name.c_str());
+  }
 
   std::unique_ptr<Node> root = BuildKinematicTree(stage);
+  if (!root) {
+    mj_deleteSpec(spec);
+    return nullptr;
+  }
 
   // First parse the physics scene and other root elements such as keyframes
   // and actuators.
@@ -2634,15 +2940,27 @@ mjSpec* ParseStage(const pxr::UsdStageRefPtr stage) {
 
 namespace {
 // load 2D
-mjSpec* Decode(mjResource* resource, const mjVFS* vfs) {
+mjSpec* Decode(mjResource* resource, const mjVFS* vfs, char* error,
+               int error_sz) {
   auto stage = pxr::UsdStage::Open(resource->name);
+  if (!stage) {
+    if (error && error_sz > 0) {
+      snprintf(error, error_sz, "usd_decoder: could not open USD stage '%s'",
+               resource->name);
+    }
+    return nullptr;
+  }
   return ParseStage(stage);
 }
 
 int CanDecode(const mjResource* resource) {
   std::string_view name(resource->name);
-  return name.ends_with(".usd") || name.ends_with(".usda") ||
-         name.ends_with(".usdc") || name.ends_with(".usdz");
+  auto ends_with = [name](std::string_view suffix) {
+    return name.size() >= suffix.size() &&
+           name.substr(name.size() - suffix.size()) == suffix;
+  };
+  return ends_with(".usd") || ends_with(".usda") || ends_with(".usdc") ||
+         ends_with(".usdz");
 }
 }  // namespace
 

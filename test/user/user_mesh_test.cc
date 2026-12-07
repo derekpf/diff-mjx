@@ -18,6 +18,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
@@ -25,8 +28,8 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <absl/strings/str_format.h>
-#include <absl/strings/str_replace.h>
+#include "absl/strings/str_format.h"
+#include "absl/strings/str_replace.h"
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjtype.h>
 #include <mujoco/mujoco.h>
@@ -373,6 +376,79 @@ TEST_F(MjCMeshTest, LoadMSH) {
 
 using MjCMeshTest = MujocoTest;
 
+TEST_F(MjCMeshTest, LoadMSHMirroredScale) {
+  const std::string msh_path = GetTestDataFilePath("user/testdata/cube.msh");
+  std::string xml = absl::StrFormat(
+      R"(
+  <mujoco>
+    <asset>
+      <mesh name="unmirrored" file="%s" scale="1 1 1" inertia="exact"/>
+      <mesh name="mirrored" file="%s" scale="-1 1 1" inertia="exact"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="unmirrored"/>
+      <geom type="mesh" mesh="mirrored"/>
+    </worldbody>
+  </mujoco>
+  )",
+      msh_path, msh_path);
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_EQ(model->nmesh, 2);
+  ASSERT_GT(model->mesh_facenum[0], 0);
+  ASSERT_EQ(model->mesh_facenum[0], model->mesh_facenum[1]);
+  ASSERT_GT(model->mesh_texcoordnum[1], 0);
+
+  int fadr0 = model->mesh_faceadr[0];
+  int fadr1 = model->mesh_faceadr[1];
+  for (int f = 0; f < model->mesh_facenum[1]; ++f) {
+    // mirrored face winding is flipped once relative to unmirrored
+    EXPECT_EQ(model->mesh_face[3 * (fadr1 + f) + 0],
+              model->mesh_face[3 * (fadr0 + f) + 0]);
+    EXPECT_EQ(model->mesh_face[3 * (fadr1 + f) + 1],
+              model->mesh_face[3 * (fadr0 + f) + 2]);
+    EXPECT_EQ(model->mesh_face[3 * (fadr1 + f) + 2],
+              model->mesh_face[3 * (fadr0 + f) + 1]);
+    // mesh_facetexcoord keeps the same winding as mesh_face
+    for (int k = 0; k < 3; ++k) {
+      EXPECT_EQ(model->mesh_facetexcoord[3 * (fadr1 + f) + k],
+                model->mesh_face[3 * (fadr1 + f) + k]);
+    }
+  }
+}
+
+TEST_F(MjCMeshTest, LoadMSHWithUserNormals) {
+  const std::string msh_path = GetTestDataFilePath("user/testdata/cube.msh");
+  std::unique_ptr<mjSpec, void (*)(mjSpec*)> spec(mj_makeSpec(), mj_deleteSpec);
+  mjsMesh* mesh = mjs_addMesh(spec.get(), nullptr);
+  mjs_setName(mesh->element, "cube");
+  *mesh->file = msh_path;
+  mesh->usernormal->assign(36 * 3, 0.0f);
+  for (int i = 0; i < 36; ++i) {
+    (*mesh->usernormal)[3 * i + 2] = 1.0f;
+  }
+  mjModel* model = mj_compile(spec.get(), nullptr);
+  std::unique_ptr<mjModel, void (*)(mjModel*)> model_ptr(model, mj_deleteModel);
+  ASSERT_THAT(model, NotNull()) << mjs_getError(spec.get());
+  EXPECT_EQ(model->nmeshvert, 36);
+}
+
+TEST_F(MjCMeshTest, RepeatedFaceNormalSpecification) {
+  const std::string obj_path =
+      GetTestDataFilePath("user/testdata/cube_complete.obj");
+  std::unique_ptr<mjSpec, void (*)(mjSpec*)> spec(mj_makeSpec(), mj_deleteSpec);
+  mjsMesh* mesh = mjs_addMesh(spec.get(), nullptr);
+  mjs_setName(mesh->element, "cube");
+  *mesh->file = obj_path;
+  mesh->userfacenormal->assign(36, 0);
+  mjModel* model = mj_compile(spec.get(), nullptr);
+  std::unique_ptr<mjModel, void (*)(mjModel*)> model_ptr(model, mj_deleteModel);
+  EXPECT_THAT(model, IsNull());
+  EXPECT_THAT(mjs_getError(spec.get()),
+              HasSubstr("repeated facenormal specification"));
+}
+
 TEST_F(MjCMeshTest, LoadCube) {
   const std::string xml_path = GetTestDataFilePath(kCubePath);
   mjModel* model = mj_loadXML(xml_path.c_str(), 0, nullptr, 0);
@@ -389,6 +465,32 @@ TEST_F(MjCMeshTest, LoadTorus) {
   ASSERT_GT(model->ngeom, 0);
   ASSERT_GT(model->nmeshvert, 0);
   mj_deleteModel(model);
+}
+
+TEST_F(MjCMeshTest, SavedContentTypeIndependentOfCache) {
+  const std::string xml_path = GetTestDataFilePath(kTorusPath);
+  std::array<char, 1024> error;
+
+  // the second compilation loads the mesh from the asset cache
+  std::array<std::string, 2> saved;
+  for (std::string& xml : saved) {
+    mjSpec* spec =
+        mj_parseXML(xml_path.c_str(), nullptr, error.data(), error.size());
+    ASSERT_THAT(spec, NotNull()) << error.data();
+    mjModel* model = mj_compile(spec, nullptr);
+    ASSERT_THAT(model, NotNull()) << mjs_getError(spec);
+    std::array<char, 8192> str;
+    ASSERT_EQ(mj_saveXMLString(spec, str.data(), str.size(), error.data(),
+                               error.size()),
+              0)
+        << error.data();
+    xml = str.data();
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+  }
+
+  EXPECT_THAT(saved[0], HasSubstr("content_type=\"model/obj\""));
+  EXPECT_EQ(saved[0], saved[1]);
 }
 
 TEST_F(MjCMeshTest, LoadTorusQuads) {
@@ -424,11 +526,66 @@ TEST_F(MjCMeshTest, SaveMeshOnce) {
   const std::string xml_path = GetTestDataFilePath(kCubePath);
   std::array<char, 1024> error;
   mjModel* model = mj_loadXML(xml_path.c_str(), 0, error.data(), error.size());
-  // Confirm the mesh file is loaded and stored in paths
-  EXPECT_EQ(std::string(&model->paths[model->mesh_pathadr[0]]), "cube.obj");
+  // Confirm the mesh file is loaded and its resolved path stored in paths
+  EXPECT_EQ(std::filesystem::path(&model->paths[model->mesh_pathadr[0]])
+                .lexically_normal(),
+            std::filesystem::path(GetTestDataFilePath("user/testdata/cube.obj"))
+                .lexically_normal());
   std::string saved_xml = SaveAndReadXml(model);
   EXPECT_THAT(saved_xml, Not(testing::HasSubstr("vertex")));
   mj_deleteModel(model);
+}
+
+// ------------------------------ strippath ----------------------------------
+
+static constexpr char kProvidedObj[] = R"(v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1 2 3
+f 1 4 2
+f 1 3 4
+f 2 4 3
+)";
+
+int open_provided(mjResource* resource) {
+  return std::strcmp(resource->name, "meshtest://dir/subdir/tetra.obj") == 0;
+}
+
+int read_provided(mjResource* resource, const void** buffer) {
+  *buffer = kProvidedObj;
+  return std::strlen(kProvidedObj);
+}
+
+void close_provided(mjResource* resource) {}
+
+TEST_F(MjCMeshTest, StrippathKeepsResourceProviderNames) {
+  mjpResourceProvider provider = {
+      .prefix = "meshtest",
+      .open = open_provided,
+      .read = read_provided,
+      .close = close_provided,
+  };
+  ASSERT_GT(mjp_registerProvider(&provider), 0);
+
+  // the provider only serves the full name, so the model compiles only if
+  // strippath left it alone
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <compiler strippath="true"/>
+    <asset>
+      <mesh name="tetra" file="meshtest://dir/subdir/tetra.obj"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="tetra"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->nmesh, 1);
+  EXPECT_EQ(model->nmeshvert, 4);
 }
 
 TEST_F(MjCMeshTest, TinyMeshLoads) {
@@ -445,6 +602,17 @@ TEST_F(MjCMeshTest, TinyMeshLoads) {
   char error[1024];
   MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
   ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_EQ(model->nmeshpoly, 4);
+
+  // Polygon areas are ~5e-9 m^2 (squared Newell norm ~1e-16 < mjEPS);
+  // normals must still be distinct rather than falling back to (1, 0, 0).
+  for (int i = 0; i < 4; ++i) {
+    for (int j = i + 1; j < 4; ++j) {
+      EXPECT_LT(mju_dot3(model->mesh_polynormal + 3 * i,
+                         model->mesh_polynormal + 3 * j),
+                1e-7);
+    }
+  }
 }
 
 // ------------- test max hull vert -------------------------------------------
@@ -583,10 +751,10 @@ void CheckTetrahedronWasRescaled(mjModel* model) {
   // with vertices (0, 0, 0), (1, 0, 0), (0, 2, 0), (0, 0, 3)
   // after mesh preprocessing is performed
   std::vector<mjtNum> vert = {
-      -0.51610732078552246, -0.57402724027633667, -0.5283237099647522,
-      0.42337465286254883,  -0.90627568960189819, -0.61189728975296021,
-      0.065528042614459991, 1.2306677103042603,   -1.1645441055297852,
-      0.027204651385545731, 0.24963514506816864,  2.3047652244567871};
+      -0.51610732078552246, -0.57402682304382324, -0.52832412719726562,
+      0.42337465286254883,  -0.90627527236938477, -0.61189794540405273,
+      0.065528050065040588, 1.2306685447692871,   -1.1645431518554688,
+      0.027204651385545731, 0.24963347613811493,  2.3047652244567871};
   mjtNum tolerance = std::numeric_limits<float>::epsilon();
   for (int i = 0; i < 12; ++i) {
     EXPECT_NEAR(model->mesh_vert[i], vert[i], tolerance);
@@ -795,6 +963,73 @@ TEST_F(MjCMeshTest, VolumeSmallAllowedShell) {
   EXPECT_LE(mju_abs(model->geom_size[2]), 1);
 }
 
+// Check the compiled stiffness against continuum strain energies on a unit
+// cube. Affine fields test the Lamé coefficients; quadratic fields also test
+// quadrature.
+TEST_F(MjCMeshTest, InterpolatedFlexStrainEnergy) {
+  for (bool membrane : {false, true}) {
+    for (bool quadratic : {false, true}) {
+      for (double poisson : {0.0, 0.25}) {
+        SCOPED_TRACE(absl::StrFormat("membrane=%d quadratic=%d poisson=%g",
+                                     membrane, quadratic, poisson));
+        std::string xml =
+            absl::StrFormat(R"(
+          <mujoco>
+            <worldbody>
+              <flexcomp name="f" type="grid" count="3 3 3" spacing=".5 .5 .5" dim="3" dof="%s">
+                <elasticity young="2" poisson="%g" thickness=".1" %s/>
+                <contact selfcollide="none"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>)",
+                            quadratic ? "quadratic" : "trilinear", poisson,
+                            membrane ? "elastic2d=\"stretch\"" : "");
+        char error[1024];
+        MjModelPtr model =
+            LoadModelFromString(xml.c_str(), error, sizeof(error));
+        ASSERT_THAT(model.get(), testing::NotNull()) << error;
+        int order = quadratic ? 2 : 1;
+        int nbasis = order + 1;
+        int nnode = membrane ? nbasis * nbasis : nbasis * nbasis * nbasis;
+        int ndof = 3 * nnode;
+        double mu = 1 / (1 + poisson);
+        double lambda = membrane
+                            ? 2 * poisson / (1 - poisson * poisson)
+                            : 2 * poisson / ((1 + poisson) * (1 - 2 * poisson));
+        for (int field = 0; field < (quadratic ? 3 : 2); ++field) {
+          SCOPED_TRACE(absl::StrFormat("field=%d", field));
+          // u_x=x, u_y=x, or u_x=x^2/2. For membranes use each face's in-plane
+          // axes.
+          for (int face = 0; face < (membrane ? 6 : 1); ++face) {
+            int axis0 = membrane ? (face / 2 + 1) % 3 : 0;
+            int axis1 = membrane ? (face / 2 + 2) % 3 : 1;
+            std::vector<double> u(ndof, 0);
+            for (int i = 0; i < nnode; ++i) {
+              int ix = i / (membrane ? nbasis : nbasis * nbasis);
+              double x = static_cast<double>(ix) / order - 0.5;
+              u[3 * i + (field == 1 ? axis1 : axis0)] =
+                  field == 2 ? x * x / 2 : x;
+            }
+            const mjtNum* stiffness = model->flex_stiffness +
+                                      model->flex_stiffnessadr[0] +
+                                      face * ndof * ndof;
+            double energy = 0;
+            for (int i = 0; i < ndof; ++i) {
+              for (int j = 0; j < ndof; ++j) {
+                energy -= 0.5 * u[i] * stiffness[i * ndof + j] * u[j];
+              }
+            }
+            double expected = 0.5 * (field == 1 ? mu : lambda + 2 * mu);
+            if (field == 2) expected /= 12;  // integral of x^2 on [-1/2, 1/2]
+            if (membrane) expected *= 0.1;   // thickness
+            EXPECT_NEAR(energy, expected, MjTol(1e-12, 2e-6));
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(MjCMeshTest, Flex2DElasticityRequiresPositiveThickness) {
   static constexpr char xml[] = R"(
   <mujoco>
@@ -975,6 +1210,22 @@ TEST_F(MjCMeshTest, ExactConvexInertia) {
   mj_deleteModel(model);
 }
 
+TEST_F(MjCMeshTest, UnreferencedConvexInertiaMesh) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="orphan" inertia="convex"
+            vertex="0 0 1   1 0 0   0 1 0   -1 0 0   0 -1 0"
+            face="0 1 2   0 2 3   0 3 4   0 4 1   1 4 3   1 3 2"/>
+    </asset>
+    <worldbody/>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  EXPECT_THAT(model.get(), NotNull()) << error.data();
+}
+
 TEST_F(MjCMeshTest, ExactShellInertia) {
   const std::string xml_path = GetTestDataFilePath(kShellInertiaPath);
   std::array<char, 1024> error;
@@ -1120,6 +1371,183 @@ TEST_F(MjCMeshTest, MeshScale) {
   EXPECT_THAT(AsVector(model->mesh_scale + 3, 3), ElementsAre(0.9, 1, -1));
 }
 
+TEST_F(MjCMeshTest, UserNormalsAnisotropicScale) {
+  // normals are covectors: under mesh scale s they must transform by 1/s.
+  // cube with per-vertex normals along the vertex directions, anisotropic
+  // scale; expected compiled normals follow (+-1/sx, +-1/sy, +-1/sz)
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" scale=".2 .1 .1"
+        vertex="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1  -1 -1 1  1 -1 1  1 1 1  -1 1 1"
+        normal="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1  -1 -1 1  1 -1 1  1 1 1  -1 1 1"
+        face="0 2 1  0 3 2  4 5 6  4 6 7  0 1 5  0 5 4  1 2 6  1 6 5
+              2 3 7  2 7 6  3 0 4  3 4 7"/>
+    </asset>
+    <worldbody>
+      <body>
+        <freejoint/>
+        <geom type="mesh" mesh="cube"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  const mjModel* m = model.get();
+  int mid = 0;
+  const mjtNum* mq = m->mesh_quat + 4 * mid;
+  const mjtNum* mp = m->mesh_pos + 3 * mid;
+  double scale[3] = {.2, .1, .1};
+  int va = m->mesh_vertadr[mid];
+  int na = m->mesh_normaladr[mid];
+  int fa = m->mesh_faceadr[mid];
+  for (int i = 0; i < 3 * m->mesh_facenum[mid]; i++) {
+    int vid = m->mesh_face[3 * fa + i];
+    int nid = m->mesh_facenormal[3 * fa + i];
+
+    // rotate vertex and normal back to the authored frame
+    mjtNum vm[3] = {m->mesh_vert[3 * (va + vid) + 0],
+                    m->mesh_vert[3 * (va + vid) + 1],
+                    m->mesh_vert[3 * (va + vid) + 2]};
+    mjtNum nm[3] = {m->mesh_normal[3 * (na + nid) + 0],
+                    m->mesh_normal[3 * (na + nid) + 1],
+                    m->mesh_normal[3 * (na + nid) + 2]};
+    mjtNum v[3], n[3];
+    mju_rotVecQuat(v, vm, mq);
+    mju_addTo3(v, mp);
+    mju_rotVecQuat(n, nm, mq);
+
+    // expected: sign pattern of the vertex, divided by scale, normalized
+    mjtNum expected[3];
+    for (int k = 0; k < 3; k++) {
+      expected[k] = (v[k] > 0 ? 1.0 : -1.0) / scale[k];
+    }
+    mju_normalize3(expected);
+    EXPECT_GT(mju_dot3(n, expected), 0.999);
+  }
+}
+
+TEST_F(MjCMeshTest, NegativeScaleConvexPolygons) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="normal"
+            vertex="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1
+                    -1 -1 1  1 -1 1  1 1 1  -1 1 1"/>
+      <mesh name="mirrored" scale="1 -1 1" inertia="convex"
+            vertex="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1
+                    -1 -1 1  1 -1 1  1 1 1  -1 1 1"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="normal"/>
+      <geom type="mesh" mesh="mirrored"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model, NotNull()) << error.data();
+
+  auto check_normals = [&](const char* name) {
+    int mesh_id = mj_name2id(model.get(), mjOBJ_MESH, name);
+    int start = model->mesh_vertadr[mesh_id];
+    int poly_start = model->mesh_polyadr[mesh_id];
+    int poly_num = model->mesh_polynum[mesh_id];
+    ASSERT_EQ(poly_num, 6);
+
+    for (int p = 0; p < poly_num; p++) {
+      int a = model->mesh_polyvertadr[poly_start + p];
+      int num_polyvert = model->mesh_polyvertnum[poly_start + p];
+      mjtNum outward[3] = {0, 0, 0};
+
+      for (int i = 0; i < num_polyvert; i++) {
+        int v_id = start + model->mesh_polyvert[a + i];
+        outward[0] += model->mesh_vert[3 * v_id + 0];
+        outward[1] += model->mesh_vert[3 * v_id + 1];
+        outward[2] += model->mesh_vert[3 * v_id + 2];
+      }
+
+      int normal_idx = 3 * (poly_start + p);
+      mjtNum dot = outward[0] * model->mesh_polynormal[normal_idx + 0] +
+                   outward[1] * model->mesh_polynormal[normal_idx + 1] +
+                   outward[2] * model->mesh_polynormal[normal_idx + 2];
+      EXPECT_GT(dot, 0.0) << "Normal is inward for mesh " << name;
+    }
+  };
+
+  check_normals("normal");
+  check_normals("mirrored");
+}
+
+TEST_F(MjCMeshTest, PolygonNormalCollinearOutline) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="plate"
+            vertex="-0.4 -0.4 -0.01   0.4 -0.4 -0.01
+                     0.4  0.4 -0.01  -0.4  0.4 -0.01
+                    -0.4 -0.4  0.01   0.4 -0.4  0.01
+                     0.4  0.4  0.01   0.0  0.4  0.0101
+                    -0.4  0.4  0.01"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="plate"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model, NotNull()) << error.data();
+  ASSERT_EQ(model->nmeshpoly, 6);
+
+  // Rotate polygon normals from mesh inertial frame back to user frame.
+  // Specifically check the top (+z) polygon, which has 3 nearly collinear
+  // outline vertices at y = 0.4: (0.4, 0.4, 0.01), (0, 0.4, 0.0101), (-0.4,
+  // 0.4, 0.01).
+  mjtNum max_z = -1;
+  for (int p = 0; p < model->nmeshpoly; ++p) {
+    mjtNum n_user[3];
+    mju_rotVecQuat(n_user, model->mesh_polynormal + 3 * p, model->mesh_quat);
+    max_z = mju_max(max_z, n_user[2]);
+  }
+  EXPECT_NEAR(max_z, 1.0, MjTol(1e-4, 1e-4));
+}
+
+TEST_F(MjCMeshTest, PolygonNormalTriangularOutlineOfSeveralFaces) {
+  // A triangular prism whose top vertex (0.5, 0.3, 0.10001) is slightly
+  // raised: the top polygon is a triangle merged from three faces.
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="prism"
+            vertex="0 0 0.1   1 0 0.1   0.5 0.9 0.1   0.5 0.3 0.10001
+                    0 0 0     1 0 0     0.5 0.9 0"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="prism"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model, NotNull()) << error.data();
+  ASSERT_EQ(model->nmeshpoly, 5);
+
+  // Rotate polygon normals from mesh inertial frame back to user frame; the
+  // top (+z) and bottom (-z) polygons must both point outward.
+  mjtNum max_z = -1, min_z = 1;
+  for (int p = 0; p < model->nmeshpoly; ++p) {
+    mjtNum n_user[3];
+    mju_rotVecQuat(n_user, model->mesh_polynormal + 3 * p, model->mesh_quat);
+    max_z = mju_max(max_z, n_user[2]);
+    min_z = mju_min(min_z, n_user[2]);
+  }
+  EXPECT_NEAR(max_z, 1.0, MjTol(1e-4, 1e-4));
+  EXPECT_NEAR(min_z, -1.0, MjTol(1e-4, 1e-4));
+}
+
 TEST_F(MjCMeshTest, NegativeScaleUserMeshCompiles) {
   static constexpr char xml[] = R"(
   <mujoco>
@@ -1127,9 +1555,13 @@ TEST_F(MjCMeshTest, NegativeScaleUserMeshCompiles) {
       <mesh name="example_mesh" scale="-1 1 1" inertia="exact"
         vertex="0 0 0  1 0 0  0 1 0  0 0 1"
         face="0 2 1  0 3 2  1 3 0  1 2 3" />
+      <mesh name="convex_mesh" scale="-1 1 1" inertia="convex"
+        vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+        face="0 2 1  0 3 2  1 3 0  1 2 3" />
     </asset>
     <worldbody>
       <geom type="mesh" mesh="example_mesh"/>
+      <geom type="mesh" mesh="convex_mesh"/>
     </worldbody>
   </mujoco>
   )";
@@ -1260,6 +1692,132 @@ TEST_F(MjCMeshTest, MissingTexCoord) {
   EXPECT_THAT(error.data(), HasSubstr("texcoord must be 2*nv"));
 }
 
+TEST_F(MjCMeshTest, XmlFaceTexCoord) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="mesh"
+            vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+            face="0 2 1  0 1 3  2 0 3  1 2 3"
+            texcoord="0 0  0.1 0.1  0.2 0.2  0.3 0.3  0.4 0.4  0.5 0.5"
+            facetexcoord="5 4 3  2 1 0  0 1 2  3 4 5"/>
+    </asset>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->mesh_texcoordnum[0], 6);
+  EXPECT_THAT(AsVector(model->mesh_facetexcoord, 12),
+              ElementsAre(5, 4, 3, 2, 1, 0, 0, 1, 2, 3, 4, 5));
+}
+
+TEST_F(MjCMeshTest, XmlFaceTexCoordValidation) {
+  std::array<char, 1024> error;
+
+  // wrong size
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              texcoord="0 0  1 0  0 1"
+              facetexcoord="0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(), HasSubstr("face texcoord data"));
+  }
+
+  // out-of-range index
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              texcoord="0 0  1 0  0 1"
+              facetexcoord="0 1 3  0 1 2  0 1 2  0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(), HasSubstr("texcoord index 3 does not exist"));
+  }
+
+  // facetexcoord without texcoord
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              facetexcoord="0 1 2  0 1 2  0 1 2  0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("facetexcoord specified without texcoord"));
+  }
+}
+
+TEST_F(MjCMeshTest, ObjIncompleteFaceTexCoord) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="mesh" file="mesh.obj"/>
+    </asset>
+  </mujoco>
+  )";
+  static constexpr char obj[] =
+      "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n"
+      "vt 0 0\n"
+      "f 1 3/1 2/1\nf 1/1 2/1 4/1\nf 3/1 1/1 4/1\nf 2/1 3/1 4/1\n";
+  mjVFS vfs;
+  mj_defaultVFS(&vfs);
+  mj_addBufferVFS(&vfs, "mesh.obj", obj, sizeof(obj) - 1);
+  std::array<char, 1024> error;
+  mock_warning_handler.ExpectWarnings("missing face texture coordinate");
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size(), &vfs);
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->mesh_texcoordadr[0], -1);
+  EXPECT_EQ(model->nmeshtexcoord, 0);
+  mj_deleteVFS(&vfs);
+}
+
+TEST_F(MjCMeshTest, ObjOutOfRangeFaceTexCoord) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="mesh" file="mesh.obj"/>
+    </asset>
+  </mujoco>
+  )";
+  static constexpr char obj[] =
+      "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\n"
+      "vt \n"
+      "f 1/1 3/3 2/2\nf 1/1 2/2 4/4\nf 3/3 1/1 4/4\nf 2/2 3/3 4/4\n";
+  mjVFS vfs;
+  mj_defaultVFS(&vfs);
+  mj_addBufferVFS(&vfs, "mesh.obj", obj, sizeof(obj) - 1);
+  std::array<char, 1024> error;
+  mock_warning_handler.ExpectWarnings("invalid or missing face texture");
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size(), &vfs);
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->mesh_texcoordadr[0], -1);
+  EXPECT_EQ(model->nmeshtexcoord, 0);
+  mj_deleteVFS(&vfs);
+}
+
 // ----------------------------- qhull ----------------------------------------
 
 TEST_F(MjCMeshTest, NaNConvexHullDisallowed) {
@@ -1296,6 +1854,79 @@ TEST_F(MjCMeshTest, InvalidIndexInFace) {
   MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
   ASSERT_THAT(model.get(), IsNull());
   EXPECT_THAT(error, HasSubstr("in face 0, vertex index 6 does not exist"));
+}
+
+TEST_F(MjCMeshTest, CacheRespectsSmoothNormal) {
+  constexpr char xml[] = R"(
+    <mujoco>
+      <asset><mesh name="cube" file="%s" smoothnormal="%s"/></asset>
+      <worldbody><geom type="mesh" mesh="cube"/></worldbody>
+    </mujoco>)";
+  std::string path = GetTestDataFilePath("user/testdata/cube.stl");
+  MjModelPtr hard = LoadModelFromString(absl::StrFormat(xml, path, "false"));
+  MjModelPtr smooth = LoadModelFromString(absl::StrFormat(xml, path, "true"));
+  ASSERT_THAT(hard.get(), NotNull());
+  ASSERT_THAT(smooth.get(), NotNull());
+  EXPECT_GT(mj_getCacheSize(mj_getCache()), 0);
+  EXPECT_NE(AsVector(hard->mesh_normal, 3 * hard->nmeshnormal),
+            AsVector(smooth->mesh_normal, 3 * smooth->nmeshnormal));
+}
+
+TEST_F(MjCMeshTest, CacheRespectsRefPoseAndOctreeMaxDepth) {
+  constexpr char xml_pose[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" file="%s" refpos="%s" refquat="%s"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="cube"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::string path = GetTestDataFilePath("user/testdata/cube.stl");
+  MjModelPtr base =
+      LoadModelFromString(absl::StrFormat(xml_pose, path, "0 0 0", "1 0 0 0"));
+  MjModelPtr shifted =
+      LoadModelFromString(absl::StrFormat(xml_pose, path, "1 2 3", "1 0 0 0"));
+  MjModelPtr rotated = LoadModelFromString(
+      absl::StrFormat(xml_pose, path, "0 0 0", "0.92387953 0 0 0.38268343"));
+  ASSERT_THAT(base.get(), NotNull());
+  ASSERT_THAT(shifted.get(), NotNull());
+  ASSERT_THAT(rotated.get(), NotNull());
+  EXPECT_GT(mj_getCacheSize(mj_getCache()), 0);
+  EXPECT_NE(AsVector(base->mesh_pos, 3), AsVector(shifted->mesh_pos, 3));
+  EXPECT_NE(AsVector(base->mesh_vert, 3 * base->nmeshvert),
+            AsVector(rotated->mesh_vert, 3 * rotated->nmeshvert));
+
+  constexpr char xml_sdf[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" file="%s" maxhullvert="16"/>
+    </asset>
+    <worldbody>
+      <geom type="sdf" mesh="cube"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  std::string sdf_str = absl::StrFormat(xml_sdf, path);
+  mjSpec* s1 =
+      mj_parseXMLString(sdf_str.c_str(), 0, error.data(), error.size());
+  mjSpec* s2 =
+      mj_parseXMLString(sdf_str.c_str(), 0, error.data(), error.size());
+  ASSERT_THAT(s1, NotNull()) << error.data();
+  ASSERT_THAT(s2, NotNull()) << error.data();
+  mjs_asMesh(mjs_findElement(s1, mjOBJ_MESH, "cube"))->octree_maxdepth = 4;
+  mjs_asMesh(mjs_findElement(s2, mjOBJ_MESH, "cube"))->octree_maxdepth = 2;
+  mjModel* m1 = mj_compile(s1, nullptr);
+  mjModel* m2 = mj_compile(s2, nullptr);
+  ASSERT_THAT(m1, NotNull()) << mjs_getError(s1);
+  ASSERT_THAT(m2, NotNull()) << mjs_getError(s2);
+  EXPECT_GT(m1->noct, m2->noct);
+  mj_deleteModel(m2);
+  mj_deleteModel(m1);
+  mj_deleteSpec(s2);
+  mj_deleteSpec(s1);
 }
 
 TEST_F(MjCMeshTest, QhullCache) {
@@ -1408,6 +2039,153 @@ TEST_F(MjCMeshTest, LoadSkin) {
   EXPECT_THAT(m2, NotNull());
   mj_deleteModel(m2);
   mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, LoadSKNMalformed) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <skin name="skin" file="test.skn"/>
+    </asset>
+    <worldbody>
+      <body name="body">
+        <geom type="box" size="1 1 1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  // Test 1: Integer overflow in ntexcoord (b/511889379)
+  {
+    uint32_t evil_skn[7] = {1, 0x20000000, 0, 0, 0, 0, 0};
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "test.skn", evil_skn, sizeof(evil_skn));
+
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml, error.data(), error.size(), &vfs);
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("too large sizes in SKN file 'test.skn'"));
+    mj_deleteVFS(&vfs);
+  }
+
+  // Test 2: Integer overflow in nvert
+  {
+    uint32_t evil_skn[4] = {0x20000000, 0, 0, 0};
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "test.skn", evil_skn, sizeof(evil_skn));
+
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml, error.data(), error.size(), &vfs);
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("too large sizes in SKN file 'test.skn'"));
+    mj_deleteVFS(&vfs);
+  }
+
+  // Test 3: Insufficient data in buffer
+  {
+    uint32_t evil_skn[7] = {10, 0, 0, 0, 0, 0, 0};
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "test.skn", evil_skn, sizeof(evil_skn));
+
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml, error.data(), error.size(), &vfs);
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("insufficient data in SKN file 'test.skn'"));
+    mj_deleteVFS(&vfs);
+  }
+
+  // Test 4: Negative size in header
+  {
+    int evil_skn[4] = {-1, 0, 0, 0};
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "test.skn", evil_skn, sizeof(evil_skn));
+
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml, error.data(), error.size(), &vfs);
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("negative size in header of SKN file 'test.skn'"));
+    mj_deleteVFS(&vfs);
+  }
+
+  // Test 5: Integer overflow in bone vertex count (vcount)
+  {
+    // Header: nvert=0, ntexcoord=0, nface=0, nbone=1 (16 bytes)
+    // Bone: name[40] (40B), bindpos[3] (12B), bindquat[4] (16B),
+    // vcount=0x40000000 (4B) Total size = 16 + 72 = 88 bytes
+    std::vector<uint8_t> evil_skn(88, 0);
+    uint32_t header[4] = {0, 0, 0, 1};
+    std::memcpy(evil_skn.data(), header, sizeof(header));
+    uint32_t vcount = 0x40000000;
+    std::memcpy(evil_skn.data() + 16 + 40 + 12 + 16, &vcount, sizeof(vcount));
+
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mj_addBufferVFS(&vfs, "test.skn", evil_skn.data(), evil_skn.size());
+
+    std::array<char, 1024> error;
+    MjModelPtr model =
+        LoadModelFromString(xml, error.data(), error.size(), &vfs);
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(
+        error.data(),
+        HasSubstr("insufficient vertex data in SKN file 'test.skn', bone 0"));
+    mj_deleteVFS(&vfs);
+  }
+}
+
+TEST_F(MjCMeshTest, SkinFaceIndexOutOfRange) {
+  static constexpr char xml_high[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="body">
+        <geom type="box" size="1 1 1"/>
+      </body>
+    </worldbody>
+    <deformable>
+      <skin name="skin" vertex="0 0 0 1 0 0 0 1 0" face="0 1 99">
+        <bone body="body" bindpos="0 0 0" bindquat="1 0 0 0"
+              vertid="0 1 2" vertweight="1 1 1"/>
+      </skin>
+    </deformable>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model_high =
+      LoadModelFromString(xml_high, error.data(), error.size());
+  EXPECT_THAT(model_high.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("face vertex index"));
+
+  static constexpr char xml_neg[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="body">
+        <geom type="box" size="1 1 1"/>
+      </body>
+    </worldbody>
+    <deformable>
+      <skin name="skin" vertex="0 0 0 1 0 0 0 1 0" face="0 -1 2">
+        <bone body="body" bindpos="0 0 0" bindquat="1 0 0 0"
+              vertid="0 1 2" vertweight="1 1 1"/>
+      </skin>
+    </deformable>
+  </mujoco>
+  )";
+  MjModelPtr model_neg =
+      LoadModelFromString(xml_neg, error.data(), error.size());
+  EXPECT_THAT(model_neg.get(), IsNull());
+  EXPECT_THAT(error.data(), HasSubstr("face vertex index"));
 }
 
 // ------------- test octree ---------------------------------------------------
@@ -1791,6 +2569,343 @@ TEST_F(MjCMeshTest, MeshMaterial) {
   ASSERT_THAT(model.get(), NotNull()) << error.data();
   EXPECT_EQ(model->geom_matid[0], 1);
   EXPECT_EQ(model->geom_matid[1], 0);
+}
+
+// generate a procedural mesh in a new spec using the public API
+static mjsMesh* MakeBuiltinMesh(mjSpec* spec, mjtMeshBuiltin builtin,
+                                std::vector<double> params) {
+  mjsMesh* mesh = mjs_addMesh(spec, nullptr);
+  if (mjs_makeMesh(mesh, builtin, params.data(), params.size())) {
+    return nullptr;
+  }
+  return mesh;
+}
+
+TEST_F(MjCMeshTest, MakeGrid2D) {
+  mjSpec* spec = mj_makeSpec();
+  mjsMesh* mesh =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_GRID, {3, 4, 1, 0.1, 0.2, 0, 2});
+  ASSERT_THAT(mesh, NotNull());
+  const std::vector<double>& node = *mesh->usernode;
+  const std::vector<int>& face = *mesh->userface;
+  ASSERT_EQ(node.size(), 3 * 4 * 3);
+  ASSERT_EQ(face.size(), 2 * 3 * 2 * 3);  // 2*3 quads * 2 tris * 3 verts
+  EXPECT_TRUE(mesh->usertet->empty());
+
+  // nodes are stored in double precision, ordered with x outermost
+  EXPECT_EQ(node[0], 0.1 * -1.0);
+  EXPECT_EQ(node[1], 0.2 * -1.5);
+  EXPECT_EQ(node[2], 0.0);
+  EXPECT_EQ(node[3 * 11 + 0], 0.1 * 1.0);
+  EXPECT_EQ(node[3 * 11 + 1], 0.2 * 1.5);
+
+  // first quad (ix=0, iy=0) has vertices {0, 4, 5, 1}
+  EXPECT_THAT(std::vector<int>(face.begin(), face.begin() + 6),
+              ElementsAre(0, 4, 5, 0, 5, 1));
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, MakeGrid3D) {
+  mjSpec* spec = mj_makeSpec();
+  mjsMesh* mesh =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_GRID, {2, 2, 2, 1, 1, 1, 3});
+  ASSERT_THAT(mesh, NotNull());
+  const std::vector<double>& node = *mesh->usernode;
+  const std::vector<int>& tet = *mesh->usertet;
+  ASSERT_EQ(node.size(), 8 * 3);
+  ASSERT_EQ(tet.size(), 6 * 4);  // 1 cube = 6 tets * 4 indices
+  EXPECT_TRUE(mesh->userface->empty());
+  EXPECT_THAT(std::vector<double>(node.begin(), node.begin() + 6),
+              ElementsAre(-0.5, -0.5, -0.5, -0.5, -0.5, 0.5));
+  EXPECT_THAT(std::vector<int>(tet.begin(), tet.begin() + 8),
+              ElementsAre(0, 2, 4, 3, 0, 4, 1, 3));
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, MakeDisc) {
+  mjSpec* spec = mj_makeSpec();
+  mjsMesh* mesh =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_DISC, {3, 3, 1, 1, 1, 0});
+  ASSERT_THAT(mesh, NotNull());
+  const std::vector<double>& node = *mesh->usernode;
+  const std::vector<int>& face = *mesh->userface;
+  ASSERT_EQ(node.size(), 9 * 3);
+  ASSERT_EQ(face.size(), 2 * 2 * 2 * 3);
+
+  // corner (-1, -1) is projected radially onto the unit circle
+  EXPECT_DOUBLE_EQ(node[0], -std::sqrt(0.5));
+  EXPECT_DOUBLE_EQ(node[1], -std::sqrt(0.5));
+  // edge midpoint (-1, 0) is unchanged
+  EXPECT_DOUBLE_EQ(node[3], -1.0);
+  EXPECT_DOUBLE_EQ(node[4], 0.0);
+  // center stays at the origin
+  EXPECT_DOUBLE_EQ(node[12], 0.0);
+  EXPECT_DOUBLE_EQ(node[13], 0.0);
+
+  // quad (0, 0) is not flipped, quad (0, 1) is flipped
+  EXPECT_THAT(std::vector<int>(face.begin(), face.begin() + 12),
+              ElementsAre(0, 3, 4, 0, 4, 1, 1, 4, 2, 4, 5, 2));
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, MakeBoxCylinderEllipsoid) {
+  mjSpec* spec = mj_makeSpec();
+  std::vector<double> params3d = {3, 3, 3, 0.5, 0.5, 0.5, 3};
+
+  mjsMesh* box2d =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_BOX, {3, 3, 3, 0.5, 0.5, 0.5, 2});
+  ASSERT_THAT(box2d, NotNull());
+  EXPECT_FALSE(box2d->userface->empty());
+  EXPECT_TRUE(box2d->usertet->empty());
+  // no center node for surfaces
+  EXPECT_THAT(std::vector<double>(box2d->usernode->begin(),
+                                  box2d->usernode->begin() + 3),
+              ElementsAre(-0.5, -0.5, -0.5));
+
+  mjsMesh* box3d = MakeBuiltinMesh(spec, mjMESH_BUILTIN_BOX, params3d);
+  ASSERT_THAT(box3d, NotNull());
+  const std::vector<double>& node = *box3d->usernode;
+  const std::vector<int>& tet = *box3d->usertet;
+  ASSERT_FALSE(tet.empty());
+  EXPECT_TRUE(box3d->userface->empty());
+  // center node followed by the first corner
+  EXPECT_THAT(std::vector<double>(node.begin(), node.begin() + 6),
+              ElementsAre(0, 0, 0, -0.5, -0.5, -0.5));
+  // first tet connects the center to the first triangle of side iz=0
+  EXPECT_THAT(std::vector<int>(tet.begin(), tet.begin() + 4),
+              ElementsAre(0, 1, 4, 5));
+
+  mjsMesh* cyl = MakeBuiltinMesh(spec, mjMESH_BUILTIN_CYLINDER, params3d);
+  ASSERT_THAT(cyl, NotNull());
+  EXPECT_EQ(*cyl->usertet, tet);
+  EXPECT_DOUBLE_EQ((*cyl->usernode)[3], -0.5 * std::sqrt(0.5));
+  EXPECT_DOUBLE_EQ((*cyl->usernode)[4], -0.5 * std::sqrt(0.5));
+  EXPECT_DOUBLE_EQ((*cyl->usernode)[5], -0.5);
+
+  mjsMesh* ell = MakeBuiltinMesh(spec, mjMESH_BUILTIN_ELLIPSOID, params3d);
+  ASSERT_THAT(ell, NotNull());
+  EXPECT_EQ(*ell->usertet, tet);
+  EXPECT_DOUBLE_EQ((*ell->usernode)[3], -0.5 / std::sqrt(3.0));
+  EXPECT_DOUBLE_EQ((*ell->usernode)[4], -0.5 / std::sqrt(3.0));
+  EXPECT_DOUBLE_EQ((*ell->usernode)[5], -0.5 / std::sqrt(3.0));
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, MakeBuiltinInvalidParams) {
+  struct Case {
+    mjtMeshBuiltin builtin;
+    std::vector<double> params;
+    const char* error;
+  };
+  std::vector<Case> cases = {
+      // wrong number of parameters
+      {mjMESH_BUILTIN_GRID, {3, 3, 3, 1, 1}, "requires 6 or 7 parameters"},
+      {mjMESH_BUILTIN_BOX, {3, 3, 3, 1, 1}, "requires 6 or 7 parameters"},
+      {mjMESH_BUILTIN_SQUARE, {3, 3, 1, 1, 1, 0, 2}, "requires 6 parameters"},
+      // invalid dim
+      {mjMESH_BUILTIN_GRID, {3, 3, 3, 1, 1, 1, 4}, "dim must be 2 or 3"},
+      {mjMESH_BUILTIN_GRID, {5, 1, 1, 1, 0, 0, 1}, "dim must be 2 or 3"},
+      {mjMESH_BUILTIN_BOX, {3, 3, 3, 1, 1, 1, 1}, "dim must be 2 or 3"},
+      // grid counts must be positive and 1 beyond dim
+      {mjMESH_BUILTIN_GRID, {0, 3, 3, 1, 1, 1, 3}, "count must be positive"},
+      {mjMESH_BUILTIN_GRID, {3, 3, 2, 1, 1, 1, 2}, "beyond dim"},
+      // square and disc are 2D
+      {mjMESH_BUILTIN_SQUARE, {3, 3, 0, 1, 1, 1}, "count[2] must be 1"},
+      {mjMESH_BUILTIN_DISC, {3, 3, 2, 1, 1, 1}, "count[2] must be 1"},
+      // boxes need at least two points per side
+      {mjMESH_BUILTIN_BOX, {3, 1, 3, 1, 1, 1, 3}, "at least 2"},
+      {mjMESH_BUILTIN_CYLINDER, {3, 3, 1, 1, 1, 1, 2}, "at least 2"},
+      // the number of grid points is used as a size and as an index
+      {mjMESH_BUILTIN_BOX, {2, 65536, 65537, 1, 1, 1, 3}, "too large"},
+      {mjMESH_BUILTIN_GRID, {65536, 65536, 1, 1, 1, 0, 2}, "too large"},
+      {mjMESH_BUILTIN_SQUARE, {65536, 65536, 1, 1, 1, 0}, "too large"},
+      // cone nvert >= 3 and radius in [0, 1]
+      {mjMESH_BUILTIN_CONE, {2, 0.5}, "at least 3"},
+      {mjMESH_BUILTIN_CONE, {-2, 0.5}, "at least 3"},
+      {mjMESH_BUILTIN_CONE, {4, -0.1}, "must be in [0, 1]"},
+      {mjMESH_BUILTIN_CONE, {4, 1.5}, "must be in [0, 1]"},
+      {mjMESH_BUILTIN_CONE,
+       {4, std::numeric_limits<double>::quiet_NaN()},
+       "must be in [0, 1]"},
+  };
+  for (const Case& c : cases) {
+    mjSpec* spec = mj_makeSpec();
+    EXPECT_THAT(MakeBuiltinMesh(spec, c.builtin, c.params), IsNull())
+        << c.error;
+    EXPECT_THAT(mjs_getError(spec), HasSubstr(c.error));
+    mj_deleteSpec(spec);
+  }
+}
+
+TEST_F(MjCMeshTest, MakeBuiltinShellInertia) {
+  mjSpec* spec = mj_makeSpec();
+  // surfaces have no volume, legacy inertia is changed to shell
+  mjsMesh* square =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_SQUARE, {3, 3, 1, 1, 1, 0});
+  ASSERT_THAT(square, NotNull());
+  EXPECT_EQ(square->inertia, mjMESH_INERTIA_SHELL);
+  // volumes keep the default inertia
+  mjsMesh* box =
+      MakeBuiltinMesh(spec, mjMESH_BUILTIN_BOX, {3, 3, 3, 1, 1, 1, 3});
+  ASSERT_THAT(box, NotNull());
+  EXPECT_EQ(box->inertia, mjMESH_INERTIA_LEGACY);
+  mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, InvalidMaxhullvertInSpec) {
+  // the XML parser rejects these values, the compiler must as well (not crash
+  // in qhull)
+  for (int maxhullvert : {0, 1, 2, 3, -2}) {
+    mjSpec* spec = mj_makeSpec();
+    mjsMesh* mesh = mjs_addMesh(spec, nullptr);
+    mjs_setName(mesh->element, "tetra");
+    const float vert[] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1};
+    mjs_setFloat(mesh->uservert, vert, 15);
+    mesh->maxhullvert = maxhullvert;
+    mjsGeom* geom = mjs_addGeom(mjs_findBody(spec, "world"), nullptr);
+    geom->type = mjGEOM_MESH;
+    mjs_setString(geom->meshname, "tetra");
+
+    EXPECT_THAT(mj_compile(spec, nullptr), IsNull()) << maxhullvert;
+    EXPECT_THAT(mjs_getError(spec),
+                HasSubstr("maxhullvert must be larger than 3"))
+        << maxhullvert;
+
+    // smallest valid value
+    mesh->maxhullvert = 4;
+    MjModelPtr model(mj_compile(spec, nullptr));
+    EXPECT_THAT(model.get(), NotNull()) << mjs_getError(spec);
+    mj_deleteSpec(spec);
+  }
+}
+
+TEST_F(MjCMeshTest, BuiltinProceduralXML) {
+  static constexpr char xml[] = R"(
+  <mujoco model="procedural_mesh">
+    <asset>
+      <mesh name="m_grid3d" builtin="grid" params="3 3 3 0.1 0.1 0.1 3"/>
+      <mesh name="m_grid2d" builtin="grid" params="3 3 1 0.1 0.1 0 2"/>
+      <mesh name="m_box" builtin="box" params="3 3 3 0.1 0.1 0.1 3"/>
+      <mesh name="m_cylinder" builtin="cylinder" params="3 3 3 0.1 0.1 0.1 3"/>
+      <mesh name="m_ellipsoid" builtin="ellipsoid" params="3 3 3 0.1 0.1 0.1 3"/>
+      <mesh name="m_square" builtin="square" params="3 3 1 0.1 0.1 0"/>
+      <mesh name="m_disc" builtin="disc" params="3 3 1 0.1 0.1 0"/>
+    </asset>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->nmesh, 7);
+}
+
+TEST_F(MjCMeshTest, CachedMeshParityVisualCollisionAndSdf) {
+  mjCache* cache = mj_getCache();
+  ASSERT_THAT(cache, NotNull());
+  const std::size_t old_capacity = mj_getCacheCapacity(cache);
+  mj_clearCache(cache);
+
+  const std::string stl_path = GetTestDataFilePath("user/testdata/cube.stl");
+
+  // 1. Visual-only mesh (szgraph == 0, empty polygon map): cold vs warm cache.
+  constexpr char kVisualXml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" file="%s"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="cube" contype="0" conaffinity="0"/>
+    </worldbody>
+  </mujoco>
+  )";
+  const std::string visual_xml = absl::StrFormat(kVisualXml, stl_path);
+  MjModelPtr visual_cold = LoadModelFromString(visual_xml);
+  ASSERT_THAT(visual_cold.get(), NotNull());
+  EXPECT_GT(mj_getCacheSize(cache), 0);
+
+  MjModelPtr visual_warm = LoadModelFromString(visual_xml);
+  ASSERT_THAT(visual_warm.get(), NotNull());
+  EXPECT_EQ(visual_cold->mesh_graphadr[0], -1);
+  EXPECT_EQ(visual_warm->mesh_graphadr[0], -1);
+  EXPECT_EQ(visual_cold->nmeshpolymap, 0);
+  EXPECT_EQ(visual_warm->nmeshpolymap, 0);
+  EXPECT_EQ(AsVector(visual_cold->mesh_polymapnum, visual_cold->nmeshvert),
+            std::vector<int>(visual_cold->nmeshvert, 0));
+  EXPECT_EQ(AsVector(visual_warm->mesh_polymapnum, visual_warm->nmeshvert),
+            AsVector(visual_cold->mesh_polymapnum, visual_cold->nmeshvert));
+  EXPECT_EQ(AsVector(visual_warm->mesh_polymapadr, visual_warm->nmeshvert),
+            AsVector(visual_cold->mesh_polymapadr, visual_cold->nmeshvert));
+  EXPECT_EQ(AsVector(visual_warm->bvh_aabb, 6 * visual_warm->nbvh),
+            AsVector(visual_cold->bvh_aabb, 6 * visual_cold->nbvh));
+  EXPECT_EQ(AsVector(visual_warm->bvh_nodeid, visual_warm->nbvh),
+            AsVector(visual_cold->bvh_nodeid, visual_cold->nbvh));
+
+  // 2. Collision mesh with convex hull & polygon map (szgraph > 0): cold vs
+  // warm.
+  constexpr char kCollisionXml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" file="%s"/>
+    </asset>
+    <worldbody>
+      <geom type="mesh" mesh="cube"/>
+    </worldbody>
+  </mujoco>
+  )";
+  const std::string collision_xml = absl::StrFormat(kCollisionXml, stl_path);
+  mj_clearCache(cache);
+  MjModelPtr coll_cold = LoadModelFromString(collision_xml);
+  ASSERT_THAT(coll_cold.get(), NotNull());
+  MjModelPtr coll_warm = LoadModelFromString(collision_xml);
+  ASSERT_THAT(coll_warm.get(), NotNull());
+
+  EXPECT_GT(coll_cold->nmeshgraph, 0);
+  EXPECT_GT(coll_cold->nmeshpolymap, 0);
+  EXPECT_EQ(AsVector(coll_warm->mesh_vert, 3 * coll_warm->nmeshvert),
+            AsVector(coll_cold->mesh_vert, 3 * coll_cold->nmeshvert));
+  EXPECT_EQ(AsVector(coll_warm->mesh_normal, 3 * coll_warm->nmeshnormal),
+            AsVector(coll_cold->mesh_normal, 3 * coll_cold->nmeshnormal));
+  EXPECT_EQ(AsVector(coll_warm->mesh_face, 3 * coll_warm->nmeshface),
+            AsVector(coll_cold->mesh_face, 3 * coll_cold->nmeshface));
+  EXPECT_EQ(AsVector(coll_warm->mesh_graph, coll_warm->nmeshgraph),
+            AsVector(coll_cold->mesh_graph, coll_cold->nmeshgraph));
+  EXPECT_EQ(AsVector(coll_warm->mesh_polyvert, coll_warm->nmeshpolyvert),
+            AsVector(coll_cold->mesh_polyvert, coll_cold->nmeshpolyvert));
+  EXPECT_EQ(AsVector(coll_warm->mesh_polymap, coll_warm->nmeshpolymap),
+            AsVector(coll_cold->mesh_polymap, coll_cold->nmeshpolymap));
+  EXPECT_EQ(AsVector(coll_warm->bvh_aabb, 6 * coll_warm->nbvh),
+            AsVector(coll_cold->bvh_aabb, 6 * coll_cold->nbvh));
+
+  // 3. SDF octree computed on top of an already-cached non-SDF mesh entry.
+  constexpr char kSdfXml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="cube" file="%s"/>
+    </asset>
+    <worldbody>
+      <geom type="sdf" mesh="cube"/>
+    </worldbody>
+  </mujoco>
+  )";
+  const std::string sdf_xml = absl::StrFormat(kSdfXml, stl_path);
+  MjModelPtr sdf_from_cached = LoadModelFromString(sdf_xml);
+  ASSERT_THAT(sdf_from_cached.get(), NotNull());
+  mj_clearCache(cache);
+  MjModelPtr sdf_cold = LoadModelFromString(sdf_xml);
+  ASSERT_THAT(sdf_cold.get(), NotNull());
+  EXPECT_GT(sdf_cold->noct, 0);
+  EXPECT_EQ(sdf_from_cached->noct, sdf_cold->noct);
+  EXPECT_EQ(AsVector(sdf_from_cached->oct_coeff, 8 * sdf_from_cached->noct),
+            AsVector(sdf_cold->oct_coeff, 8 * sdf_cold->noct));
+
+  // 4. Zero-capacity cache skips mesh insertion cleanly.
+  mj_clearCache(cache);
+  mj_setCacheCapacity(cache, 0);
+  MjModelPtr uncached = LoadModelFromString(collision_xml);
+  ASSERT_THAT(uncached.get(), NotNull());
+  EXPECT_EQ(mj_getCacheSize(cache), 0);
+
+  mj_setCacheCapacity(cache, old_capacity);
 }
 
 }  // namespace

@@ -114,9 +114,8 @@ class ForwardTest(parameterized.TestCase):
     worldids = jp.arange(batch_size)
     dx_batch = jax.vmap(functools.partial(tu.make_data, m))(worldids)
 
-    dx_batch = jax.jit(jax.vmap(forward.forward, in_axes=(None, 0)))(
-        mx, dx_batch
-    )
+    # Use mjx.forward so support.sync_warp_xmat populates xmat fields.
+    dx_batch = jax.jit(jax.vmap(mjx.forward, in_axes=(None, 0)))(mx, dx_batch)
 
     for i in range(batch_size):
       dx = dx_batch[i]
@@ -176,8 +175,15 @@ class ForwardTest(parameterized.TestCase):
 
       qm = np.zeros((m.nv, m.nv))
       mujoco.mju_sym2dense(qm, d.M, m.M_rownnz, m.M_rowadr, m.M_colind)
-      # mjwarp adds padding to M
-      tu.assert_eq(qm, dx._impl.M[: m.nv, : m.nv], 'M')
+      warp_M = np.zeros((m.nv, m.nv))
+      mujoco.mju_sym2dense(
+          warp_M,
+          np.asarray(dx._impl.M),
+          np.asarray(mx.M_rownnz),
+          np.asarray(mx.M_rowadr),
+          np.asarray(mx.M_colind),
+      )
+      tu.assert_eq(qm, warp_M, 'M')
       # qLD is fused in a cholesky factorize and solve, and not written to.
 
       tu.assert_contact_eq(d, dx, worldid=i)
@@ -378,6 +384,92 @@ class StepTest(parameterized.TestCase):
           {'_impl.contact__pos': dx_batch._impl.contact__pos[1:]}
       )
       _ = jax.jit(jax.vmap(forward.step, in_axes=(None, 0)))(mx, dx_batch)
+
+  def test_where_autoreset(self):
+    if not _FORCE_TEST:
+      if not mjxw.WARP_INSTALLED:
+        self.skipTest('Warp not installed.')
+      if not io.has_cuda_gpu_device():
+        self.skipTest('No CUDA GPU device available.')
+
+    m = test_util.load_test_file('pendula.xml')
+    mx = mjx.put_model(m, impl='warp')
+
+    batch_size = 4
+    num_steps = 2
+
+    data_template = mjx.make_data(
+        m, impl='warp', naconmax=16 * batch_size, njmax=64
+    )
+
+    def reset_fn(key):
+      qpos = data_template.qpos.at[0].set(0.1)
+      d = data_template.replace(qpos=qpos)
+      return forward.forward(mx, d)
+
+    keys = jp.arange(batch_size)
+    batched_data = jax.vmap(reset_fn)(keys)
+
+    def step_fn(key, data):
+      stepped_data = forward.step(mx, data)
+      # dummy condition: reset if first joint pos > 0.05
+      done = stepped_data.qpos[0] > 0.05
+      reset_data = reset_fn(key)
+      return stepped_data.where(done, reset_data)
+
+    def rollout(data, key):
+      def body(carry, _):
+        data, key = carry
+        key, sk = jax.random.split(key)
+        step_keys = jax.random.split(sk, batch_size)
+        data = jax.vmap(step_fn)(step_keys, data)
+        return (data, key), None
+
+      (next_data, key), _ = jax.lax.scan(
+          body, (data, key), None, length=num_steps
+      )
+      return next_data
+
+    out = jax.jit(rollout)(batched_data, jax.random.PRNGKey(1))
+
+    self.assertEqual(out.qpos.shape, (batch_size, m.nq))
+    self.assertEqual(
+        out._impl.contact__type.shape, (data_template._impl.naconmax,)
+    )
+
+  def test_step_x64(self):
+    """Tests that MJX-Warp works with jax_enable_x64 (e.g.
+
+    set by other code).
+    """
+    if not _FORCE_TEST:
+      if not mjxw.WARP_INSTALLED:
+        self.skipTest('Warp not installed.')
+      if not io.has_cuda_gpu_device():
+        self.skipTest('No CUDA GPU device available.')
+
+    m = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <option density="1.2" viscosity="1e-5" wind="0.1 0 0"/>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """)
+    d = mujoco.MjData(m)
+    # jax.enable_x64 is a thread-local context manager, so this doesn't affect
+    # other tests.
+    with jax.enable_x64(True):
+      mx = mjx.put_model(m, impl='warp')
+      for k in ('density', 'viscosity', 'wind', 'timestep', 'gravity'):
+        self.assertEqual(getattr(mx.opt, k).dtype, np.float32, k)
+      dx = mjx.make_data(m, impl='warp', naconmax=16, njmax=64)
+      dx = jax.jit(forward.step)(mx, dx)
+      mujoco.mj_step(m, d)
+    np.testing.assert_allclose(dx.qpos, d.qpos, atol=1e-5)
 
 
 if __name__ == '__main__':

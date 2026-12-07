@@ -26,6 +26,138 @@ The workflow using :ref:`mjSpec` is:
  After compilation, the :ref:`mjSpec` remains editable, so steps 2 and 3 are interchangeable.
 
 
+.. _Load:
+.. _meLoading:
+
+Model Parsing & Loading
+~~~~~~~~~~~~~~~~~~~~~~~
+
+As summarized in :ref:`Model instances <Instance>`, model description files (MJCF, MJZ, URDF, USD) are parsed into an
+:ref:`mjSpec` using :ref:`mj_parse` (or ``mjSpec.from_file()`` / ``mjSpec.from_string()`` in Python). The model format is
+inferred from the content type or file extension, and parsing into an :ref:`mjSpec` is delegated to the appropriate
+:ref:`decoder <exDecoder>` plugin.
+
+.. code-block:: C
+
+   char error[1000] = "";
+   mjSpec* spec = mj_parse(vfs, "robot.xml", NULL, NULL, error, sizeof(error));
+
+For convenience, :ref:`mj_loadXML` (or Python ``MjModel.from_xml_path()``) combines parsing and compilation into a
+single step, returning a compiled :ref:`mjModel` directly from an XML file or ``.mjz`` archive.
+
+Alternatively, a pre-compiled :ref:`mjModel` can be loaded directly from a binary MJB file using :ref:`mj_loadModel`
+(or Python ``MjModel.from_binary_path()``).
+
+.. _Compile:
+.. _meCompilation:
+
+Model Compilation
+~~~~~~~~~~~~~~~~~
+
+Once a high-level :ref:`mjSpec` is created---by parsing a file, loading an archive, or constructing it
+programmatically---it is compiled into an :ref:`mjModel` using :ref:`mj_compile`.
+
+Compilation is independent of loading, working in the exact same way regardless of how :ref:`mjSpec` was constructed.
+Both the parser and the compiler perform extensive error checking and abort when the first error is encountered. The
+parser uses a custom schema to validate file structure, elements, and attributes, while the compiler applies semantic
+checks and executes a test simulation step to catch runtime errors.
+
+Parsing and compilation are extremely fast—typically less than a second—making interactive model design, live editing,
+and rapid reloading seamless.
+
+.. _Save:
+.. _meSaving:
+
+Model Encoding & Saving
+~~~~~~~~~~~~~~~~~~~~~~~
+Model specs and compiled models can be serialized to files using :ref:`mj_encode`, or directly saved to XML strings
+using :ref:`mj_saveXMLString` or :ref:`mj_saveXML`.
+
+The :ref:`mj_encode` function provides a unified entry point for serializing models:
+
+.. code-block:: C
+
+   char error[1024] = "";
+   mjtSize bytes_written = mj_encode(spec, model, "robot.mjz", NULL, vfs, error, sizeof(error));
+
+The output format is selected automatically based on the file extension (case-insensitive) or explicit ``content_type``:
+
+- **MJCF XML** (``.xml``): Flattens the spec into a single MJCF XML file using :ref:`mj_saveXML`. If an explicit
+  :ref:`mjModel` argument is passed, :ref:`mj_encode` will copy modified values back from ``mjModel`` into the spec
+  prior to saving. In the Computation chapter we show an `example <_static/example.xml>`__ MJCF file and the
+  corresponding `saved example <_static/example_saved.xml>`__.
+- **MJZ Archive** (``.mjz`` or ``.zip``): Bundles the spec and all associated external assets (meshes, textures,
+  included XMLs) into a self-contained Zip archive via the built-in ``mjz_encoder``.
+- **MJB Binary** (``.mjb``): Serializes the compiled :ref:`mjModel` in MuJoCo binary format via :ref:`mj_saveModel`.
+  MJB files are standalone, do not refer to external files, and load faster than XML, but are version-specific and
+  cannot be decompiled back to XML. Requires a compiled ``model``; does **not** serialize anything from ``spec``.
+- **TXT** (``.txt``): Writes a human-readable text dump via :ref:`mj_printModel`. Useful for diffing and debugging.
+  Requires a compiled ``model``; does **not** serialize anything from ``spec``.
+
+A spec is saved as MJCF in one of two ways, selected by its compiler attribute
+:ref:`savecompiled<compiler-savecompiled>`:
+
+- "true", the default: the values which the last compilation made of the model, in the canonical notation. For
+  example a body which is :ref:`aligned<body-freejoint-align>` with its free joint is saved with its aligned pose, and
+  a geom which was fitted to a mesh with the size of the fit. The spec must have been compiled.
+- "false": the model as it is written in the spec. Poses are those of the elements in their :ref:`frames<frame>`,
+  attributes which were written with their default values are kept, and every number is saved exactly. Orientations,
+  angles and ``fromto`` are saved in the notation in which they were written, unless
+  :ref:`savecanonical<compiler-savecanonical>` is "true". The spec need not have been compiled.
+
+In both cases the saved file compiles to the same model, except where MJCF cannot say what the spec holds. For example,
+the elements of an attached model are compiled with its own compiler settings, while the saved file has one
+:ref:`compiler<compiler>` element. Saved as written, the angle unit and the Euler sequence of an attached model are
+converted, and a difference in a setting which changes what compilation infers, such as
+:ref:`inertiafromgeom<compiler-inertiafromgeom>`, is an error which says so; saved as compiled values, such a model may
+compile differently. What the parser does not keep in a spec is not saved: comments other than the one at the top of
+the file, the :ref:`include<include>` elements, and the elements which it expands into others, such as
+:ref:`replicate<replicate>`, :ref:`flexcomp<body-flexcomp>`, :ref:`attach<body-attach>` and the actuator shortcuts.
+
+A spec which is saved as written needs a compilation in two cases. The inertials which compilation calculates,
+which :ref:`saveinertial<compiler-saveinertial>` saves, are those of the last compilation, which must follow any
+structural edit (elements added, deleted or attached), as for compiled values. And :ref:`keyframes<keyframe>` which
+await compilation, as they do once :ref:`mjs_attach` or :ref:`mjs_delete` changed the kinematic tree of a spec which
+has keyframes, are saved once compilation has assembled their vectors.
+
+Importantly, saved XML will take into account any defined defaults. This is useful when a model has many repeated
+values, for example if loaded from URDF, which does not support defaults. In such a case one can add default classes,
+set the class of the relevant elements, and save; the resulting XML will use the defaults and be more human-readable.
+
+.. _MJZArchives:
+
+MJZ Archives
+~~~~~~~~~~~~
+
+Complex MuJoCo models often consist of multiple files: a main MJCF XML file, included XML sub-trees, and external asset
+files (meshes, textures, height fields). The **MJZ** format (extension ``.mjz`` or ``.zip``) provides a convenient way
+to bundle an entire model and all of its referenced assets into a single **Zip archive**.
+
+Root XML Discovery
+^^^^^^^^^^^^^^^^^^
+
+When decoding an ``.mjz`` archive, MuJoCo searches for the root model XML file in the following order:
+
+1. ``model.xml`` at the root of the archive. This is the default format produced by the **MJZ**
+   :ref:`encoder <exEncoder>` and is the most portable option.
+2. ``<archive_stem>.xml`` at the root of the archive (e.g. ``my_model.xml`` inside ``my_model.mjz``).
+3. ``<archive_stem>/<archive_stem>.xml`` inside a top-level directory matching the archive name (e.g.
+   ``my_model/my_model.xml``).
+4. ``<archive_stem>/model.xml`` inside a top-level directory matching the archive name (e.g. ``my_model/model.xml``).
+
+Options 2-4 exist for backwards compatibility with legacy archives and common zip packaging layouts, but are
+susceptible to failure if the archive file is renamed.
+
+.. _meCustomFormats:
+
+Custom formats
+~~~~~~~~~~~~~~
+Adding support for new file formats can be done with :ref:`mjp_registerDecoder` and :ref:`mjp_registerEncoder`.
+When :ref:`mj_parse` and :ref:`mj_encode` are called for a non-native extension or content type, the appropriate plugins
+are found via :ref:`mjp_findDecoder` and :ref:`mjp_findEncoder`. For further details on writing custom format plugins,
+see :ref:`Decoders <exDecoder>` and :ref:`Encoders <exEncoder>`.
+
+
 .. _meUsage:
 
 Usage
@@ -59,13 +191,6 @@ In C++, one can use vectors and strings directly:
    std::string modelname = "my_model";
    *spec->modelname = modelname;
 
-Loading a spec from XML can be done as follows:
-
-.. code-block:: C
-
-   std::array<char, 1000> error;
-   mjSpec* s = mj_parseXML(filename, vfs, error.data(), error.size());
-
 .. _meMjsElements:
 
 Model elements
@@ -98,6 +223,11 @@ The ``NULL`` second argument to :ref:`mjs_addGeom` is the optional default class
 procedurally, default classes are passed in explicitly to element constructors. The global defaults of all elements
 (used when no default class is passed in) can be inspected in
 `user_init.c <https://github.com/google-deepmind/mujoco/blob/main/src/user/user_init.c>`__.
+
+Elements are referenced by name, and names are set with :ref:`mjs_setName`. Assets are no exception: a mesh, texture or
+height field added with :ref:`mjs_addMesh`, :ref:`mjs_addTexture` or :ref:`mjs_addHField` must be given a name, even
+when it is loaded from a file. Naming an asset after its file when the name is omitted is a convenience of the XML
+parser only.
 
 .. _meMemory:
 
@@ -157,7 +287,10 @@ corresponding to the :ref:`compiler/angle<compiler-angle>` attribute, specifying
 interpreted. Compiler flags are carried over during attachment, so the child model will be compiled using the child
 flags, while the parent will be compiled using the parent flags.
 
-Note also that once a child is attached by reference to a parent, the child cannot be compiled on its own.
+Note also that once a child is attached by reference to a parent, the child cannot be compiled on its own or attached
+again as a whole. Its bodies and frames which are not attached yet can be attached, if they contain nothing which is
+attached already. An element of the parent, including one attached to it by reference, can be attached to the parent
+only as a copy, see :ref:`mjs_setDeepCopy`.
 
 .. admonition:: Known issues
    :class: note
@@ -166,10 +299,12 @@ Note also that once a child is attached by reference to a parent, the child cann
 
    - All assets from the child model will be copied in, whether they are referenced or not, if the parent and the child
      are not the same mjSpec.
+   - A child attached by reference more than once moves its assets to the parent with the first attachment. The elements
+     of a later attachment find them only if it has the same prefix and suffix.
    - Circular references are not checked for and will lead to infinite loops.
-   - When attaching a model with :ref:`keyframes<keyframe>`, model compilation is required for the re-indexing to be
-     finalized. If a second attachment is performed without compilation, the keyframes from the first attachment will be
-     lost.
+   - When attaching a model with :ref:`keyframes<keyframe>`, its keyframes are added to the parent right away, but
+     their vectors, and those of the keyframes of the parent, are assembled for the combined model only by the next
+     compilation. Until then they are empty.
 
 .. _meAttributeMerging:
 
@@ -258,15 +393,6 @@ already initialized elements.
    loading pipeline. A future API change could allow defaults to be changed and applied after initialization. If you
    think this feature is important to you, please let us know on GitHub.
 
-.. _meSaving:
-
-XML saving
-^^^^^^^^^^
-Specs can be saved to an XML file or string using :ref:`mj_saveXML` or :ref:`mj_saveXMLString`, respectively.
-Saving requires that the spec first be compiled.
-Importantly, the saved XML will take into account any defined defaults. This is useful when a model has many repeated
-values, for example if loaded from URDF, which does not support defaults. In such a case one can add default classes,
-set the class of the relevant elements, and save; the resulting XML will use the defaults and be more human-readable.
 
 .. _meRecompilation:
 

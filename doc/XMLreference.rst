@@ -14,7 +14,8 @@ XML schema
 ~~~~~~~~~~
 
 The dropdown below summarizes the XML elements and their attributes in MJCF. All information in MJCF is entered through
-elements and attributes. Text content in elements is not used; if present, the parser ignores it.
+elements and attributes. Text content in elements is not used (except for CDATA in :ref:`custom text<custom-text>`
+elements); if present, the parser ignores it.
 
 .. only:: html
 
@@ -89,6 +90,83 @@ will appear in the reference documentation as
       <p style="display: none"></p>
 
 
+.. _CDimension:
+
+Attribute dimensions
+~~~~~~~~~~~~~~~~~~~~
+
+MuJoCo does not fix a system of units, see :ref:`Units`. The table below gives the physical dimension of every
+real-valued attribute in terms of length :math:`L`, mass :math:`M` and time :math:`T`, and the symbols
+
+============ ===========================================================================================================
+:math:`A`    Plane angle, dimensionless. Orientations and the :at:`range`, :at:`ref` and :at:`springref` of hinge and
+             ball joints are read in the unit set by :ref:`compiler/angle<compiler-angle>`. Other angles are radians,
+             unless their description says otherwise.
+:math:`Q`    The coordinate of the joint, tendon or actuator transmission: an angle for hinge and ball joints, a length
+             for slide joints and spatial tendons. The coordinate of a :ref:`fixed tendon<tendon-fixed>` is
+             :ref:`coef<fixed-joint-coef>` times the coordinates of its joints.
+:math:`F`    The generalized force conjugate to :math:`Q`, of dimension :math:`M\,L^2\,T^{-2}\,Q^{-1}`: a torque when
+             :math:`Q` is an angle, a force when it is a length.
+============ ===========================================================================================================
+
+Integer attributes are counts, indices or flags, and dimensionless. Raw asset data is in the asset's own units:
+mesh :at:`vertex` and :at:`refpos` and flexcomp :at:`point` and :at:`origin` are dimensionless, and :at:`scale`,
+which converts them to lengths, has dimension :math:`L`. A dimension marked *varies* depends on other attributes of the
+element, for example the outputs selected by a sensor's :at:`data`; *other* marks quantities not expressible in these
+terms, such as user data and the electrical parameters of :ref:`dcmotor<actuator-dcmotor>`.
+
+.. collapse:: Dimensions of all attributes
+
+   .. include:: XMLunits.rst
+
+
+.. _CXSD:
+
+XSD schema
+~~~~~~~~~~
+
+The schema is also emitted as an `XML Schema <https://www.w3.org/TR/xmlschema-1/>`__ (XSD) document, generated from the
+same source of truth and checked in as
+`src/xml/generated/mjcf.xsd <https://github.com/google-deepmind/mujoco/blob/main/src/xml/generated/mjcf.xsd>`__.
+Editors use it to complete elements, attributes and keywords, and to report ill-formed values as you type:
+
+.. image:: images/XMLreference/xsd_editor.png
+   :width: 100%
+   :align: center
+   :class: only-light
+
+.. image:: images/XMLreference/xsd_editor_dark.png
+   :width: 100%
+   :align: center
+   :class: only-dark
+
+To enable this in VS Code, install the Red Hat
+`XML extension <https://marketplace.visualstudio.com/items?itemName=redhat.vscode-xml>`__ (or the same extension from
+`Open VSX <https://open-vsx.org/extension/redhat/vscode-xml>`__ in forks such as Cursor and VSCodium) and reference
+the schema in the model's root element
+(`example <https://github.com/google-deepmind/mujoco/blob/main/test/xml/testdata/schema_location.xml>`__):
+
+.. code-block:: xml
+
+   <mujoco xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+           xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/google-deepmind/mujoco/refs/heads/main/src/xml/generated/mjcf.xsd">
+
+Alternatively, associate model files with the schema in the editor's settings, leaving the models untouched:
+
+.. code-block:: json
+
+   "xml.fileAssociations": [{
+     "pattern": "**/*.xml",
+     "systemId": "https://raw.githubusercontent.com/google-deepmind/mujoco/refs/heads/main/src/xml/generated/mjcf.xsd"
+   }]
+
+Replace ``refs/heads/main`` with a release tag to pin the schema to a MuJoCo version.
+
+The XSD is not a specification of model validity: it never rejects a model that MuJoCo accepts, but does accept models
+that the compiler rejects. Constraints that XSD 1.0 cannot express -- child cardinality and presence constraints
+between attributes -- are carried as annotations.
+
+
 .. _Reference:
 
 MJCF Reference
@@ -106,9 +184,8 @@ exceptions:
    objects that the tendon passes through or wraps around.
 -  The order of repeated sections matters when the same attribute is set multiple times to different values. In that
    case the last setting takes effect for the entire model.
--  The order of multiple actuator shortcuts in the same defaults class matters, because each shortcut sets the
-   attributes of the single :ref:`general <actuator-general>` element in that defaults class, overriding the previous
-   settings.
+-  The order of multiple actuator elements in the same defaults class matters, because a class has a single actuator
+   default and each shortcut resets its gain, bias and dynamics parameters; see :ref:`CActShortcuts`.
 
 In the remainder of this chapter we describe all valid MJCF elements and their attributes. Some elements can be used in
 multiple contexts, in which case their meaning depends on the parent element. This is why we always show the parent as a
@@ -121,10 +198,11 @@ Meta elements
 
 These elements are not strictly part of the low-level MJCF format definition, but rather instruct the compiler to
 perform some operation on the model. A general property of meta-elements is that they disappear from the model upon
-saving the XML. There are currently six meta-elements in MJCF:
+saving the XML; the exception is :ref:`frame<frame>`, which is preserved. There are currently five meta-elements in
+MJCF:
 
 - :ref:`include<include>`, :ref:`frame<frame>`, and :ref:`replicate<replicate>` which are outside of the schema.
-- :ref:`composite<body-composite>`, :ref:`flexcomp<body-flexcomp>` and :ref:`attach<body-attach>` which are part of the
+- :ref:`flexcomp<body-flexcomp>` and :ref:`attach<body-attach>` which are part of the
   schema, but serve to procedurally generate other MJCF elements.
 
 .. _frame:
@@ -133,46 +211,10 @@ saving the XML. There are currently six meta-elements in MJCF:
 ^^^^^^^^^^^^^
 
 The frame meta-element is a pure coordinate transformation that can wrap any group of elements in the kinematic tree
-(under :ref:`worldbody<body>`). After compilation, frame elements disappear and their transformation is accumulated
-in their direct children. The attributes of the frame meta-element are documented :ref:`below<body-frame>`.
-
-.. collapse:: Usage example of frame
-
-   Loading this model and saving it:
-
-   .. code-block:: xml
-
-      <mujoco>
-        <worldbody>
-          <frame quat="0 0 1 0">
-             <geom name="Alice" quat="0 1 0 0" size="1"/>
-          </frame>
-
-          <frame pos="0 1 0">
-            <geom name="Bob" pos="0 1 0" size="1"/>
-            <body name="Carl" pos="1 0 0">
-              ...
-            </body>
-          </frame>
-        </worldbody>
-      </mujoco>
-
-   Results in this model:
-
-   .. code-block:: xml
-
-      <mujoco>
-        <worldbody>
-          <geom name="Alice" quat="0 0 0 1" size="1"/>
-          <geom name="Bob" pos="0 2 0" size="1"/>
-          <body name="Carl" pos="1 1 0">
-            ...
-          </body>
-        </worldbody>
-      </mujoco>
-
-   Note that in the saved model, the frame elements have disappeared but their transformation was accumulated with those
-   of their child elements.
+(under :ref:`worldbody<body>`). At compile time the transformation is accumulated into the frame's direct children;
+frames have no counterpart in :ref:`mjModel`. Unlike the other meta-elements, frames are preserved when the model is
+saved: the frame is written with its pose and its contents in frame-relative coordinates, so a saved model reloads
+with the same frames. The attributes of the frame meta-element are documented :ref:`below<body-frame>`.
 
 .. _replicate:
 
@@ -186,11 +228,13 @@ replicating 200 times, suffixes will be ``000, 001, ...`` etc). All referencing 
 and namespaced appropriately. Detailed examples of models using replicate can be found in the
 `model/replicate/ <https://github.com/google-deepmind/mujoco/tree/main/model/replicate>`__ directory.
 
-There are some caveats concerning :ref:`keyframes<keyframe>` when using replicate. Since :ref:`mjs_attach` is used to
-self-attach multiple times the enclosed kinematic tree, if this tree contains further :ref:`attach<body-attach>`
-elements, keyframes will not be replicated nor namespaced by :ref:`replicate<replicate>`, but they will be attached and
-namespaced once by the innermost call of :ref:`mjs_attach`. See the limitations discussed in
-:ref:`attachment<meAttachment>`.
+Direct children of replicate are replicated into its parent body. Joints are therefore not allowed as direct children;
+wrap them in a :ref:`body<body>`.
+
+:ref:`Keyframes<keyframe>` are not replicated: a keyframe describes the model with all replicas in place, so its vectors
+follow the layout of the compiled model. If the enclosed tree contains :ref:`attach<body-attach>` elements, the
+keyframes of the attached model are added once, namespaced by the :el:`attach` element only, and set the state of the
+first replica. See the limitations discussed in :ref:`attachment<meAttachment>`.
 
 .. _replicate-count:
 
@@ -326,9 +370,10 @@ adjust it properly through the XML.
    This attribute determines the ratio of frictional-to-normal constraint impedance for elliptic friction cones. The
    setting of solimp determines a single impedance value for all contact dimensions, which is then modulated by this
    attribute. Settings larger than 1 cause friction forces to be "harder" than normal forces, having the general effect
-   of preventing slip, without increasing the actual friction coefficient. For pyramidal friction cones the situation is
-   more complex because the pyramidal approximation mixes normal and frictional dimensions within each basis vector; it
-   is not recommended to use high impratio values with pyramidal cones.
+   of reducing :ref:`slow slippage<CSlowSlippage>` without increasing the actual friction coefficient or guaranteeing
+   exact sticking. For pyramidal friction cones the situation is more complex because the pyramidal approximation mixes
+   normal and frictional dimensions within each basis vector; it is not recommended to use high impratio values with
+   pyramidal cones.
 
 .. _option-gravity:
 
@@ -389,11 +434,12 @@ adjust it properly through the XML.
 
 .. _option-integrator:
 
-:at:`integrator`: :at-val:`[Euler, RK4, implicit, implicitfast], "Euler"`
+:at:`integrator`: :at-val:`[Euler, RK4, implicit, implicitfast, discrete], "Euler"`
    This attribute selects the numerical :ref:`integrator <geIntegration>` to be used. Currently the available
-   integrators are the semi-implicit Euler method, the fixed-step 4-th order Runge Kutta method, the
-   Implicit-in-velocity Euler method, and :at:`implicitfast`, which drops the Coriolis and centrifugal terms. See
-   :ref:`Numerical Integration<geIntegration>` for more details.
+   integrators are the semi-implicit Euler method, the fixed-step 4th-order Runge-Kutta method, the
+   implicit-in-velocity Euler method, :at:`implicitfast`, which drops the Coriolis and centrifugal terms, and
+   :at:`discrete`, a velocity-stepping integrator which unifies constraint solving and implicit position/velocity
+   updates in an effective inertia metric. See :ref:`Numerical Integration<geIntegration>` for more details.
 
 .. _option-cone:
 
@@ -418,16 +464,21 @@ adjust it properly through the XML.
 
 :at:`iterations`: :at-val:`int, "100"`
    Maximum number of iterations of the constraint solver. When the warmstart attribute of :ref:`flag <option-flag>` is
-   enabled (which is the default), accurate results are obtained with fewer iterations. Larger and more complex systems
-   with many interacting constraints require more iterations. Note that mjData.solver contains statistics about solver
-   convergence, also shown in the profiler.
+   enabled (which is the default), accurate results are obtained with fewer iterations; if the warmstarted solution
+   already satisfies the tolerance, the CG and Newton solvers terminate with zero iterations. Larger and more complex
+   systems with many interacting constraints require more iterations. Note that mjData.solver contains statistics about
+   solver convergence, also shown in the profiler.
 
 .. _option-tolerance:
 
 :at:`tolerance`: :at-val:`real, "1e-8"`
    Tolerance threshold used for early termination of the iterative solver. For PGS, the threshold is applied to the cost
    improvement between two iterations. For CG and Newton, it is applied to the smaller of the cost improvement and the
-   gradient norm. Set the tolerance to 0 to disable early termination.
+   gradient norm. For Newton, it is additionally applied to the Newton decrement :math:`\tfrac{1}{2} g^T H^{-1} g`, the
+   predicted cost improvement of the next iteration. Before the first iteration, CG and Newton also apply it to a
+   :ref:`convergence certificate<soAlgorithms>` of the warmstarted solution, possibly terminating with zero iterations.
+   The cost improvement and the gradient are scaled by the inverse trace of the inertia matrix, of the whole model or
+   of a constraint :ref:`island<soIsland>`. Set the tolerance to 0 to disable early termination.
 
 .. _option-ls_iterations:
 
@@ -444,9 +495,10 @@ adjust it properly through the XML.
 .. _option-noslip_iterations:
 
 :at:`noslip_iterations`: :at-val:`int, "0"`
-   Maximum number of iterations of the Noslip solver. This is a post-processing step executed after the main solver. It
+   Maximum number of iterations of the NoSlip solver. This is a post-processing step executed after the main solver. It
    uses a modified PGS method to suppress slip/drift in friction dimensions resulting from the soft-constraint model.
-   The default setting 0 disables this post-processing step.
+   The default setting 0 disables this post-processing step. See the :ref:`NoSlip solver<soNoSlip>` for its mechanics
+   and tradeoffs, and :ref:`slow slippage<CSlowSlippage>` for practical guidance.
 
 .. _option-noslip_tolerance:
 
@@ -455,7 +507,7 @@ adjust it properly through the XML.
 
 .. _option-ccd_iterations:
 
-:at:`ccd_iterations`: :at-val:`int, "50"`
+:at:`ccd_iterations`: :at-val:`int, "35"`
    Maximum number of iterations of the algorithm used for convex collisions. This rarely needs to be adjusted,
    except in situations where some geoms have very large aspect ratios.
 
@@ -466,7 +518,7 @@ adjust it properly through the XML.
 
 .. _option-sleep_tolerance:
 
-:at:`sleep_tolerance`: :at-val:`real, "1e-4"`
+:at:`sleep_tolerance`: :at-val:`real, "1e-3"`
    Velocity tolerance below which :ref:`sleeping<Sleeping>` is allowed.
 
 .. _option-sdf_iterations:
@@ -492,6 +544,33 @@ adjust it properly through the XML.
    groups are enabled. See `example model
    <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/actuation/actuator_group_disable.xml>`__
    and associated screen-capture on the right.
+
+.. _option-fricmix:
+
+:at:`fricmix`: :at-val:`[max, geometric, min], "max"`
+   Rule used to combine the friction coefficients of two colliding elements (geoms or flexes) with equal
+   :at:`priority`:
+
+   - :at-val:`max`: element-wise maximum :math:`\max(f_1, f_2)` (default).
+   - :at-val:`geometric`: element-wise geometric mean :math:`\sqrt{f_1 f_2}`.
+   - :at-val:`min`: element-wise minimum :math:`\min(f_1, f_2)`.
+
+   See :ref:`Contact parameters <CContact>`.
+
+.. _option-solmix:
+
+:at:`solmix`: :at-val:`[average, series], "average"`
+   Rule used to combine the :at:`solref` and :at:`solimp` parameters of two colliding elements (geoms or flexes) with
+   equal :at:`priority` (and compiled :ref:`pair <contact-pair>` elements whose :at:`solref` or :at:`solimp` is left
+   undefined); see :ref:`Contact parameters <solmixing>` for full mathematical details:
+
+   - :at-val:`average`: legacy element-wise arithmetic average for standard :at:`solref` and :at:`solimp`, and
+     element-wise minimum for direct or mixed-format :at:`solref` (default).
+   - :at-val:`series`: viscoelastic series compliance (softer surface dominates). Unifies standard and direct
+     :at:`solref` in :math:`(k, b)` space, combines stiffness via the harmonic mean, weights the damping ratio by each
+     surface's share of strain energy, averages deformation compliance :math:`R` (equivalently the *harmonic* mean of
+     :math:`d_0, d_\mathrm{w}`, preserving smooth :math:`d_0 = 0` contact onset), and averages the sigmoid shape
+     parameters (:math:`\text{width}`, :math:`\text{midpoint}`, :math:`\text{power}`) arithmetically.
 
 .. _option-flag:
 
@@ -536,7 +615,7 @@ from its default.
 .. _option-flag-spring:
 
 :at:`spring`: :at-val:`[disable, enable], "enable"`
-   This flag disables passive joint and tendon springs. If passive :ref:`damper <option-flag-damper>` forces are
+   This flag disables passive joint, tendon and flex springs. If passive :ref:`damper <option-flag-damper>` forces are
    also disabled, **all** passive forces are disabled, including gravity compensation, fluid forces, forces computed by
    the :ref:`mjcb_passive` callback, and forces computed by :ref:`plugins <exPlugin>` when passed the
    :ref:`mjPLUGIN_PASSIVE<mjtPluginCapabilityBit>` capability flag.
@@ -544,9 +623,9 @@ from its default.
 .. _option-flag-damper:
 
 :at:`damper`: :at-val:`[disable, enable], "enable"`
-   This flag disables passive joint and tendon dampers. If passive :ref:`spring <option-flag-spring>` forces are also
-   disabled, **all** passive forces are disabled, including gravity compensation, fluid forces, forces computed by the
-   :ref:`mjcb_passive` callback, and forces computed by :ref:`plugins <exPlugin>` when passed the
+   This flag disables passive joint, tendon and flex dampers. If passive :ref:`spring <option-flag-spring>` forces are
+   also disabled, **all** passive forces are disabled, including gravity compensation, fluid forces, forces computed by
+   the :ref:`mjcb_passive` callback, and forces computed by :ref:`plugins <exPlugin>` when passed the
    :ref:`mjPLUGIN_PASSIVE<mjtPluginCapabilityBit>` capability flag.
 
 .. _option-flag-gravity:
@@ -587,7 +666,9 @@ from its default.
    This flag enables a safety mechanism that prevents instabilities due to solref[0] being too small compared to the
    simulation timestep. Recall that solref[0] is the stiffness of the virtual spring-damper used for constraint
    stabilization. If this setting is enabled, the solver uses max(solref[0], 2*timestep) in place of solref[0]
-   separately for each active constraint.
+   separately for each active constraint. Under the :ref:`discrete<geIntegrators>` integrator, the flag instead
+   replaces contact and limit rows whose spring the timestep cannot resolve (solref[0]*solref[1] < timestep) by the
+   stiffest zero-restitution row for the timestep, keeping the authored damping ratio.
 
 .. _option-flag-sensor:
 
@@ -657,22 +738,13 @@ from its default.
 .. _option-flag-invdiscrete:
 
 :at:`invdiscrete`: :at-val:`[disable, enable], "disable"`
-   This dual-purpose flag enables discrete-time inverse dynamics and disables :ref:`midpoint integration<geMidpoint>`.
-
-   Enable discrete-time inverse dynamics
-     This flag **enables** discrete-time inverse dynamics with :ref:`mj_inverse` for all
-     :ref:`integrators<option-integrator>` other than ``RK4``. Recall from the :ref:`numerical
-     integration<geIntegration>` section that the one-step integrators (``Euler``, ``implicit`` and ``implicitfast``),
-     modify the mass matrix :math:`M \rightarrow M-hD`. This implies that finite-differenced accelerations
-     :math:`(v_{t+h} - v_t)/h` will not correspond to the continuous-time acceleration ``mjData.qacc``. When this flag
-     is enabled, :ref:`mj_inverse` will interpret ``qacc`` as having been computed from the difference of two sequential
-     velocities, and undo the above modification.
-
-   Disable midpoint integration
-     Additionally and relatedly, this flag **disables** :ref:`midpoint integration<geMidpoint>` for free bodies, which
-     would otherwise break the linear relationship between finite-differenced velocities and forces assumed by discrete
-     inverse dynamics. Note that disabling midpoint integration might be useful for debugging or for other reasons,
-     regardless or whether inverse dynamics are used.
+   This flag enables discrete-time inverse dynamics with :ref:`mj_inverse` for all
+   :ref:`integrators<option-integrator>` other than ``RK4``. Recall from the
+   :ref:`numerical integration<geIntegration>` section that the one-step integrators (``Euler``, ``implicit`` and
+   ``implicitfast``), modify the mass matrix :math:`M \rightarrow M-hD`. This implies that finite-differenced
+   accelerations :math:`(v_{t+h} - v_t)/h` will not correspond to the continuous-time acceleration ``mjData.qacc``.
+   When this flag is enabled, :ref:`mj_inverse` will interpret ``qacc`` as having been computed from the difference of
+   two sequential velocities, and undo the above modification.
 
 
 .. _option-flag-multiccd:
@@ -711,6 +783,54 @@ from its default.
    constraint quality, particularly in models with highly anisotropic body inertias or bodies operating far from the
    initial configuration ``qpos0``.
 
+   Under the ``discrete`` :ref:`integrator<option-integrator>`, the exact diagonal is computed against the factored
+   backbone of the effective metric :math:`\widehat{M}`; tendon, actuator and flex couplings are not included.
+
+.. _option-flag-ipc:
+
+:at:`ipc`: :at-val:`[disable, enable], "disable"`
+   This flag selects the IPC contact mode of the ``discrete`` :ref:`integrator<option-integrator>`; it is an error
+   with any other integrator. The mode is experimental. It keeps contact multipliers in :ref:`mjData` across steps
+   that no :ref:`state specification<mjtState>` covers, so :ref:`mj_getState` and :ref:`mj_setState` do not capture
+   its full state and exact replay from a saved state is not supported. The mode solves its subproblems with a primal
+   solver (``Newton`` by default, or ``CG``), so :ref:`solver<option-solver>` cannot be ``PGS``, and it cannot be
+   combined with the ``fwdinv`` or ``sleep`` flags. It applies model-wide: every flex the mode supports has its contact
+   solved this way. Contacts between two supported flexes, and between a supported flex and a static plane, sphere,
+   capsule, box or mesh, are resolved by the mode and the collision pipeline does not generate them; contacts with
+   moving bodies and with the other geom types keep their constraint rows. Pairs with combined ``condim >= 3`` carry
+   isotropic lagged Coulomb sliding friction using the pair's first ``friction`` coefficient (regularized below
+   ``1e-3`` m/s and evaluated from the normal load and slip velocity at the start of the step); ``condim="1"`` keeps a
+   pair frictionless, and torsional and rolling friction are not modelled.
+   The usual collision filtering applies to the pairs the mode resolves: none with the ``contact`` flag disabled, the
+   contype/conaffinity rule of contact :ref:`selection<coSelection>` between a flex and a geom or between two flexes,
+   and each flex's ``selfcollide`` for its self-contact. A pinned flex vertex may ride a static body or a body reached
+   through slide joints only, whose points move on the straight segments the mode sweeps; a hinge, ball or free joint
+   on that chain is an error. The mode assumes metre-scale models with millimetre-thick flexes: its detection band, rest
+   gap between flex surfaces and convergence speed are fixed at 3 mm, 1 mm and 0.05 m/s.
+   Contact is passive under this flag whatever :ref:`passive<flex-contact-passive>` says, since the flag replaces
+   the penalty form of passive contact — the same contact law with the multiplier held at zero — with the
+   augmented-Lagrangian solve, rather than returning any flex to the constraint solver. Flex contact is solved by a
+   barrier-free augmented-Lagrangian outer loop around the discrete solve: each step minimizes an incremental
+   potential subject to linearized contact constraints, carried as one-sided rows of the constraint solver whose
+   multipliers are updated between solves, re-linearizing contact at trial positions, and every committed position
+   update is verified intersection-free by continuous collision detection, so flex contact cannot tunnel. Rigid bodies
+   are carried through the same position-level step with their contacts kept in the constraint solver, and a model
+   without 2D flexes takes that step as well. Supported for dim-2 flexes: a flex with edge equality constraints keeps
+   its elasticity in the constraint solver, while :ref:`elastic2d<flex-elasticity-elastic2d>` elasticity is integrated
+   implicitly through the effective metric.
+   Under this flag the constraint stage of :ref:`mj_forward` is skipped for a model with a 2D flex: after
+   :ref:`mj_forward`, ``mjData.qacc`` holds the free-flight acceleration and the acceleration-stage sensors are
+   computed from it. The step recomputes those sensors from its own acceleration and constraint force before it
+   commits, so after :ref:`mj_step` they read as under the plain ``discrete`` integrator; a user or plugin sensor
+   at the acceleration stage is evaluated twice per step. Inverse dynamics is not supported.
+
+.. _option-flag-speculative:
+
+:at:`speculative`: :at-val:`[disable, enable], "disable"`
+   This flag enables speculative contacts for fast-moving convex geoms, adding contacts before impact to prevent
+   tunneling through thin obstacles within a single timestep. See :ref:`speculative contacts<coSpeculative>` for more
+   details.
+
 .. _compiler:
 
 **compiler** |*|
@@ -745,11 +865,12 @@ has any effect. The settings here are global and apply to the entire model.
 .. _compiler-settotalmass:
 
 :at:`settotalmass`: :at-val:`real, "-1"`
-   If this value is positive, the compiler will scale the masses and inertias of all bodies in the model, so that the
-   total mass equals the value specified here. The world body has mass 0 and does not participate in any mass-related
-   computations. This scaling is performed last, after all other operations affecting the body mass and inertia. The
-   same scaling operation can be applied at runtime to the compiled mjModel with the function
-   :ref:`mj_setTotalmass`.
+   This attribute is deprecated and will be removed in a future release; compiling a model which sets it gives a
+   warning. If this value is positive, the compiler will scale the masses and inertias of all bodies in the model, so
+   that the total mass equals the value specified here. The world body has mass 0 and does not participate in any
+   mass-related computations. This scaling is performed last, after all other operations affecting the body mass and
+   inertia. The same scaling operation can be applied at runtime to the compiled mjModel with the function
+   :ref:`mj_setTotalmass`, followed by :ref:`mj_setConst`.
 
 .. _compiler-balanceinertia:
 
@@ -763,7 +884,9 @@ has any effect. The settings here are global and apply to the entire model.
 
 :at:`strippath`: :at-val:`[false, true], "false"`
    When this attribute is "true", the parser will remove any path information in file names specified in the model. This
-   is useful for loading models created on a different system using a different directory structure.
+   is useful for loading models created on a different system using a different directory structure. File names that
+   match a registered :ref:`resource provider<exProvider>` (for example ``custom://path/to/file.obj``) are not
+   filesystem paths and are left untouched, so the provider receives the full name.
 
 .. _compiler-coordinate:
 
@@ -830,18 +953,24 @@ has any effect. The settings here are global and apply to the entire model.
    This attribute instructs the compiler to discard all model elements which are purely visual and have no effect on the
    physics (with one exception, see below). This often enables smaller :ref:`mjModel` structs and faster simulation.
 
-   - All materials are discarded.
-   - All textures are discarded.
+   - All materials and textures are discarded, unless they are referenced by a sensor or a custom
+     :ref:`tuple<custom-tuple>`.
    - All geoms with :ref:`contype<body-geom-contype>` |-| = |-| :ref:`conaffinity<body-geom-conaffinity>` |-| =0 are
-     discarded, if they are not referenced in another MJCF element. If a discarded geom was used for inferring body
-     inertia, an explicit :ref:`inertial<body-inertial>` element is added to the body.
-   - All meshes which are not referenced by any geom (in particular those discarded above) are discarded.
+     discarded, if they are not referenced in another MJCF element and do not use the ellipsoid
+     :ref:`fluid model<body-geom-fluidshape>`. If a discarded geom was used for inferring body inertia, an explicit
+     :ref:`inertial<body-inertial>` element is added to the body. This is not possible when
+     :ref:`inertiafromgeom<compiler-inertiafromgeom>` is "true", which is then a compilation error.
+   - All meshes which are not used by a remaining geom or by a site, and are not referenced in another MJCF element,
+     are discarded (in particular those of the geoms discarded above).
 
    The resulting compiled model will have exactly the same dynamics as the original model. The only engine-level
    computation which might change is the output of :ref:`raycasting<mj_ray>` computations, as used for example by
    :ref:`rangefinder<sensor-rangefinder>` sensors, since raycasting reports distances to visual geoms. When visualizing
    models compiled with this flag, it is important to remember that collision geoms are often placed in a
    :ref:`group<body-geom-group>` which is invisible by default.
+
+   Discarding is an operation on the model itself, :ref:`mjs_discardVisual`, which is applied before compiling. A model
+   which is saved or compiled again afterwards is the one without the visual elements.
 
 .. _compiler-usethread:
 
@@ -857,6 +986,19 @@ has any effect. The settings here are global and apply to the entire model.
 
    - They are referenced by another element in the model.
    - They contain a site which is referenced by a :ref:`force<sensor-force>` or :ref:`torque<sensor-torque>` sensor.
+   - Their :ref:`fuse<body-fuse>` attribute is "false".
+   - They have a :ref:`plugin<body-plugin>` or a :ref:`sleep<body-sleep>` policy.
+   - They have mass, and either a :ref:`gravcomp<body-gravcomp>` different from that of their parent, or the model is in
+     a fluid (non-zero :ref:`density<option-density>` or :ref:`viscosity<option-viscosity>`); in a fluid, bodies with
+     an ellipsoid-fluid geom are kept too.
+   - :ref:`inertiafromgeom<compiler-inertiafromgeom>` is "true" and the compiler adjusted their inertia or their
+     parent's (:ref:`boundmass<compiler-boundmass>`, :ref:`boundinertia<compiler-boundinertia>`,
+     :ref:`balanceinertia<compiler-balanceinertia>`), so that the geoms of both in one body would have a different
+     inertia.
+
+   Fusing is an operation on the model itself, :ref:`mjs_fuseStatic`, which is applied before compiling: each fused
+   body becomes a :ref:`frame<frame>` in its parent. A model which is saved or compiled again afterwards is the fused
+   one.
 
    This optimization is particularly useful when importing URDF models which often have many dummy bodies, but can also
    be used to optimize MJCF models. After optimization, the new model has identical kinematics and dynamics as the
@@ -900,6 +1042,24 @@ has any effect. The settings here are global and apply to the entire model.
 :at:`saveinertial`: :at-val:`[false, true], "false"`
    If set to "true", the compiler will save explicit :ref:`inertial <body-inertial>` clauses for all bodies.
 
+.. _compiler-savecompiled:
+
+:at:`savecompiled`: :at-val:`[false, true], "true"`
+   This attribute and the next one say how the model is saved as MJCF; like :at:`saveinertial`, they are not saved
+   themselves. If "true", the values which compilation made of the model are saved: for example the size of a geom
+   which was fitted to a mesh, or the pose of a body after :ref:`alignment<compiler-alignfree>` with its free joint.
+   If "false", the model is saved as it is written in the :ref:`mjSpec`, and the saved file compiles to the same
+   model; the spec need not have been compiled.
+
+.. _compiler-savecanonical:
+
+:at:`savecanonical`: :at-val:`[false, true], "true"`
+   If "true", orientations are saved as quaternions, angles in radians, sizes and poses which were given with
+   :at:`fromto` as :at:`size`, :at:`pos` and :at:`quat`, a :at:`fullinertia` as :at:`diaginertia` and :at:`quat`, and
+   every actuator as :el:`general`. If "false", they are saved in the notation in which they were written. This
+   attribute has an effect only if :ref:`savecompiled<compiler-savecompiled>` is "false": compiled values are always
+   saved in the canonical notation.
+
 .. _compiler-conflict:
 
 :at:`conflict`: :at-val:`[warning, merge, error], "warning"`
@@ -920,6 +1080,18 @@ has any effect. The settings here are global and apply to the entire model.
    :at-val:`error`
       Any conflict between authored values results in a compile error. This is the strictest mode and is useful for
       detecting unintended attribute mismatches.
+
+.. _compiler-passthrough:
+
+:at:`passthrough`: :at-val:`[none, textures], "none"`
+   Which assets the compiler leaves :ref:`by reference<CAssetReference>` instead of loading into :ref:`mjModel`. With
+   "textures", a texture loaded from a single file is not read: the model holds its resolved path and the parameters a
+   consumer needs to load it, and no pixels. Textures which the compiler would transform (flipped, composite
+   :ref:`grids<asset-texture-gridsize>`, six :ref:`separate files<asset-texture-fileright>`), procedural textures,
+   textures given as a buffer and files served from memory by a :ref:`virtual file system<Virtualfilesystem>` stay
+   embedded. The per-texture :ref:`embed<asset-texture-embed>` attribute overrides this policy. The policy is that of
+   the model being compiled, so it also applies to the textures of :ref:`attached<body-attach>` models. Only textures
+   can be by reference for now; other asset types will be added to the list of values.
 
 .. _compiler-lengthrange:
 
@@ -945,7 +1117,8 @@ disable length range computations altogether, include this element and set mode=
    value will be used and the automatic computation will be skipped. The range is considered defined if the first number
    is smaller than the second number. The only reason to set this attribute to "false" is to force re-computation of
    actuator length ranges - which is needed when the model geometry is modified. Note that the automatic computation
-   relies on simulation and can be slow, so saving the model and using the existing values when possible is recommended.
+   relies on simulation and can be slow, so saving the model with the values which compilation made
+   (:ref:`savecompiled<compiler-savecompiled>`) and using the existing values when possible is recommended.
 
 .. _compiler-lengthrange-uselimit:
 
@@ -1030,7 +1203,9 @@ compilation.
    This attribute specifies the size of memory allocated for dynamic arrays in the ``mjData.arena`` memory space, in
    bytes. The default setting of ``-1`` instructs the compiler to guess how much space to allocate. Appending the digits
    with one of the letters {K, M, G, T, P, E} sets the unit to be {kilo, mega, giga, tera, peta, exa}-byte,
-   respectively. Thus "16M" means "allocate 16 megabytes of ``arena`` memory".
+   respectively. Thus "16M" means "allocate 16 megabytes of ``arena`` memory". If the Newton solver runs out of
+   ``arena`` memory while building its Hessian or Cholesky factor (for example under heavy flex contact fill-in), it
+   raises ``mjWARN_CNSTRFULL`` and falls back to CG for that step; increase ``memory`` if this warning persists.
    See the :ref:`Memory allocation <CSize>` section for details.
 
 .. _size-njmax:
@@ -1131,9 +1306,11 @@ parameters.
 .. _statistic-meaninertia:
 
 :at:`meaninertia`: :at-val:`real, optional`
-   If this attribute is specified, it replaces the value of mjModel.stat.meaninertia computed by the compiler. The
-   computed value is the average diagonal element of the joint-space inertia matrix when the model is in qpos0. At
-   runtime this value scales the solver cost and gradient used for early termination.
+   This attribute is deprecated and will be removed in a future release; compiling a model which sets it gives a
+   warning. If it is specified, it replaces the value of mjModel.stat.meaninertia computed by the compiler. The
+   computed value is the average diagonal element of the joint-space inertia matrix when the model is in qpos0. It
+   does not affect simulation: the solvers scale their termination criteria by the trace of the current inertia
+   matrix, see :ref:`tolerance<option-tolerance>`.
 
 .. _statistic-meansize:
 
@@ -1373,15 +1550,21 @@ The full list of processing steps applied by the compiler to each mesh is as fol
 
 .. _asset-mesh-texcoord:
 
-:at:`texcoord`: :at-val:`real(2*nvert), optional`
-   Vertex 2D texture coordinates, which are numbers between 0 and 1. If specified, the number of texture coordinate
-   pairs must equal the number of vertices.
+:at:`texcoord`: :at-val:`real(2*ntexcoord), optional`
+   2D texture coordinates, which are numbers between 0 and 1. If :at:`facetexcoord` is omitted, the number of texture
+   coordinate pairs must equal the number of vertices.
 
 .. _asset-mesh-face:
 
 :at:`face`: :at-val:`int(3*nface), optional`
    Faces of the mesh. Each face is a sequence of 3 vertex indices, in counter-clockwise order. The indices must be
    integers between 0 and nvert-1.
+
+.. _asset-mesh-facetexcoord:
+
+:at:`facetexcoord`: :at-val:`int(3*nface), optional`
+   Texture coordinate indices for each face corner, corresponding to :at:`face`. Each index must be an integer between
+   0 and ntexcoord-1. If omitted, texture coordinates are assumed to be per-vertex and indexed by :at:`face`.
 
 .. _asset-mesh-refpos:
 
@@ -1490,11 +1673,58 @@ The full list of processing steps applied by the compiler to each mesh is as fol
       **res_x**: integer > 0: The horizontal resolution of the plate.
       |br| **res_y**: integer > 0: The vertical resolution of the plate.
 
+   :at-val:`grid` (count[3], spacing[3], [dim])
+      A regular grid of vertices. If ``dim`` is 3 (default), creates a volumetric tetrahedral mesh. If ``dim`` is 2,
+      creates a triangulated 2D surface mesh.
+
+      **count**: 3 integers > 0: Number of vertices along each axis; must be 1 along the axes beyond ``dim``.
+      |br| **spacing**: 3 reals: Spacing between grid points along each axis.
+      |br| **dim**: optional integer in [2, 3] (default 3): Mesh dimensionality.
+
+   :at-val:`box` (count[3], spacing[3], [dim])
+      A procedural box mesh. If ``dim`` is 3 (default), creates a volumetric tetrahedral mesh. If ``dim`` is 2,
+      creates an open-top triangular surface mesh (the ``+z`` face is omitted).
+
+      **count**: 3 integers >= 2: Grid resolution along each axis.
+      |br| **spacing**: 3 reals: Spacing along each axis.
+      |br| **dim**: optional integer in [2, 3] (default 3): Mesh dimensionality.
+
+   :at-val:`cylinder` (count[3], spacing[3], [dim])
+      A procedural cylinder mesh. If ``dim`` is 3 (default), creates a volumetric tetrahedral mesh. If ``dim`` is 2,
+      creates an open-top triangular surface mesh (the ``+z`` face is omitted).
+
+      **count**: 3 integers >= 2: Grid resolution along each axis.
+      |br| **spacing**: 3 reals: Spacing along each axis.
+      |br| **dim**: optional integer in [2, 3] (default 3): Mesh dimensionality.
+
+   :at-val:`ellipsoid` (count[3], spacing[3], [dim])
+      A procedural ellipsoid mesh. If ``dim`` is 3 (default), creates a volumetric tetrahedral mesh. If ``dim`` is 2,
+      creates an open-top triangular surface mesh (the ``+z`` face is omitted).
+
+      **count**: 3 integers >= 2: Grid resolution along each axis.
+      |br| **spacing**: 3 reals: Spacing along each axis.
+      |br| **dim**: optional integer in [2, 3] (default 3): Mesh dimensionality.
+
+   :at-val:`square` (count[3], spacing[3])
+      A 2D triangulated square surface mesh.
+
+      **count**: 3 integers (first 2 must be > 0, last must be 1): Number of vertices along the x and y axes.
+      |br| **spacing**: 3 reals: Spacing along each axis.
+
+   :at-val:`disc` (count[3], spacing[3])
+      A 2D triangulated disc surface mesh.
+
+      **count**: 3 integers (first 2 must be > 0, last must be 1): Number of vertices along the radial and angular
+      directions.
+      |br| **spacing**: 3 reals: Spacing along each axis.
+
 .. _asset-mesh-params:
 
 :at:`params`: :at-val:`real(nparam), optional`
    The parameters used to generate a builtin mesh. The number and type of parameters and their semantic depends on the
-   mesh type. See :ref:`mesh/builtin<asset-mesh-builtin>` for details.
+   mesh type. See :ref:`mesh/builtin<asset-mesh-builtin>` for details. The ``square`` and ``disc`` types, and the
+   ``grid``, ``box``, ``cylinder`` and ``ellipsoid`` types with ``dim`` < 3, change a :at-val:`legacy`
+   :ref:`inertia<asset-mesh-inertia>` (including an explicit one) to :at-val:`shell`, since they have no volume.
 
 .. _asset-mesh-material:
 
@@ -1658,18 +1888,9 @@ The texture data can be loaded from files or can be generated by the compiler as
 different texture types require different parameters, only a subset of the attributes below are used for any given
 texture. Provisions are provided for loading cube and skybox textures from individual image files.
 
-Three file formats are supported for loading textures: PNG, KTX, and a custom MuJoCo texture format. The
-loader will use the extension of the file name to determine which format to use, defaulting to the custom format if
-the extension is not recognized. Alternatively, the content_type attribute can be used to specify the format
-explicitly. Only ``image/png``, ``image/ktx``, or ``image/vnd.mujoco.texture`` are supported.
-
-The custom MuJoCo format is assumed to be a binary file containing the following data:
-
-.. code:: Text
-
-       (int32)   width
-       (int32)   height
-       (byte)    rgb_data[3*width*height]
+Two file formats are supported for loading textures: PNG and KTX. The loader will use the extension of the file name to
+determine which format to use. Alternatively, the content_type attribute can be used to specify the format explicitly.
+Only ``image/png`` and ``image/ktx`` are supported.
 
 .. _asset-texture-name:
 
@@ -1678,6 +1899,11 @@ The custom MuJoCo format is assumed to be a binary file containing the following
    a single file with the file attribute, the explicit name can be omitted and the file name (without the path and
    extension) becomes the texture name. If the name after parsing is empty and the texture type is not "skybox", the
    compiler will generate an error.
+
+.. _asset-texture-class:
+
+:at:`class`: :at-val:`string, optional`
+   Defaults class for setting unspecified attributes.
 
 .. _asset-texture-type:
 
@@ -1692,7 +1918,7 @@ The custom MuJoCo format is assumed to be a binary file containing the following
    corresponding texture color. The six square images defining the cube can be the same or different; if they are the
    same, only one copy is stored in mjModel. There are four mechanisms for specifying the texture data:
 
-   #. Single file (PNG or custom) specified with the file attribute, containing a square image which is repeated on each
+   #. Single file (PNG or KTX) specified with the file attribute, containing a square image which is repeated on each
       side of the cube. This is the most common approach. If for example the goal is to create the appearance of wood,
       repeating the same image on all sides is sufficient.
    #. Single file containing a composite image from which the six squares are extracted by the compiler. The layout of
@@ -1727,8 +1953,7 @@ The custom MuJoCo format is assumed to be a binary file containing the following
 :at:`content_type`: :at-val:`string, optional`
    If the file attribute is specified, then this sets the
    `Media Type <https://www.iana.org/assignments/media-types/media-types.xhtml>`_ (formerly known as MIME types) of the
-   file to be loaded. Any filename extensions will be ignored.  Currently ``image/png``, ``image/ktx``, and
-   ``image/vnd.mujoco.texture`` are supported.
+   file to be loaded. Any filename extensions will be ignored.  Currently ``image/png`` and ``image/ktx`` are supported.
 
 .. _asset-texture-file:
 
@@ -1758,13 +1983,14 @@ The custom MuJoCo format is assumed to be a binary file containing the following
    specifies which grid cells are used and which side of the cube they correspond to. There are many skybox textures
    available online as composite images, but they do not use the same convention, which is why we have designed a
    flexible mechanism for decoding them. The string specified here must be composed of characters from the set {'.',
-   'R', 'L', 'U', 'D', 'F', 'B'}. The number of characters must equal the product of the two grid sizes. The grid is
-   scanned in row-major order. The '.' character denotes an unused cell. The other characters are the first letters of
-   Right, Left, Up, Down, Front, Back; see below for coordinate frame description. If the symbol for a given side
-   appears more than once, the last definition is used. If a given side is omitted, it is filled with the color
-   specified by the rgb1 attribute. For example, the desert landscape below can be loaded as a skybox or a cube map
-   using gridsize = "3 4" and gridlayout = ".U..LFRB.D.." The full-resolution image file without the markings can be
-   downloaded `here <_static/desert.png>`__.
+   'R', 'L', 'U', 'D', 'F', 'B'}. The number of characters must equal the product of the two grid sizes. Setting
+   :at:`gridsize` to a value that differs from the inherited default without specifying :at:`gridlayout` resets
+   :at:`gridlayout` to all ``'.'``. The grid is scanned in row-major order. The '.' character denotes an unused cell.
+   The other characters are the first letters of Right, Left, Up, Down, Front, Back; see below for coordinate frame
+   description. If the symbol for a given side appears more than once, the last definition is used. If a given side is
+   omitted, it is filled with the color specified by the rgb1 attribute. For example, the desert landscape below can be
+   loaded as a skybox or a cube map using gridsize = "3 4" and gridlayout = ".U..LFRB.D.." The full-resolution image
+   file without the markings can be downloaded `here <_static/desert.png>`__.
 
 .. _asset-texture-fileright:
 
@@ -1830,8 +2056,8 @@ The custom MuJoCo format is assumed to be a binary file containing the following
 :at:`mark`: :at-val:`[none, edge, cross, random], "none"`
    Procedural textures can be marked with the markrgb color, on top of the colors determined by the builtin type. "edge"
    means that the edges of all texture images are marked. "cross" means that a cross is marked in the middle of each
-   image. "random" means that randomly chosen pixels are marked. All markings are one-pixel wide, thus the markings
-   appear larger and more diffuse on smaller textures.
+   image. "random" means that randomly chosen pixels are marked. All markings are either one or two pixels wide, thus
+   the markings may appear larger and more diffuse on smaller textures.
 
 .. _asset-texture-markrgb:
 
@@ -1874,7 +2100,18 @@ The custom MuJoCo format is assumed to be a binary file containing the following
 
 :at:`nchannel`: :at-val:`int, "3"`
    The number of channels in the texture image file. This allows loading 4-channel textures (RGBA) or single-channel
-   textures (e.g., for Physics-Based Rendering properties such as roughness or metallic).
+   textures (e.g., for Physics-Based Rendering properties such as roughness or metallic). Procedural, cube and skybox
+   textures must have 3 channels.
+
+.. _asset-texture-embed:
+
+:at:`embed`: :at-val:`[false, true, auto], "auto"`
+   Whether the pixels of this texture are in :ref:`mjModel` or the texture is left :ref:`by reference<CAssetReference>`.
+   "auto" follows the :ref:`passthrough<compiler-passthrough>` policy of the compiler. "true" keeps the pixels in the
+   model whatever the policy says, for example for a texture which is written into at runtime. "false" asks for the
+   texture to be by reference whatever the policy says, and is a compile error for a texture which cannot be: one which
+   is procedural, given as a buffer or as six separate files, flipped, a composite grid, or whose file is served from
+   memory by a :ref:`virtual file system<Virtualfilesystem>`.
 
 
 .. _asset-material:
@@ -2095,7 +2332,10 @@ defined. Its body name is automatically defined as "world".
    time step. The size of these arrays is adjusted by the compiler so as to match the number of mocap bodies in the
    model. This mechanism can be used to stream motion capture data into the simulation. Mocap bodies can also be moved
    via mouse perturbations in the interactive visualizer, even in dynamic simulation mode. This can be useful for
-   creating props with adjustable position and orientation.
+   creating props with adjustable position and orientation. Mocap bodies are the weld root of their own kinematic
+   subtree rather than being welded to the world: their children receive standard parent-child collision filtering,
+   they do not generate contacts with static geometry, and contact with a mocap body wakes
+   :ref:`sleeping<Sleeping>` bodies. See :ref:`mocap bodies<CMocap>` for more details.
 
 .. _body-pos:
 
@@ -2146,11 +2386,44 @@ defined. Its body name is automatically defined as "world".
    can be expensive. Trees initialized as sleeping can be placed in unstable configurations like deep penetration or in
    mid-air, but will only move when woken up. Also note that this policy can fail. For example if a tree marked as
    sleep="init" is in contact with a tree not marked as such (i.e., they are in the same :ref:`island<soIsland>`) then
-   it is impossible to put the tree to sleep; such `models
-   <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/sleep/init_island_fail.xml>`__ will lead to
-   a compilation error.
+   it is impossible to put the tree to sleep; for such `models
+   <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/sleep/init_island_fail.xml>`__ a warning
+   is issued and the trees which could not be slept start awake.
 
    See :ref:`implementation notes<siSleep>` for more details.
+
+.. _body-simple:
+
+:at:`simple`: :at-val:`[false, auto], "auto"`
+   Controls the *simple body* optimization. When a body qualifies as "simple", its inertial matrix block in the mass
+   matrix is diagonal, representing independent translational and rotational degrees of freedom. The optimization
+   omits storing of the zero-valued off-diagonal entries, reducing memory footprint and computation.
+
+   A body qualifies for this optimization if it satisfies all of the following:
+
+   - **Inertial frame alignment**: The body's inertial frame coincides with its body frame.
+   - **Kinematic root**: The body's parent is either the world body or a static body.
+   - **Leaf body**: The body is a leaf node in the kinematic tree (it has no child bodies).
+   - **Origin-centered joints**: All joints belonging to this body must reside at the body's origin.
+   - **Aligned joint axes**: Any hinge or slide joint axes must be aligned with the local coordinate axes, slide joints
+     must not share an axis, and at most one joint with rotational degrees of freedom (hinge or ball) is permitted.
+   - **No inertia-bearing tendons**: The body must not contain sites or geoms used as wrap objects by any tendon that
+     has non-zero :ref:`armature<tendon-spatial-armature>`.
+
+   Setting this attribute to :at-val:`false` disables the optimization for this body. This is necessary for domain
+   randomization workflows where model parameters (such as joint/inertial offsets or angles) are perturbed dynamically
+   during simulation and updated via :ref:`mj_setConst`. Because a body compiled with the simple optimization active
+   cannot dynamically lose its simple state at runtime (which would require reallocation of sparse matrix structures),
+   any runtime parameter change that violates the simple conditions will trigger a validation error unless
+   ``simple="false"`` was explicitly declared in the XML.
+
+.. _body-fuse:
+
+:at:`fuse`: :at-val:`[false, auto], "auto"`
+   Whether this body can be fused with its parent when static bodies are fused, by the
+   :ref:`fusestatic<compiler-fusestatic>` compiler option or by :ref:`mjs_fuseStatic`. With the default :at-val:`auto`
+   a static body is fused unless one of the conditions listed there prevents it. Setting this attribute to
+   :at-val:`false` keeps the body.
 
 .. _body-user:
 
@@ -2164,8 +2437,10 @@ defined. Its body name is automatically defined as "world".
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 This element specifies the mass and inertial properties of the body. If this element is not included in a given body,
-the inertial properties are inferred from the geoms attached to the body. When a compiled MJCF model is saved, the XML
-writer saves the inertial properties explicitly using this element, even if they were inferred from geoms. The inertial
+the inertial properties are inferred from the geoms attached to the body. A saved model has this element where it was
+written; the inferred properties are saved with it as well when :ref:`saveinertial<compiler-saveinertial>` is set, and
+in a model saved with the values which compilation made (:ref:`savecompiled<compiler-savecompiled>`, the default) also
+when :ref:`settotalmass<compiler-settotalmass>` scaled them or the saved file would not infer them again. The inertial
 frame is such that its center coincides with the center of mass of the body, and its axes coincide with the principal
 axes of inertia of the body. Thus the inertia matrix is diagonal in this frame.
 
@@ -2210,7 +2485,8 @@ axes of inertia of the body. Thus the inertia matrix is diagonal in this frame.
    Full inertia matrix M. Since M is 3-by-3 and symmetric, it is specified using only 6 numbers in the following order:
    M(1,1), M(2,2), M(3,3), M(1,2), M(1,3), M(2,3). The compiler computes the eigenvalue decomposition of M and sets the
    frame orientation and diagonal inertia accordingly. If non-positive eigenvalues are encountered (i.e., if M is not
-   positive definite) a compile error is generated.
+   positive definite) a compile error is generated, unless :ref:`boundinertia<compiler-boundinertia>` is positive, in
+   which case the eigenvalues are bounded below by it.
 
 
 .. _body-joint:
@@ -2339,10 +2615,11 @@ rotations as unit quaternions.
 .. _body-joint-actuatorfrcrange:
 
 :at:`actuatorfrcrange`: :at-val:`real(2), "0 0"`
-   Range for clamping total actuator forces acting on this joint. See :ref:`CForceRange` for details. It is available
-   only for scalar joints (hinge and slider) and ignored for ball and free joints. |br| The compiler expects the first
-   value to be smaller than the second value. |br| Setting this attribute without specifying :at:`actuatorfrclimited`
-   is an error if :at:`compiler-autolimits` is "false".
+   Range for clamping total actuator forces acting on this joint. See :ref:`CForceRange` for details; to limit several
+   commands of one physical actuator, prefer a single multi-input actuator such as :ref:`pid<actuator-pid>` with
+   :ref:`forcerange<actuator-general-forcerange>`. It is available only for scalar joints (hinge and slider) and ignored
+   for ball and free joints. |br| The compiler expects the first value to be smaller than the second value. |br| Setting
+   this attribute without specifying :at:`actuatorfrclimited` is an error if :at:`compiler-autolimits` is "false".
 
 .. _body-joint-actuatorfrclimited:
 
@@ -2389,6 +2666,25 @@ rotations as unit quaternions.
    values specified with this attribute are stored in the vector mjModel.qpos_spring. The model configuration
    corresponding to mjModel.qpos_spring is also used to compute the spring reference lengths of all tendons, stored in
    mjModel.tendon_lengthspring. This is because :ref:`tendons <tendon>` can also have springs.
+
+.. image:: https://www.gstatic.com/mujoco/model/plastic/wire.webp
+   :width: 40%
+   :align: right
+   :target: https://github.com/google-deepmind/mujoco/blob/main/model/plastic/wire.xml
+
+.. _body-joint-springyield:
+
+:at:`springyield`: :at-val:`real, "0"`
+   Elastic yield threshold for the joint spring. Available on slide, hinge, and ball joints (not supported on free
+   joints). For hinge and ball joints, the threshold is specified in degrees or radians depending on the :at:`angle`
+   attribute of :ref:`compiler <compiler>`. When positive, the joint spring reference is allocated in the mutable state
+   vector ``mjData.plastic`` at offset ``mjModel.jnt_plasticadr[j]`` (1 entry for slide/hinge, 4 quaternion entries for
+   ball, initialized from ``mjModel.qpos_spring``) and shifts permanently whenever the spring displacement exceeds
+   ``springyield`` (ideal elasto-plasticity). When ``0`` (default), plasticity is disabled
+   (``mjModel.jnt_plasticadr[j] == -1``) and the spring is purely elastic; setting ``mjModel.jnt_springyield[j] = 0`` at
+   runtime on an already-plastic joint (``jnt_plasticadr[j] >= 0``) corresponds to zero yield threshold (full plastic
+   slip). See `model/plastic/ <https://github.com/google-deepmind/mujoco/tree/main/model/plastic/>`__ for example
+   models.
 
 .. image:: images/XMLreference/armature.gif
    :width: 40%
@@ -2458,7 +2754,8 @@ an XML shortcut for
 While this joint can evidently be created with the :ref:`joint <body-joint>` element, default joint settings could
 affect it. This is usually undesirable as physical free bodies do not have nonzero stiffness, damping, friction or
 armature. To avoid this complication, the :el:`freejoint` element was introduced, ensuring joint defaults are *not
-inherited*. If the XML model is saved, it will appear as a regular joint of type :at:`free`.
+inherited*. In a model which is saved :ref:`as it was compiled<compiler-savecompiled>` it appears as a regular joint
+of type :at:`free`.
 
 
 .. _body-freejoint-name:
@@ -2484,8 +2781,9 @@ inherited*. If the XML model is saved, it will appear as a regular joint of type
    more stable simulation. While this behaviour is a strict improvement, it modifies the semantics of the free joint,
    making ``qpos`` and ``qvel`` values saved in older versions (for example, in :ref:`keyframes<keyframe>`) invalid.
 
-   Note that the :at:`align` attribute is never saved to XML. Instead, the pose of simple free bodies and their children
-   will be modified such that the body frame and inertial frame are aligned.
+   Note that when the values which compilation made are saved (:ref:`savecompiled<compiler-savecompiled>`), the
+   :at:`align` attribute is not saved. Instead, the pose of simple free bodies and their children will be modified such
+   that the body frame and inertial frame are aligned.
 
 .. _body-geom:
 
@@ -2630,7 +2928,8 @@ helps clarify the role of bodies and geoms in MuJoCo.
 
 :at:`priority`: :at-val:`int, "0"`
    The geom priority determines how the properties of two colliding geoms are combined to form the properties of the
-   contact. This interacts with the solmix attribute. See :ref:`CContact`.
+   contact. This interacts with :ref:`option/fricmix <option-fricmix>` and :ref:`option/solmix <option-solmix>`.
+   See :ref:`CContact`.
 
 .. _body-geom-size:
 
@@ -2685,15 +2984,22 @@ helps clarify the role of bodies and geoms in MuJoCo.
    only. This is not as flexible as the material mechanism, but is more convenient and is often sufficient. If the value
    of this attribute is different from the internal default, it takes precedence over the material.
 
+.. _body-geom-castshadow:
+
+:at:`castshadow`: :at-val:`[false, true], "true"`
+   If this attribute is "true", the geom casts shadows when illuminated by shadow-casting lights (those with
+   :ref:`castshadow<body-light-castshadow>` set to "true"). Setting this to "false" disables shadow casting for this
+   geom while still allowing it to receive shadows and be lit normally.
+
 .. _body-geom-friction:
 
 :at:`friction`: :at-val:`real(3), "1 0.005 0.0001"`
    Contact friction parameters for dynamically generated contact pairs. The first number is the sliding friction, acting
    along both axes of the tangent plane. The second number is the torsional friction, acting around the contact normal.
    The third number is the rolling friction, acting around both axes of the tangent plane. The friction parameters for
-   the contact pair are combined depending on the solmix and priority attributes, as explained in :ref:`Contact
-   parameters <CContact>`. See the general :ref:`Contact<coContact>` section for descriptions of the semantics of this
-   attribute.
+   the contact pair are combined depending on :ref:`option/fricmix <option-fricmix>` and :at:`priority`, as explained in
+   :ref:`Contact parameters <CContact>`. See the general :ref:`Contact<coContact>` section for descriptions of the
+   semantics of this attribute.
 
 .. _body-geom-mass:
 
@@ -2720,18 +3026,13 @@ helps clarify the role of bodies and geoms in MuJoCo.
    geoms and is ignored for meshes. Surface inertia for meshes can be specified by setting the
    :ref:`asset/mesh/inertia<asset-mesh-inertia>` attribute to :at-val:`"shell"`.
 
-.. _body-geom-solmix:
-
-:at:`solmix`: :at-val:`real, "1"`
-   This attribute specifies the weight used for averaging of contact parameters, and interacts with the priority
-   attribute. See :ref:`CContact`.
-
 .. _body-geom-solref:
 
 .. _body-geom-solimp:
 
 :at:`solref`, :at:`solimp`
-   Constraint solver parameters for contact simulation. See :ref:`CSolver`.
+   Constraint solver parameters for contact simulation. Equal-priority pairs combine these parameters according to
+   :ref:`option/solmix <option-solmix>`. See :ref:`CSolver` and :ref:`Contact parameters <solmixing>`.
 
 .. _body-geom-margin:
 
@@ -2750,6 +3051,56 @@ helps clarify the role of bodies and geoms in MuJoCo.
    These inactive contacts can be used for custom computations, for example by :ref:`adhesion<actuator-adhesion>`
    actuators which use contacts in the gap zone to generate adhesive forces without producing contact forces.
    See :ref:`margin and gap<coMarginGap>`.
+
+.. _body-geom-surfacevel:
+
+.. youtube:: PdSdrqhSiZA
+   :aspect: 16:7
+   :align: right
+   :width: 35%
+
+:at:`surfacevel`: :at-val:`real(6), "0 0 0 0 0 0"`
+   Velocity of the geom's surface as seen by contacts, given as a velocity field :math:`\sigma(x)` with two components:
+   a constant velocity :math:`v` (first three numbers) and a rotational field with angular velocity :math:`\omega` (last
+   three numbers) about the geom frame origin :math:`p`, both expressed in the geom frame:
+
+   .. math::
+      \sigma(x) = v + \omega \times (x - p)
+
+   A contact with the geom observes the surface moving along this field, with the velocity projected onto the contact's
+   tangent plane: no normal velocity is imparted. When :at:`condim` is 4 or larger, the angular velocity :math:`\omega`
+   also drives torsional friction. :at:`surfacevel` models surfaces that move while the geom itself does not: conveyor
+   belts, treadmills and turntables can be constructed with no degrees of freedom. Friction drives touching bodies along
+   the motion of the surface: objects placed on a conveyor are transported at belt speed, and a turntable (angular
+   surface velocity about the cylinder axis) imparts tangential velocity that grows with radius. Surface velocities of
+   two touching geoms compose as relative velocity, and compose correctly with body motion (a conveyor mounted on a
+   moving vehicle works as expected). Note that this attribute describes the geom's *entire* surface: a box with
+   constant ``surfacevel`` moves all six faces. When contact points are visualized, a contact with a moving surface
+   additionally displays an arrow along the tangential surface velocity at the contact point. This attribute can be
+   modified at runtime.
+
+.. _body-geom-adhesion:
+
+.. youtube:: GioWwB36XHI
+   :align: right
+   :width: 40%
+
+:at:`adhesion`: :at-val:`real, "0"`
+   Adhesive force of contacts with this geom, in units of force. Geometrically, the friction cone is translated down
+   along the normal so that the force origin lies strictly inside it: each contact can pull with up to ``adhesion``
+   before breaking, and the friction budget becomes :math:`\mu(f_N + \text{adhesion})`. Contacts resist sliding even
+   under zero normal force, the defining property of cohesive materials. This is useful for sticky materials (tape,
+   gecko feet, tacky rubber) and as a physical stabilizer for grasping. The adhesion of a contact is the sum of the
+   values of the two contacting geoms, or the value of the higher-:ref:`priority<body-geom-priority>` geom if priorities
+   differ; an explicit contact :ref:`pair<contact-pair>` overrides both. Note that adhesion is *per contact*: a box face
+   resting on a plane generates four contact points and therefore four times the pull-off force of a single-point
+   contact. To let adhesion act across a small separation (attraction at a distance), set :ref:`gap<body-geom-gap>` to
+   the desired interaction range. This can be used to model magnets. Resting penetration is unaffected by adhesion (the
+   compression behavior of the contact is unchanged; only a tensile branch is added), and :ref:`mj_contactForce` reports
+   the net interface force, whose normal component can be negative under tension. The underlying model is described in
+   the :ref:`Computation chapter<soAdhesion>`. For adhesion as a *controlled* force — switched on and off like a vacuum
+   gripper, dividing a total force between a body's contacts and pressing the bodies together — see the :ref:`adhesion
+   actuator<actuator-adhesion>`.
 
 .. _body-geom-fromto:
 
@@ -2907,7 +3258,7 @@ tendons, constructing slider-crank transmissions for actuators.
 
 .. _body-site-type:
 
-:at:`type`: :at-val:`[sphere, capsule, ellipsoid, cylinder, box], "sphere"`
+:at:`type`: :at-val:`[sphere, capsule, ellipsoid, cylinder, box, mesh], "sphere"`
    Type of geometric shape. This is used for rendering, and also determines the active sensor zone for :ref:`touch
    sensors <sensor-touch>`.
 
@@ -2921,6 +3272,11 @@ tendons, constructing slider-crank transmissions for actuators.
 
 :at:`material`: :at-val:`string, optional`
    Material used to specify the visual properties of the site.
+
+.. _body-site-mesh:
+
+:at:`mesh`: :at-val:`string, optional`
+   Mesh asset name. This attribute is required if the site type is "mesh".
 
 .. _body-site-rgba:
 
@@ -3020,9 +3376,15 @@ and the +Y axis points up. Thus the frame position and orientation are the key a
 
 .. _body-camera-projection:
 
-:at:`projection`: :at-val:`[perspective, orthographic], "perspective"`
-   Whether the camera uses a perspective (the default) or orthographic projection. Setting this
-   attribute to "orthographic" changes the semantic of the :ref:`fovy<body-camera-fovy>` attribute, see below.
+:at:`projection`: :at-val:`[perspective, orthographic, fisheye], "perspective"`
+   Projection model of the camera:
+
+   - :at-val:`perspective`: Standard pinhole projection, optionally with lens distortion; see
+     :ref:`distortion<body-camera-distortion>`.
+   - :at-val:`orthographic`: Orthographic projection. Setting this attribute to "orthographic" changes the semantics of
+     the :ref:`fovy<body-camera-fovy>` attribute, see below. Non-zero :ref:`distortion<body-camera-distortion>` is not
+     supported.
+   - :at-val:`fisheye`: Kannala-Brandt fisheye projection; see :ref:`distortion<body-camera-distortion>`.
 
 .. _body-camera-fovy:
 
@@ -3031,7 +3393,11 @@ and the +Y axis points up. Thus the frame position and orientation are the key a
    degrees, regardless of the global :ref:`compiler/angle <compiler-angle>` setting. If the camera uses an orthographic
    projection, the field-of-view is expressed in units of length; note that in this case the default of 45 is too large
    for most scenes and should likely be reduced. In either case, the horizontal field of view is computed automatically
-   given the window size and the vertical field of view.
+   given the window size and the vertical field of view. When :ref:`projection<body-camera-projection>` is
+   :at-val:`fisheye` or :ref:`distortion<body-camera-distortion>` is non-zero, :at:`fovy` sets the pinhole focal length
+   applied to distorted normalized coordinates rather than the actual optical field of view. Specifying
+   :ref:`sensorsize<body-camera-sensorsize>` with :ref:`focal<body-camera-focal>` or
+   :ref:`focalpixel<body-camera-focalpixel>` is recommended for fisheye cameras.
 
 .. _body-camera-resolution:
 
@@ -3076,6 +3442,49 @@ and the +Y axis points up. Thus the frame position and orientation are the key a
    specified, the pixel value is used. At zero offset, the rendered image is centered on the camera's negative Z axis,
    as in a standard pinhole camera model.
 
+.. _body-camera-distortion:
+
+:at:`distortion`: :at-val:`real(mjNDISTCOEF), "0 0 ..."`
+   Lens distortion coefficients for the camera's :ref:`projection<body-camera-projection>` model. Up to
+   ``mjNDISTCOEF`` = 8 values can be given; unspecified trailing values default to 0, or inherit from the default class
+   if one is set. Pass explicit trailing zeros to clear inherited coefficients. Coefficient ordering matches OpenCV's
+   ``distCoeffs`` and ``cv::fisheye`` ``D`` vectors so OpenCV calibration output can be pasted in directly:
+
+   - For :at-val:`perspective`, these are the Brown-Conrady radial-tangential coefficients with OpenCV's rational
+     extension ``k1 k2 p1 p2 k3 k4 k5 k6``; all zeros gives a standard pinhole camera. For undistorted normalized
+     pinhole coordinates :math:`(x, y)` with :math:`r^2 = x^2 + y^2`, the distorted coordinates are:
+
+     .. math::
+
+        \begin{aligned}
+        s   &= \frac{1 + k_1 r^2 + k_2 r^4 + k_3 r^6}{1 + k_4 r^2 + k_5 r^4 + k_6 r^6} \\
+        x_d &= s x + 2 p_1 x y + p_2 (r^2 + 2 x^2) \\
+        y_d &= s y + p_1 (r^2 + 2 y^2) + 2 p_2 x y
+        \end{aligned}
+
+     See `OpenCV calib3d <https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html>`__ and
+     `Distortion (optics) <https://en.wikipedia.org/wiki/Distortion_(optics)>`__.
+   - For :at-val:`fisheye`, these are the Kannala-Brandt coefficients ``k1 k2 k3 k4``; all zeros gives an ideal
+     equidistant fisheye. A ray at angle :math:`\theta` from the optical axis is imaged at distorted normalized radius:
+
+     .. math::
+
+        \theta_d = \theta (1 + k_1 \theta^2 + k_2 \theta^4 + k_3 \theta^6 + k_4 \theta^8)
+
+     See `OpenCV cv::fisheye <https://docs.opencv.org/4.x/db/d58/group__calib3d__fisheye.html>`__ and
+     `Kannala & Brandt (TPAMI 2006) <https://doi.org/10.1109/TPAMI.2006.153>`__.
+   - For :at-val:`orthographic`, non-zero coefficients are not allowed.
+
+   For both distorted :at-val:`perspective` and :at-val:`fisheye` cameras, :ref:`sensorsize<body-camera-sensorsize>`,
+   :ref:`focal<body-camera-focal>`, :ref:`principal<body-camera-principal>`, and :ref:`fovy<body-camera-fovy>` map
+   *distorted* normalized image coordinates :math:`(x_d, y_d)` to pixels, as in OpenCV. Note that OpenCV's principal
+   point :math:`(c_x, c_y)` is measured in pixels from the center of the top-left pixel with :math:`y` pointing down, so
+   for an image of width :math:`W` and height :math:`H`, :at:`principalpixel` = :math:`((W-1)/2 - c_x, (H-1)/2 - c_y)`.
+
+   Lens distortion is currently ignored by the classic OpenGL renderer and by camera sensors, and attaching a
+   :ref:`rangefinder<sensor-rangefinder>` or :ref:`camprojection<sensor-camprojection>` sensor to a :at-val:`fisheye`
+   camera is rejected at compile time. Support will be provided by the Filament and MuJoCo Warp renderers.
+
 .. _body-camera-ipd:
 
 :at:`ipd`: :at-val:`real, "0.068"`
@@ -3115,9 +3524,9 @@ and the +Y axis points up. Thus the frame position and orientation are the key a
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 This element creates a light, which moves with the body where it is defined. To create a fixed light, define it in the
-world body. The lights created here are in addition to the headlight which is always defined and is configured via the
-:ref:`visual <visual>` element. Lights shine along the direction specified by the dir attribute. They do not have
-a full spatial frame with three orthogonal axes.
+world body. The lights created here are in addition to the optional :ref:`headlight <visual-headlight>`, a
+camera-aligned light configured via the :ref:`visual <visual>` element. Lights shine along the direction specified by
+the dir attribute. They do not have a full spatial frame with three orthogonal axes.
 
 By default, MuJoCo uses the standard OpenGL (fixed functional) Phong lighting model for its rendering, with augmented
 with shadow mapping. (See the OpenGL documentation for more information, including details about various attributes.)
@@ -3164,8 +3573,8 @@ Attributes may be applied or ignored depending on the lighting model being used.
 .. _body-light-castshadow:
 
 :at:`castshadow`: :at-val:`[false, true], "true"`
-   If this attribute is "true" the light will cast shadows. More precisely, the geoms illuminated by the light will cast
-   shadows, however this is a property of lights rather than geoms. Since each shadow-casting light causes one extra
+   If this attribute is "true" the light will cast shadows. More precisely, geoms with
+   :ref:`castshadow<body-geom-castshadow>` enabled that are illuminated by the light will cast shadows. Since each shadow-casting light causes one extra
    rendering pass through all geoms, this attribute should be used with caution. Higher quality of the shadows is
    achieved by increasing the value of the shadowsize attribute of :ref:`quality <visual-quality>`, as well as
    positioning spotlights closer to the surface on which shadows appear, and limiting the volume in which shadows are
@@ -3231,318 +3640,43 @@ Attributes may be applied or ignored depending on the lighting model being used.
 .. _body-light-bulbradius:
 
 :at:`bulbradius`: :at-val:`real, "0.02"`
-   The radius of the light source which can affect shadow softness depending on the
-   renderer. This only applies to spotlights.
+   The radius of the light-emitting surface. Larger radii produce softer shadows in renderers that
+   support soft shadows. Ignored by the classic renderer.
 
 .. _body-light-attenuation:
 
 :at:`attenuation`: :at-val:`real(3), "1 0 0"`
-   These are the constant, linear and quadratic attenuation coefficients for Phong lighting.
-   The default corresponds to no attenuation.
+   These are the constant, linear and quadratic attenuation coefficients, used by the default Phong lighting model.
+   The default corresponds to no attenuation. Physically-based lighting models instead attenuate with the inverse
+   square of distance, scaled by :ref:`intensity<body-light-intensity>` and limited by :ref:`range<body-light-range>`.
 
 .. _body-light-cutoff:
 
 :at:`cutoff`: :at-val:`real, "45"`
-   Cutoff angle for spotlights, always in degrees regardless of the global angle setting.
+   Cutoff angle for spotlights, always in degrees regardless of the global angle setting. The falloff of intensity
+   inside the cone is controlled by :ref:`softness<body-light-softness>` for physically-based lighting models and by
+   :ref:`exponent<body-light-exponent>` for the default Phong lighting model.
+
+.. _body-light-softness:
+
+:at:`softness`: :at-val:`real, "0.2"`
+   Edge softness for spotlights, as a fraction of the :ref:`cutoff<body-light-cutoff>` angle in [0, 1], used by
+   physically-based lighting models. The light delivers its full :ref:`intensity<body-light-intensity>` inside the
+   cone, falling to zero over the outer softness fraction of the cone angle; the default corresponds to a sharp-edged
+   cone. This is unused by the default Phong lighting model, which uses :ref:`exponent<body-light-exponent>`.
 
 .. _body-light-exponent:
 
 :at:`exponent`: :at-val:`real, "10"`
-   Exponent for spotlights. This setting controls the softness of the spotlight cutoff.
-
-.. _body-composite:
-
-:el-prefix:`body/` |-| **composite** |*|
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-This is not a model element, but rather a macro which expands into multiple model elements representing a composite
-object. These elements are bodies (with their own joints and geoms) that become children of the parent body containing
-the macro. The macro expansion is done by the model compiler. If the resulting model is then saved, the macro will be
-replaced with the actual model elements. The defaults mechanism used in the rest of MJCF does not apply here, even if
-the parent body has a childclass attribute defined. Instead there are internal defaults adjusted automatically for each
-composite object type. See :ref:`CComposite` in the modeling guide for more detailed explanation. Note that several
-legacy composite types have been replaced by :ref:`replicate<replicate>` (for repeated objects) and
-:ref:`flexcomp<body-flexcomp>` (for soft objects). Therefore, the only supported composite type is now
-cable, which produces an inextensible chain of bodies connected with ball joints.
-
-.. _body-composite-prefix:
-
-:at:`prefix`: :at-val:`string, optional`
-   All automatically generated model elements have names indicating the element type and index. For example, the body at
-   coordinates (2, 0) in a 2D grid is named "B2_0" by default. If prefix="C" is specified, the same body is named
-   "CB2_0". The prefix is needed when multiple composite objects are used in the same model, to avoid name conflicts.
-
-.. _body-composite-type:
-
-:at:`type`: :at-val:`[cable], required`
-   This attribute determines the type of composite object. The only supported type is cable.
-
-   The **cable** type creates a 1D chain of bodies connected with ball joints, each having a geom with user-defined type
-   (cylinder, capsule or box). The geometry can either be defined with an array of 3D vertex coordinates :at:`vertex`
-   or with prescribed functions with the option :at:`curve`. Only linear and trigonometric functions are supported. For
-   example, an helix can be obtained with curve="cos(s) sin(s) s". The size is set with the option
-   :at:`size`, resulting in :math:`f(s)=\{\text{size}[1]\cdot\cos(2\pi\cdot\text{size}[2]),\;
-   \text{size}[1]\cdot\sin(2\pi\cdot\text{size}[2]),\; \text{size}[0]\cdot s\}`.
-
-.. _body-composite-count:
-
-:at:`count`: :at-val:`int(3), required`
-   The element count in each dimension of the grid. This can have 1, 2 or 3 numbers, specifying the element count along
-   the X, Y and Z axis of the parent body frame within. Any missing numbers default to 1. If any of these numbers is 1,
-   all subsequent numbers must also be 1, so that the leading dimensions of the grid are used. This means for example
-   that a 1D grid will always extend along the X axis. To achieve a different orientation, rotate the frame of the
-   parent body. Note that some types imply a grid of certain dimensionality, so the requirements for this attribute
-   depend on the specified type.
-
-.. _body-composite-offset:
-
-:at:`offset`: :at-val:`real(3), "0 0 0"`
-   It specifies a 3D offset from the center of the parent body to the center of the first body of the cable. The offset
-   is expressed in the local coordinate frame of the parent body.
-
-.. _body-composite-quat:
-
-:at:`quat`: :at-val:`real(4), "1 0 0 0"`
-   It specifies a quaternion that rotates the first body frame. The quaternion is expressed in the parent body frame.
-
-.. _body-composite-vertex:
-
-:at:`vertex`: :at-val:`real(3*nvert), optional`
-   Vertex 3D positions in global coordinates.
-
-.. _body-composite-initial:
-
-:at:`initial`: :at-val:`[free, ball, none], "0"`
-   Behavior of the first point. Free: free joint. Ball: ball joint. None: no dof.
-
-.. _body-composite-curve:
-
-:at:`curve`: :at-val:`string(3), optional`
-   Functions specifying the vertex positions. Available functions are `s`, `cos(s)`, and `sin(s)`, where `s` is the arc
-   length parameter.
-
-.. _body-composite-size:
-
-:at:`size`: :at-val:`int(3), optional`
-   Scaling of the curve functions. `size[0]` is the scaling of `s`, `size[1]` is the radius of `\cos(s)` and `\sin(s)`,
-   and `size[2]` is the speed of the argument (i.e. `\cos(2*\pi*size[2]*s)`).
-
-
-.. _composite-joint:
-
-:el-prefix:`composite/` |-| **joint** |*|
-'''''''''''''''''''''''''''''''''''''''''
-
-Depending on the composite type, some joints are created automatically (e.g. the universal joints in rope) while other
-joints are optional (e.g. the stretch and twist joints in rope). This sub-element is used to specify which optional
-joints should be created, as well as to adjust the attributes of both automatic and optional joints.
-
-.. _composite-joint-kind:
-
-:at:`kind`: :at-val:`[main], required`
-   The joint kind here is orthogonal to the joint type in the rest of MJCF. The joint kind refers to the function of the
-   joint within the mechanism comprising the composite body, while the joint type (hinge or slide) is implied by the
-   joint kind and composite body type.
-
-   The **main** kind corresponds to the main joints forming each composite type. These joints are automatically included
-   in the model even if the joint sub-element is missing. The main joints are 3D sliders for particle and grid; 1D
-   sliders for box, cylinder and rope; universal joints for cloth, rope and loop. Even though the main joints are
-   included automatically, this sub-element is still useful for adjusting their attributes.
-
-.. _composite-joint-solreffix:
-
-.. _composite-joint-solimpfix:
-
-:at:`solreffix`, :at:`solimpfix`
-   These are the solref and solimp attributes used to equality-constrain the joint. Whether or not a given joint is
-   quality-constrained depends on the joint kind and composite object type as explained above. For joints that are not
-   equality-constrained, this attribute has no effect. The defaults are adjusted depending on the composite type.
-   Otherwise these attributes obey the same rules as all other solref and solimp attributes in MJCF. See :ref:`Solver
-   parameters <CSolver>`.
-
-.. _composite-joint-axis:
-
-.. _composite-joint-group:
-
-.. _composite-joint-stiffness:
-
-.. _composite-joint-damping:
-
-.. _composite-joint-armature:
-
-.. _composite-joint-limited:
-
-.. _composite-joint-range:
-
-.. _composite-joint-margin:
-
-.. _composite-joint-solreflimit:
-
-.. _composite-joint-solimplimit:
-
-.. _composite-joint-frictionloss:
-
-.. _composite-joint-solreffriction:
-
-.. _composite-joint-solimpfriction:
-
-.. _composite-joint-type:
-
-.. |body/composite/joint attrib list| replace::
-   :at:`axis`, :at:`group`, :at:`stiffness`, :at:`damping`, :at:`armature`, :at:`limited`, :at:`range`, :at:`margin`,
-   :at:`solreflimit`, :at:`solimplimit`, :at:`frictionloss`, :at:`solreffriction`, :at:`solimpfriction`, :at:`type`
-
-|body/composite/joint attrib list|
-   Same meaning as regular :ref:`joint <body-joint>` attributes.
-
-
-.. _composite-geom:
-
-:el-prefix:`composite/` |-| **geom** |?|
-''''''''''''''''''''''''''''''''''''''''
-
-This sub-element adjusts the attributes of the geoms in the composite object. The default attributes are the same as in
-the rest of MJCF (except that user-defined defaults have no effect here). Note that the geom sub-element can appear
-only once, unlike joint and tendon sub-elements which can appear multiple times. This is because different kinds of
-joints and tendons have different sets of attributes, while all geoms in the composite object are identical.
-
-.. _composite-geom-type:
-
-.. _composite-geom-contype:
-
-.. _composite-geom-conaffinity:
-
-.. _composite-geom-condim:
-
-.. _composite-geom-group:
-
-.. _composite-geom-priority:
-
-.. _composite-geom-size:
-
-.. _composite-geom-material:
-
-.. _composite-geom-rgba:
-
-.. _composite-geom-friction:
-
-.. _composite-geom-mass:
-
-.. _composite-geom-density:
-
-.. _composite-geom-solmix:
-
-.. _composite-geom-solref:
-
-.. _composite-geom-solimp:
-
-.. _composite-geom-margin:
-
-.. _composite-geom-gap:
-
-.. |body/composite/geom attrib list| replace::
-   :at:`type`, :at:`contype`, :at:`conaffinity`, :at:`condim`, :at:`group`, :at:`priority`, :at:`size`, :at:`material`,
-   :at:`rgba`, :at:`friction`, :at:`mass`, :at:`density`, :at:`solmix`, :at:`solref`, :at:`solimp`, :at:`margin`,
-   :at:`gap`
-
-|body/composite/geom attrib list|
-   Same meaning as regular :ref:`geom <body-geom>` attributes.
-
-
-.. _composite-site:
-
-:el-prefix:`composite/` |-| **site** |?|
-''''''''''''''''''''''''''''''''''''''''
-
-This sub-element adjusts the attributes of the sites in the composite object. Otherwise it is the same as geom above.
-
-.. _composite-site-group:
-
-.. _composite-site-size:
-
-.. _composite-site-material:
-
-.. _composite-site-rgba:
-
-:at:`group`, :at:`size`, :at:`material`, :at:`rgba`
-   Same meaning as regular :ref:`site <body-site>` attributes.
-
-
-.. _composite-skin:
-
-:el-prefix:`composite/` |-| **skin** |?|
-''''''''''''''''''''''''''''''''''''''''
-
-If this element is included, the model compiler will generate a skinned mesh asset and attach it to the element bodies
-of the composite object. Skin can be attached to 2D grid, cloth, box, cylinder and ellipsoid. For other composite types
-it has no effect. Note that the skin created here is equivalent to a skin specified directly in the XML, as opposed to a
-skin loaded from file. So if the model is saved as XML, it will contain a large section describing the
-automatically-generated skin.
-
-.. _composite-skin-texcoord:
-
-:at:`texcoord`: :at-val:`[false, true], "false"`
-   If this is true, explicit texture coordinates will be generated, mapping the skin to the unit square in texture
-   space. This is needed when the material specifies a texture. If texcoord is false and the skin has texture, the
-   texture will appear fixed to the world instead of the skin. The reason for having this attribute in the first place
-   is because skins with texture coordinates upload these coordinates to the GPU even if no texture is applied later. So
-   this attribute should be set to false in cases where no texture will be applied via the material attribute.
-
-.. _composite-skin-material:
-
-.. _composite-skin-rgba:
-
-.. _composite-skin-group:
-
-:at:`material`, :at:`rgba`, :at:`group`:
-   Same meaning as in :ref:`geom <body-geom>`.
-
-.. _composite-skin-inflate:
-
-:at:`inflate`: :at-val:`real, "0"`
-   The default value of 0 means that the automatically-generated skin passes through the centers of the body elements
-   comprising the composite object. Positive values offset each skin vertex by the specified amount, in the direction
-   normal to the (non-inflated) skin at that vertex. This has two uses. First, in 2D objects, a small positive inflate
-   factor is needed to avoid aliasing artifacts. Second, collisions are done with geoms that create some thickness, even
-   for 2D objects. Inflating the skin with a value equal to the geom size will render the skin as a "mattress" that
-   better represents the actual collision geometry. The value of this attribute is copied into the corresponding
-   attribute of the :el:`skin` asset being created.
-
-.. _composite-skin-subgrid:
-
-:at:`subgrid`: :at-val:`int, "0"`
-   This is only applicable to cloth and 2D grid types, and has no effect for any other composite type. The default value
-   of 0 means that the skin has as many vertices as the number of element bodies. A positive value causes subdivision,
-   with the specified number of (additional) grid lines. In this case the model compiler generates a denser skin using
-   bi-cubic interpolation. This increases the quality of the rendering (especially in the absence of textures) but also
-   slows down the renderer, so use it with caution. Values above 3 are unlikely to be needed.
-
-
-.. _composite-plugin:
-
-:el-prefix:`composite/` |-| **plugin** |?|
-''''''''''''''''''''''''''''''''''''''''''
-
-Associate this composite with an :ref:`engine plugin<exPlugin>`. Either :at:`plugin` or :at:`instance` are required.
-
-.. _composite-plugin-plugin:
-
-:at:`plugin`: :at-val:`string, optional`
-   Plugin identifier, used for implicit plugin instantiation.
-
-.. _composite-plugin-instance:
-
-:at:`instance`: :at-val:`string, optional`
-   Instance name, used for explicit plugin instantiation.
-
-
+   Exponent for spotlights, used by the default Phong lighting model. This setting controls the softness of the
+   spotlight cutoff. Physically-based lighting models use :ref:`softness<body-light-softness>` instead.
 
 .. _body-flexcomp:
 
 :el-prefix:`body/` |-| **flexcomp** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Similar to :el:`composite`, this element is not a model element, but rather a macro which expands into multiple
+This element is not a model element, but rather a macro which expands into multiple
 model elements representing a deformable entity. In particular this macro creates one
 :ref:`flex<deformable-flex>` element, a number of bodies that are children of the body in which the :el:`flexcomp` is
 defined, and optionally one :ref:`flex equality<equality-flex>` which constrains all flex edges to their initial length.
@@ -3560,12 +3694,14 @@ flexcomp point is not pinned, a new child body is created at the coordinates of 
 parent body), and then the coordinates of the flex vertex within that new body are (0,0,0). The mechanism for
 :ref:`pinning<flexcomp-pin>` flexcomp points is explained below.
 
-While :el:`composite` objects need bodies with geoms for collisions and sites for connecting tendons, flexes
-generate their own collisions and shape-preserving forces. Thus the bodies created here are much simpler: no geoms,
-sites or tendons are needed.
+Flexes generate their own collisions and shape-preserving forces, so the bodies created here need no geoms, sites or
+tendons.
 Most of the bodies created here have 3 orthogonal slider joints, corresponding to freely moving point masses. In some
-cases we generate radial slider joints, allowing only expansion and contraction. Since no geoms are generated, the
-bodies need to have explicit inertial parameters.
+cases we generate radial slider joints, allowing only expansion and contraction, and for open-chain elastic 1D rods
+with :math:`n \ge 2` edges, extra per-edge ``<name>_twist_0``, ..., ``<name>_twist_{n-2}``, ``<name>_twist`` bodies
+and hinge joints are created under the world body to represent the edge twist angles (omitting ``<name>_twist_0`` when
+the first edge is clamped via ``<pin id="0 1"/>``, and ``<name>_twist`` when the last two points of a rod with
+:math:`n \ge 3` edges are pinned). Since no geoms are generated, the bodies need to have explicit inertial parameters.
 
 Below is a simple example of a flexcomp, modeling a (somewhat flexible) double pendulum with one end pinned to the
 world:
@@ -3671,12 +3807,17 @@ saving the XML:
      for the entire flex, independent of the number of vertices. The positions of the vertices are updated using
      quadratic interpolation over the bounding box. While this option requires more degrees of freedom than trilinear
      flexes, it enables curved deformation modes, while the only modes achievable for trilinear flexes are
-     strech/compression and shear. To understand the difference between the two parametrizations, see `a trilinear cube
+     stretch/compression and shear. To understand the difference between the two parametrizations, see `a trilinear cube
      <https://github.com/google-deepmind/mujoco/blob/main/model/flex/trilinear.xml>`__ and `a quadratic cube
      <https://github.com/google-deepmind/mujoco/blob/main/model/flex/quadratic.xml>`__.
 
    Note that a higher interpolation order generally requires a smaller time step for stability, although usually not as
    large as with the "full" option and a fine mesh.
+
+   For **full**, **trilinear**, and **quadratic** parametrizations (with ``rigid="false"``), the generated vertex or
+   node child bodies already carry 3 orthogonal translational slide joints. Unless at least one active vertex or node is
+   :ref:`pinned<flexcomp-pin>` to the parent body, the parent body (and its ancestor bodies) must not have a
+   ``<freejoint/>`` or other joints.
 
 .. _body-flexcomp-type:
 
@@ -3695,14 +3836,16 @@ saving the XML:
 
    **box** generates a 3D box object, however flex bodies are only generated on the outer shell. Each flex body has a
    radial slider joint allowing it to move in and out from the center of the box. The parent body would normally be a
-   floating body. The box surface is triangulated, and each flex element is a tetrahedron connecting the center of the
-   box with one triangle face. :at:`count` and :at:`spacing` determine the count and spacing of the flex bodies, similar
-   to the **grid** type in 3D. Note that the resulting flex has the same topology as the box generated by
-   :el:`composite`.
+   floating body. The box surface is triangulated, and when :at:`dim=3` (default) each flex element is a tetrahedron
+   connecting the center of the box with one triangle face. When :at:`dim=2`, an open-top surface shell of triangle
+   elements is generated (the ``+z`` top face is omitted, as in ``model/flex/basket.xml``). :at:`count` and
+   :at:`spacing` determine the count and spacing of the flex bodies, similar to the **grid** type in 3D.
 
-   **cylinder** is the same as **box**, except the points are projected on the surface of a cylinder.
+   **cylinder** is the same as **box**, except the points are projected on the surface of a cylinder (when :at:`dim=2`,
+   the ``+z`` top face is likewise omitted).
 
-   **ellipsoid** is the same as **box**, except the points are projected on the surface of an ellipsoid.
+   **ellipsoid** is the same as **box**, except the points are projected on the surface of an ellipsoid (when
+   :at:`dim=2`, the ``+z`` top cap is likewise omitted).
 
    **disc** is the same as **box**, except the points are projected on the surface of a disc. It is only compatible
    with :at:`dim=2`.
@@ -3725,7 +3868,7 @@ saving the XML:
    and `format 2.2 <https://gmsh.info//doc/texinfo/gmsh.html#MSH-file-format-version-2-_0028Legacy_0029>`__
    (ascii or binary). The file extension can be anything; the parser recognizes the format by examining
    the file header. This is a very rich file format, allowing all kinds of elements with different dimensionality and
-   topology. MuJoCo only supports GMSH element types 1, 2, 4 which happen to correspond to our 1D, 2D and 3D flexes and
+   topology. MuJoCo only supports GMSH element types 2 and 4 which happen to correspond to our 2D and 3D flexes and
    assumes that the nodes are specified in a single block. Only the Nodes and Elements sections of the GMHS file are
    processed, and used to populate the point and element data of the flexcomp. The parser will generate an error if the
    GMSH file contains meshes that are not supported by MuJoCo. :at:`dim` is automatically set to the dimensionality
@@ -3747,7 +3890,9 @@ saving the XML:
 
 :at:`cellcount`: :at-val:`int(3), "1 1 1"`
    Specifies the number of cells in each dimension for the background interpolation grid when using **trilinear** or
-   **quadratic** dofs.
+   **quadratic** dofs. Compilation and simulation cost scale with ``cellcount`` and the interpolation order
+   (:ref:`dof<body-flexcomp-dof>`); compiled cell stiffness and cut-cell quadrature weights are cached across
+   recompilations.
 
 .. _body-flexcomp-spacing:
 
@@ -3797,6 +3942,18 @@ saving the XML:
    specified in :ref:`mesh assets<asset-mesh>`, excluding the legacy .msh format. Volumetric meshes are supported only
    in GMSH format. See :ref:`here<gmsh-file-docs>` for more information on GMSH files.
 
+.. _body-flexcomp-mesh:
+
+:at:`mesh`: :at-val:`string, optional`
+   The name of a :ref:`mesh asset<asset-mesh>` from which a **surface** (triangular) or **volumetric** (tetrahedral)
+   mesh is referenced. Can be used in place of :at:`file`. If specified without an explicit :at:`type`, the flexcomp
+   type defaults to ``mesh``; any type other than ``mesh`` or ``gmsh`` is an error. The asset's :at:`scale`,
+   :at:`refpos` and :at:`refquat` are applied to the vertices and volumetric nodes, which are otherwise expressed in the
+   frame of the asset, so that the flex coincides with a geom using the same mesh at the same position. In contrast,
+   :at:`file` uses the raw file coordinates. For :at:`dim` = 3, :at:`origin` is expressed in the same frame. The mesh
+   asset is read when the flexcomp is expanded, i.e. when the model is parsed or :ref:`mjs_makeFlex` is called, so later
+   changes to the mesh asset do not affect the flex.
+
 .. _body-flexcomp-rigid:
 
 :at:`rigid`: :at-val:`[true, false], "false"`
@@ -3826,7 +3983,7 @@ saving the XML:
 .. _body-flexcomp-scale:
 
 :at:`scale`: :at-val:`real(3), "1 1 1"`
-   Scaling of all point coordinates, for types that specify coordinates explicitly. Scaling is applied after the pose
+   Scaling of all point coordinates, for types that specify coordinates explicitly. Scaling is applied before the pose
    transformation.
 
 .. _body-flexcomp-radius:
@@ -3859,7 +4016,6 @@ saving the XML:
 .. _flexcomp-contact-condim:
 .. _flexcomp-contact-priority:
 .. _flexcomp-contact-friction:
-.. _flexcomp-contact-solmix:
 .. _flexcomp-contact-solref:
 .. _flexcomp-contact-solimp:
 .. _flexcomp-contact-margin:
@@ -3868,7 +4024,7 @@ saving the XML:
 
 .. |body/flexcomp/contact attrib list| replace::
    :at:`internal`, :at:`selfcollide`, :at:`activelayers`, :at:`contype`, :at:`conaffinity`, :at:`condim`,
-   :at:`priority`, :at:`friction`, :at:`solmix`, :at:`solimp`, :at:`margin`, :at:`gap`
+   :at:`priority`, :at:`friction`, :at:`solimp`, :at:`margin`, :at:`gap`
 
 |body/flexcomp/contact attrib list|
    Same as in :ref:`flex/contact<flex-contact>`. All attributes are passed through to the automatically-generated flex.
@@ -3884,12 +4040,11 @@ element is used to adjust the properties of all edges in the flex.
 
 .. _flexcomp-edge-equality:
 
-:at:`equality`: :at-val:`[false, true, vert, strain], "false"`
+:at:`equality`: :at-val:`[false, true, strain], "false"`
    The type of equality constraint applied to this edge. If :at-val:`false`, no equality constraint is applied. If
-   :at-val:`true`, then edge constraints are enforced. If :at-val:`vert`, an averaged constraint is used, see
-   :ref:`flexvert<equality-flexvert>`. if :at-val:`strain`, then a constraint is added to enforce that the invariants of
-   the strain tensor do not change; this is only equality constraint type supported for trilinear and quadratic
-   :ref:`dofs<body-flexcomp-dof>` elements and :ref:`here<equality-flexstrain>`.
+   :at-val:`true`, then edge constraints are enforced. If :at-val:`strain`, then a constraint is added to enforce that the
+   invariants of the strain tensor do not change; this is the only equality constraint type supported for trilinear and
+   quadratic :ref:`dofs<body-flexcomp-dof>` elements, see :ref:`here<equality-flexstrain>`.
 
 .. _flexcomp-edge-solref:
 .. _flexcomp-edge-solimp:
@@ -3911,16 +4066,23 @@ element is used to adjust the properties of all edges in the flex.
 
 .. _flexcomp-elasticity-young:
 .. _flexcomp-elasticity-poisson:
+.. _flexcomp-elasticity-shear:
 .. _flexcomp-elasticity-damping:
 .. _flexcomp-elasticity-thickness:
+.. _flexcomp-elasticity-yield:
 .. _flexcomp-elasticity-elastic2d:
+.. _flexcomp-elasticity-section:
+.. _flexcomp-elasticity-sectionsize:
 
 .. |body/flexcomp/elasticity attrib list| replace::
-   :at:`young`, :at:`poisson`, :at:`damping`, :at:`thickness`, :at:`elastic2d`
+   :at:`young`, :at:`poisson`, :at:`shear`, :at:`damping`, :at:`thickness`, :at:`yield`, :at:`elastic2d`, :at:`section`,
+   :at:`sectionsize`
 
 |body/flexcomp/elasticity attrib list|
    Same as in :ref:`flex/elasticity<flex-elasticity>`.
-   All attributes are passed through to the automatically-generated flex.
+   All attributes are passed through to the automatically-generated flex. In particular, :at:`yield` takes one or two
+   values, for stretching and bending; a single value is also the bending yield strain only if the generated flex is a
+   non-interpolated 2D flex.
 
 .. _flexcomp-pin:
 
@@ -3932,12 +4094,20 @@ which points are pinned. Note that each attribute below can be used to specify m
 the :el:`pin` element itself can be repeated for user convenience. The effects are cumulative; pinning the same point
 multiple times is allowed.
 
+For interpolated flexcomps (**trilinear** or **quadratic** :ref:`dof<body-flexcomp-dof>`), degrees of freedom live on a
+3D grid of ``order * cellcount + 1`` nodes per axis (``order`` = 1 for **trilinear**, 2 for **quadratic**; see
+:ref:`cellcount<body-flexcomp-cellcount>`) rather than at mesh vertices. Pinning fixes these nodes: :at:`id` and
+:at:`range` use linear node indices (``z`` fastest, then ``y``, ``x``), while :at:`grid` and :at:`gridrange` use node
+coordinates regardless of flexcomp :ref:`type<body-flexcomp-type>` (for :at:`dim` 2 or 3).
+
 .. _flexcomp-pin-id:
 
 :at:`id`: :at-val:`int(n), required`
    Zero-based ids of points to pin. When the points are automatically-generated, the user needs to understand their
    layout in order to decide which points to pin. This can be done by first creating a flexcomp without any pins,
-   loading it in the simulator, and showing the body labels.
+   loading it in the simulator, and showing the body labels. For open-chain 1D elastic rods, ``<pin id="0 1"/>`` clamps
+   the first edge and its material frame to the parent body (omitting ``<name>_twist_0``), whereas ``<pin id="0"/>``
+   anchors only the first point (a spherical joint) while keeping ``<name>_twist_0`` free.
 
 .. _flexcomp-pin-range:
 
@@ -3947,13 +4117,16 @@ multiple times is allowed.
 .. _flexcomp-pin-grid:
 
 :at:`grid`: :at-val:`int(dim*n), required`
-   Grid coordinates of points to pin. This can only be used with type grid.
+   Grid coordinates of points or interpolation nodes to pin. This can only be used with :at:`dim` 2 or 3, and requires
+   type **grid** or an interpolated :ref:`dof<body-flexcomp-dof>` (**trilinear** or **quadratic**).
 
 .. _flexcomp-pin-gridrange:
 
 :at:`gridrange`: :at-val:`int(2*dim*n), required`
-   Ranges of grid coordinates of points to pin. Each range is specified by (dim) integers for the minimum of the range
-   followed by (dim) integers for the maximum of the range. This can only be used with type grid.
+   Ranges of grid coordinates of points or interpolation nodes to pin. Each range is specified by (dim) integers for
+   the minimum of the range followed by (dim) integers for the maximum of the range. This can only be used with
+   :at:`dim` 2 or 3, and requires type **grid** or an interpolated :ref:`dof<body-flexcomp-dof>` (**trilinear** or
+   **quadratic**).
 
 .. _flexcomp-plugin:
 
@@ -3996,33 +4169,51 @@ Associate this body with an :ref:`engine plugin<exPlugin>`. Either :at:`plugin` 
 :el-prefix:`body/` |-| **attach** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The :el:`attach` element is used to insert a sub-tree of bodies from another model into this model's kinematic tree.
-Unlike :ref:`include<include>`, which is implemented in the parser and is equivalent to copying and pasting XML from one
-file into another, :el:`attach` is implemented in the model compiler. In order to use this element, the sub-model must
-first be defined as an :ref:`asset<asset-model>`. When creating an attachment, the top body of the attached subtree is
+The :el:`attach` element is used to insert elements from another (child) model, or from the current model itself
+(self-attachment), into this (parent) model's kinematic tree. Unlike :ref:`include<include>`, which is implemented in
+the parser and is equivalent to copying and pasting XML from one file into another, :el:`attach` is implemented in the
+model compiler. In order to use this element to import from another model, the sub-model must first be defined as an
+:ref:`asset<asset-model>`. When creating an attachment, a frame, body or the entire child model in the child model is
 specified, and all referencing elements outside the kinematic tree (e.g., sensors and actuators), are also copied into
-the top-level model. Additionally, any elements referenced from within the attached subtree (e.g. defaults and assets)
-will be copied in to the top-level model. :el:`attach` is a :ref:`meta-element`, so upon saving all attachments will
-appear in the saved XML file. Note that this element is a subset of the functionality of the procedural
-:ref:`attachment<meAttachment>` functionality. As such, it shares the same limitations as described there. In addition,
-when the :el:`attach` element is used, it is not possible to attach an entire model (i.e. including all elements,
-referenced or not).
+the parent model. Additionally, any elements referenced from within the attached subtree (e.g. defaults and assets) will
+be copied in to the parent model. For self-attaching within the same model, the :at:`model` attribute is omitted, and a
+body or frame must be specified. :el:`attach` is a :ref:`meta-element`, so upon saving all attachments will appear in
+the saved XML file. Note that this element is a subset of the functionality of the procedural
+:ref:`attachment<meAttachment>` functionality. As such, it shares the same limitations as described there. See example
+`here <https://github.com/google-deepmind/mujoco/blob/main/test/xml/testdata/parent.xml>`__.
+
+.. admonition:: Known issues
+   :class: note
+
+   The following known limitations exist, to be addressed in a future release:
+
+   - All assets from the child model will be copied in, whether they are referenced or not.
+   - Circular references are not checked for and will lead to infinite loops.
 
 .. _body-attach-model:
 
-:at:`model`: :at-val:`string, required`
-   The sub-model from which to attach a subtree.
+:at:`model`: :at-val:`string, optional`
+   The child model from which to attach a subtree or a frame.
+   If omitted, the attachment is performed within the current model (self-attachment).
 
 .. _body-attach-body:
 
 :at:`body`: :at-val:`string, optional`
-   Name of the body in the sub-model to attach here. The body and its subtree will be attached. If this attribute is not
-   specified, the contents of the world body will be attached in a new :ref:`frame<body-frame>`.
+   Name of the body in the child model to attach here. The body and its subtree will be attached. If neither this
+   attribute nor :ref:`frame<body-attach-frame>` is specified (only one allowed), the contents of the world body will
+   be attached in a new :ref:`frame<body-frame>`.
+
+.. _body-attach-frame:
+
+:at:`frame`: :at-val:`string, optional`
+   Name of the frame in the child model to attach here. If neither this attribute nor :ref:`body<body-attach-body>` is
+   specified (only one allowed), the contents of the world body will be attached in a new :ref:`frame<body-frame>`.
+   Frames which enclose it in the child model are not attached.
 
 .. _body-attach-prefix:
 
 :at:`prefix`: :at-val:`string, required`
-   Prefix to prepend to names of elements in the sub-model. This attribute is required to prevent name collisions with
+   Prefix to prepend to names of elements in the child model. This attribute is required to prevent name collisions with
    the parent or when attaching the same sub-tree multiple times.
 
 
@@ -4031,8 +4222,8 @@ referenced or not).
 :el-prefix:`body/` |-| **frame** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Frames specify a coordinate transformation which is applied to all child elements. They disappear during compilation
-and the transformation they encode is accumulated in their direct children. See :ref:`frame<frame>` for examples.
+Frames specify a coordinate transformation which is applied to all child elements. During compilation the
+transformation they encode is accumulated in their direct children; frames are preserved when the model is saved.
 
 .. _frame-name:
 
@@ -4063,6 +4254,95 @@ and the transformation they encode is accumulated in their direct children. See 
 
 :at:`quat`, :at:`axisangle`, :at:`xyaxes`, :at:`zaxis`, :at:`euler`
    See :ref:`COrientation`.
+
+.. _frame-scale:
+
+:at:`scale`: :at-val:`real(1 or 3), "1"`
+   Resizes everything inside the frame. Bodies, geoms, sites, joints and all other contents are scaled about the frame's
+   origin, while the frame's own :at:`pos` and orientation, which are in its parent's coordinates, are not. Scaling
+   happens at compile time: the spec keeps the authored values, so changing the scale and recompiling starts again from
+   them, and a model saved as written keeps the attribute.
+
+   Three attributes work together. :at:`scale` sets the factor :math:`s` of lengths, :ref:`massscale<frame-massscale>`
+   the factor :math:`m` of masses, by default :math:`s^3` (the same material), and :ref:`scaling<frame-scaling>` decides
+   whether forces, stiffnesses and actuator gains follow (``similar``, the default) or keep their authored values
+   (``geometry``). Typical uses:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 60 40
+
+      * - intent
+        - attributes
+      * - a copy which moves like the original, in proportionally scaled gravity
+        - ``scale="s"``
+      * - a larger or smaller body of the same material, with the same motors and springs
+        - ``scale="s" scaling="geometry"``
+      * - a larger or smaller body of the same mass
+        - ``scale="s" scaling="geometry" massscale="1"``
+      * - a heavier or lighter body of the same size, e.g. a payload
+        - ``massscale="k" scaling="geometry"``
+      * - a change of the units of length and mass
+        - ``scale="s" massscale="k"``
+      * - a body stretched along the frame's axes, see below
+        - ``scale="sx sy sz" scaling="geometry"``
+
+   Scales of nested frames compose by multiplication. A single value applies to all three axes. Values must be finite
+   and positive.
+
+   Three different values stretch the contents along the frame's axes, which requires :at:`scaling` "geometry".
+   Positions are mapped exactly and orientations are kept, so each shape inside is stretched in its own coordinates,
+   which only some shapes can represent:
+
+   - meshes always, with an instance of the mesh for each distinct stretch;
+   - boxes, ellipsoids, planes and height fields aligned with the frame's axes;
+   - capsules and cylinders aligned with the frame's axes and stretched equally across their own axis. The caps of a
+     capsule stay hemispherical: with :math:`a` the factor across its axis and :math:`c` the factor along it, its
+     radius :math:`r` becomes :math:`a r` and its half-length :math:`h` becomes :math:`c h`, so that its total length
+     is :math:`2 (c h + a r)` rather than :math:`2 c (h + r)`;
+   - spheres only when scaled uniformly; use an ellipsoid otherwise.
+
+   Hinge and slide joints must also be aligned with the frame's axes. Anything else is a compile error; alignment is
+   checked to within about 2 degrees. Sites are never an error: a site box, ellipsoid, capsule or cylinder is stretched
+   by the factor along each of its own axes, with the radius of a capsule or cylinder taking the geometric mean of the
+   two factors across it, which is approximate when the site is not aligned. Explicit inertias transform exactly.
+   Sphere sites, and lengths without a direction like margins, contact widths and tendon widths, take the geometric mean
+   of the three factors.
+
+   A mesh or height field used at several scales compiles to an instance per scale; the first keeps its name and the
+   others are named ``name@1``, ``name@2``, ... A model saved compiled writes a mesh instance which is not stretched
+   along its own axes as vertices and faces; its texture coordinates are kept only if they are given per vertex, and its
+   normals are recomputed. The bones of a skin must have the same scale, and elements with plugins and tactile sensors
+   cannot be scaled.
+
+.. _frame-scaling:
+
+:at:`scaling`: :at-val:`[similar, geometry], "similar"`
+   What changes along with size and mass. With :math:`s` the :at:`scale` and :math:`m` the :at:`massscale`:
+
+   similar
+     A change of the units of length and mass: every quantity of dimension :math:`L^a M^b T^c` is multiplied by
+     :math:`s^a m^b`. Positions and sizes are multiplied by :math:`s`, masses by :math:`m`, rotational inertias and
+     torques by :math:`m s^2`, forces by :math:`m s`, the stiffness of a slide joint by :math:`m`; times and angles are
+     unchanged. The scaled model moves exactly like the original would in gravity :math:`g/s`. Gravity itself is not
+     scaled, so relative to the model's own forces it is weaker by :math:`1/s`.
+   geometry
+     Only geometry and inertia change: lengths are multiplied by :math:`s`, masses by :math:`m` and rotational inertias
+     by :math:`m s^2`, while stiffness, damping, armature, friction loss, force limits and actuator gains keep their
+     authored values. Quantities specified in the time domain, like :ref:`springdamper<body-joint-springdamper>` or a
+     servo's :at:`dampratio`, keep that specification, so the stiffness and damping computed from them follow the
+     inertia.
+
+   The policy applies to this frame's :at:`scale` and :at:`massscale` only, and is not inherited by nested frames.
+
+.. _frame-massscale:
+
+:at:`massscale`: :at-val:`real, "0"`
+   Factor :math:`m` of the masses of the frame's contents: masses are multiplied by :math:`m`, rotational inertias by
+   :math:`m s^2` and densities by :math:`m / s^3`. The default 0 means :math:`m = s_x s_y s_z`, the ratio of volumes,
+   which keeps densities constant. Under ``similar`` scaling :math:`m` is also the factor of the unit of mass, which
+   forces follow. Values must be finite and non-negative. Factors of nested frames compose by multiplication, so
+   :at:`massscale` "1" in an inner frame is relative to the enclosing frames.
 
 
 
@@ -4155,6 +4435,12 @@ friction can only be created with this element.
    Additional contact detection buffer beyond ``margin``. When this value is positive, contacts with distance between
    ``margin`` and ``margin + gap`` are included in ``mjData.contact`` as inactive contacts but no contact forces are
    generated.
+
+.. _contact-pair-adhesion:
+
+:at:`adhesion`: :at-val:`real, "0"`
+   Adhesive force of contacts generated by this pair, overriding the sum of the geoms'
+   :ref:`adhesion<body-geom-adhesion>` values. See there for detailed semantics.
 
 
 .. _contact-exclude:
@@ -4289,6 +4575,13 @@ cases, the user will specify a :el:`flexcomp` which will then automatically cons
    An array of MuJoCo body names (separated by white space) to which each node belongs. The number of body names
    should equal the number of nodes (nnode). See the flexcomp :ref:`dof<body-flexcomp-dof>` attribute for more details.
 
+.. _deformable-flex-nodecoord:
+
+:at:`nodecoord`: :at-val:`real(3*nnode), optional`
+   The local coordinates of the nodes within the corresponding body frames. If this attribute is omitted, all
+   coordinates are (0,0,0) or in other words, the nodes coincide with the centers of the body frames. Nonzero
+   coordinates are required when several nodes share a body, for example nodes pinned to a parent body.
+
 .. _deformable-flex-cellcount:
 
 :at:`cellcount`: :at-val:`int(3), optional`
@@ -4315,12 +4608,15 @@ these mechanisms to be combined as desired.
 .. _flex-edge-stiffness:
 
 :at:`stiffness`: :at-val:`real(1), "0"`
-   Stiffness of all edges. Only for 1D flex. For 2D and 3D, plugins must be used.
+   Stiffness of all edges. Only for 1D flex. Integrated explicitly; not supported by the
+   :ref:`discrete<option-integrator>` integrator (use :ref:`elasticity<flex-elasticity>` or
+   :ref:`edge equality<flexcomp-edge-equality>` instead).
 
 .. _flex-edge-damping:
 
 :at:`damping`: :at-val:`real(1), "0"`
-   Damping of all edges.
+   Damping of all edges. Integrated explicitly; not supported by the :ref:`discrete<option-integrator>` integrator
+   (use :ref:`elasticity/damping<flex-elasticity-damping>` instead).
 
 
 .. _flex-elasticity:
@@ -4328,12 +4624,89 @@ these mechanisms to be combined as desired.
 :el-prefix:`flex/` |-| **elasticity** |?|
 '''''''''''''''''''''''''''''''''''''''''
 
-The elasticity model is a `Saint Venant-Kirchhoff
+**2D and 3D flexes** use a `Saint Venant-Kirchhoff
 <https://en.wikipedia.org/wiki/Hyperelastic_material#Saint_Venant%E2%80%93Kirchhoff_model>`__ model discretized with
 piecewise linear finite elements, intended to simulate the compression or elongation of hyperelastic materials subjected
 to large displacements (finite rotations) and small strains, since it uses a nonlinear strain-displacement but a linear
 stress-strain relationship. See also :ref:`deformable <CDeformable>` objects and `this model
 <https://github.com/google-deepmind/mujoco/blob/main/model/flex/floppy.xml>`__.
+
+For 3D flexes, the stretching energy density is :math:`\mu \, \textrm{tr}(\varepsilon^2) + \frac{\lambda}{2}
+\textrm{tr}(\varepsilon)^2`, where :math:`\varepsilon` is the Green strain and :math:`\mu = E / (2 (1 + \nu))`,
+:math:`\lambda = E \nu / ((1 + \nu) (1 - 2 \nu))` are the Lamé parameters given by :ref:`young<flex-elasticity-young>`
+:math:`E` and :ref:`poisson<flex-elasticity-poisson>` :math:`\nu`. For 2D flexes (shells of
+:ref:`thickness<flex-elasticity-thickness>` :math:`t`), the stretching (membrane) energy per unit area is :math:`t` times
+the same density with the plane-stress parameter :math:`\lambda^* = E \nu / (1 - \nu^2)` instead of :math:`\lambda`.
+The bending energy of 2D flexes is a discrete hinge model for flat references, normalized so that bending a flat sheet
+into a cylinder of curvature :math:`\kappa` stores the Kirchhoff plate energy :math:`D \kappa^2 / 2` per unit area, with
+bending rigidity :math:`D = E t^3 / (12 (1 - \nu^2))`. Poisson's ratio enters the bending energy only through :math:`D`.
+
+**1D flexes** are `discrete elastic rods <https://www.cs.columbia.edu/cg/pdfs/143-rods.pdf>`__ with bending and torsion
+and cross-section given by :ref:`section<flex-elasticity-section>` (see :ref:`Rods <CRod>` for details):
+
+- **Bending:** Every interior vertex shared by two edges of reference lengths :math:`\ell_0, \ell_1` stores bending
+  energy :math:`k |\kappa b - \kappa b_0|^2` with stiffness :math:`k = E I / (\ell_0 + \ell_1)`, where :math:`\kappa b`
+  is the discrete curvature binormal and :math:`I` is the second moment of area of the cross-section. Vertices bent by
+  more than :math:`10^{-4}` rad in ``qpos0`` keep their reference curvature :math:`\kappa b_0` (so curved rods such as
+  rings or arcs are at rest in ``qpos0``); for an isolated curved vertex on a twistless circular rod, only the curvature
+  magnitude :math:`|\kappa b_0|` is held and its bending plane is free. Less-bent vertices are treated as straight
+  (:math:`\kappa b_0 = 0`); to start a straight rod in a bent or coiled pose with stored energy, set ``qpos`` or use a
+  :ref:`keyframe<keyframe>`.
+- **Torsion:** Each vertex of a single-hinge chain has torsional stiffness :math:`k_t = G J / (\ell_0 + \ell_1)`, while
+  pairs of adjacent curved vertices on closed circular loops (or raw ``<flex dim="1">`` chains without twist joints)
+  penalize the dihedral twist of their osculating planes across the shared edge of length :math:`\ell_1` with stiffness
+  :math:`k_d = G J / (2 \ell_1)`. Here :math:`G` is the shear modulus from :ref:`shear<flex-elasticity-shear>` or
+  :math:`G = E / (2 (1 + \nu))` when :at:`shear` is zero, and :math:`J` is the Saint-Venant torsional constant of the
+  cross-section.
+- **Per-edge twist joints and clamped vs. free ends:** For open-chain 1D elastic rods with :math:`n \ge 2` edges (both
+  **circle** and **box** :ref:`sections<flex-elasticity-section>`), :ref:`flexcomp<body-flexcomp>` creates per-edge
+  twist bodies and hinge joints ``<name>_twist_0``, ..., ``<name>_twist_{n-2}``, ``<name>_twist`` parented to the world
+  body, with per-edge polar mass moment of inertia (:math:`\frac{1}{2} m_e r^2` for **circle** and
+  :math:`\frac{1}{3} m_e (a^2 + b^2)` for **box** half-sizes :math:`a, b`) and frame-indifferent relative Rayleigh
+  torsional damping. An edge whose two points are pinned is clamped: the first edge with ``<pin id="0 1"/>``, or the
+  last edge when the last two points of a rod with :math:`n \ge 3` edges are pinned. A clamped edge has no twist joint
+  (``<name>_twist_0`` or ``<name>_twist`` is omitted), and the body holding it fixes that end's material frame and
+  receives the reaction torque of the rod. With ``<pin id="0"/>`` or no pin, ``<name>_twist_0`` remains free, and an
+  unclamped ``<name>_twist`` can be actuated to twist the far end. A raw :ref:`flex<deformable-flex>` binds the hinge
+  joints with these names: each unclamped edge needs one and, when the first edge is free, ``<name>_twist_0`` must
+  immediately precede the joint of the second edge. Contact Jacobians couple frictional contact forces via their
+  cross-sectional lever arm into each element's two vertices and edge twist DOF, including the velocity of the surface
+  point due to the rotation of the element, enabling circular cables to roll on surfaces and twist in grippers. Because
+  the per-edge twist DOFs have small polar inertia and stiff torsional coupling, the :ref:`discrete<option-integrator>`
+  integrator with the ``CG`` or ``Newton`` :ref:`solver<option-solver>` is recommended: it solves the tridiagonal
+  torsional system, including the bending stiffness of each twist angle, implicitly (``PGS`` is not supported with
+  flex). Otherwise use a smaller timestep with ``Euler`` or ``RK4``.
+- **Box sections:** For :at:`section` **box** (requires a single open chain with at least two elements and per-edge
+  twist joints, which :ref:`flexcomp<body-flexcomp>` creates; a raw flex without them fails to compile), the principal
+  bending stiffnesses :math:`k_{1,2} = E I_{1,2} / (\ell_0 + \ell_1)` are anisotropic, all interior vertices carry
+  directional reference curvature in the material frame, and bending damping uses the geometric mean
+  :math:`\sqrt{k_1 k_2}` on the weak axis so that the damping ratio :math:`\zeta_i \propto \sqrt{k_i}` is equalized
+  across both principal axes. Rendering and collisions with planes, spheres, capsules, boxes, and other 1D rods use an
+  oriented box of half-sizes :ref:`sectionsize<flex-elasticity-sectionsize>` in the DER material frame.
+  Against other geom types (meshes, cylinders, ellipsoids, height fields) and 2D or 3D flexes, the elements collide as
+  capsules whose radius is the minor half-size, which the compiler assigns to :at:`radius`; an explicit :at:`radius`
+  that differs from it is a compile error.
+- **State:** In ``mjData.plastic`` at ``flex_plasticadr[f]``, an open rod with per-edge twist joints (every box-section
+  rod has them) stores ``6 n + (n - 1)`` numbers: the time-parallel reference frames ``(t_old, u_old)`` of its
+  :math:`n` edges, followed by the reference twist of each interior vertex, unwrapped across steps so that the twist
+  energy stays continuous when the rod writhes or tumbles. This is not plasticity, but state snapshots must include
+  ``mjSTATE_PLASTIC`` to save and restore it. Without it (after :ref:`mj_resetData` or a keyframe without plastic
+  state), the reference frames restart from the reference frame of the first edge (following its body when clamped, or
+  transported from ``qpos0`` to the current tangent when free), propagated twist-free along the rod.
+- **Limitations:** Stretching is not included; use :ref:`edge<flex-edge>` equality constraints (or edge stiffness under
+  integrators other than ``discrete``) instead. Rod elasticity is integrated implicitly by
+  :ref:`discrete<option-integrator>` (using a positive semi-definite Hessian approximation) and explicitly by ``Euler``
+  and ``RK4``; ``implicit`` and ``implicitfast`` are not supported, nor are :ref:`dof<body-flexcomp-dof>` **trilinear**
+  and **quadratic**.
+
+Flex elasticity (both standard and interpolated) supports vertices or nodes attached to articulated bodies, including
+jointless welded children, under both **Newton** and **CG** with the :ref:`discrete<option-integrator>` integrator.
+A vertex or node pinned to a moving body follows that body's motion and applies its reaction force and torque to the
+body. **Newton** is fastest when every vertex and node is fixed or sits on a body with three slide joints along the
+world axes: their stiffness is then assembled as 3x3 vertex blocks. Once any flex in the model has another kind of
+attachment, the stiffness of all its flexes is pulled back through the attachment Jacobians, which costs more per step.
+Mocap attachments are not supported for non-rigid flexes with elasticity because mocap poses do not provide velocities
+for elastic damping, except for 1D flexes with zero :ref:`damping<flex-elasticity-damping>`.
 
 .. _flex-elasticity-young:
 
@@ -4348,6 +4721,14 @@ stress-strain relationship. See also :ref:`deformable <CDeformable>` objects and
    This unitless quantity is in the range :math:`[0, 0.5)`.
    Small or large values imply compressibility or incompressiblity, respectively.
 
+.. _flex-elasticity-shear:
+
+:at:`shear`: :at-val:`real(1), "0"`
+   Shear modulus :math:`G` used for the torsional stiffness of 1D flexes, units of
+   :math:`\textrm{pressure}=\textrm{force}/\textrm{area}`. Must be non-negative. If zero, the isotropic value
+   :math:`G = E / (2 (1 + \nu))` is computed from :ref:`young<flex-elasticity-young>` and
+   :ref:`poisson<flex-elasticity-poisson>`; if positive, it overrides that value. Ignored for 2D and 3D flexes.
+
 .. _flex-elasticity-damping:
 
 :at:`damping`: :at-val:`real(1), "0"`
@@ -4357,9 +4738,44 @@ stress-strain relationship. See also :ref:`deformable <CDeformable>` objects and
 .. _flex-elasticity-thickness:
 
 :at:`thickness`: :at-val:`real(1), "-1"`
-   Shell thickness, units of length; only for used 2D flexes. Used to scale the stretching stiffness.
+   Shell thickness, units of length; only used for 2D flexes. The stretching stiffness of 2D flexes is proportional to
+   the thickness :math:`t` and their bending stiffness to :math:`t^3`, see :ref:`elasticity<flex-elasticity>`.
    This thickness can be set equal to 2 times the :ref:`radius <deformable-flex-radius>` in order to match the geometry,
    but is exposed separately since the radius might be constrained by considerations related to collision detection.
+
+.. image:: https://www.gstatic.com/mujoco/model/plastic/clay.webp
+   :width: 40%
+   :align: right
+   :target: https://github.com/google-deepmind/mujoco/blob/main/model/plastic/clay.xml
+
+.. _flex-elasticity-yield:
+
+:at:`yield`: :at-val:`real(1 or 2), "0"`
+   Dimensionless plastic yield strain thresholds :math:`\varepsilon_y` for stretching and bending of 2D and 3D flexes.
+   For non-interpolated 2D flexes, a single value applies to both, e.g., ``yield="0.01"`` is equivalent to
+   ``yield="0.01 0.01"``; for other flexes, a single value is the stretching threshold. A mode (stretching or bending)
+   is plastic if its threshold is positive at compile time; its plastic state is then allocated in ``mjData.plastic``
+   and the bit of the mode is set in ``mjModel.flex_plasticmode[f]`` (1: bending, 2: stretching). A mode whose threshold
+   is zero has no plastic state and remains purely elastic, e.g., ``yield="0.01 0"`` makes only stretching plastic. As
+   for joints and tendons, setting the threshold of a plastic mode to zero at runtime in ``mjModel.flex_yield`` (which
+   has two columns) corresponds to zero yield strain (full plastic flow). If the stretching (first) threshold is
+   positive, each element's (or interpolated cell's/face's) elastic stretching strain tensor is bounded by the von Mises
+   (:math:`J_2`) yield criterion (3D isochoric in 3D, plane-stress with out-of-plane thinning in tension in 2D) via
+   radial return mapping. If the bending (second) threshold is positive, which requires a non-interpolated 2D flex (a
+   compiler error otherwise), for shells with bending enabled (:ref:`elastic2d<flex-elasticity-elastic2d>` **bend** or
+   **both**), each interior hinge's outer-fiber bending strain :math:`\frac{t}{2} |\Delta\kappa_e| \le \varepsilon_y` is
+   bounded via return mapping in dihedral angle space (assuming an initially flat rest configuration). For example,
+   ``yield="0 0.001"`` makes a shell yield in bending while its stretching remains elastic. 1D flexes do not support
+   plasticity (both values must be zero). In ``mjData.plastic`` at ``flex_plasticadr[f]``, a non-interpolated flex
+   stores its stretching plastic metric offsets first (``3 * elemnum`` entries in 2D or ``6 * elemnum`` entries in 3D
+   when stretching is plastic), followed by ``edgenum`` bending plastic entries in 2D when bending is plastic. An
+   interpolated flex with :ref:`cellcount<body-flexcomp-cellcount>` :math:`(c_x, c_y, c_z)` stores one dimensionless
+   plastic stretching strain per grid cell (``6 * cx * cy * cz`` entries in 3D) or per outer grid face in 2D shell mode
+   (``3 * 2 * (cy*cz + cx*cz + cx*cy)`` entries); the elastic strain is measured in the corotated frame of the polar
+   decomposition of the physical deformation gradient :math:`J_e = \partial x / \partial X`. Bending plasticity is not
+   supported for interpolated flexes: with :ref:`elastic2d<flex-elasticity-elastic2d>` **bend**, :at:`yield` is ignored
+   and the flex remains purely elastic. See
+   `model/plastic/ <https://github.com/google-deepmind/mujoco/tree/main/model/plastic/>`__ for example models.
 
 .. _flex-elasticity-elastic2d:
 
@@ -4368,6 +4784,25 @@ stress-strain relationship. See also :ref:`deformable <CDeformable>` objects and
    "both": bending and stretching. Bending is not yet supported by :ref:`dof<body-flexcomp-dof>` **trilinear** and
    **quadratic**.
 
+.. _flex-elasticity-section:
+
+:at:`section`: :at-val:`[circle, box], "circle"`
+   Cross-section of 1D flexes, used to compute the second moments of area :math:`I_1, I_2` and torsional constant
+   :math:`J` of the bending and torsional stiffnesses. "circle": :math:`I_1 = I_2 = \pi r^4 / 4` and
+   :math:`J = \pi r^4 / 2`, where :math:`r` is the flex :ref:`radius <deformable-flex-radius>`. "box": rectangle with
+   half-sizes given by :ref:`sectionsize<flex-elasticity-sectionsize>` and full sizes :math:`w, h`, with principal
+   second moments :math:`I_1 = h w^3 / 12`, :math:`I_2 = w h^3 / 12`, and Saint-Venant torsional constant :math:`J`
+   (requires an open chain). Both rendering and collision detection use an oriented box of half-sizes
+   :ref:`sectionsize<flex-elasticity-sectionsize>` in the DER material frame when :at:`section` is "box" and a capsule
+   of the flex radius otherwise.
+
+.. _flex-elasticity-sectionsize:
+
+:at:`sectionsize`: :at-val:`real(2), "0 0"`
+   Half-sizes of the "box" cross-section of 1D flexes, units of length. Both values must be positive when
+   :ref:`section<flex-elasticity-section>` is "box"; ignored otherwise. With a "box" section the flex radius is set
+   to the minor half-size, so :at:`radius` must be omitted or equal to it.
+
 .. _flex-contact:
 
 :el-prefix:`flex/` |-| **contact** |?|
@@ -4375,19 +4810,6 @@ stress-strain relationship. See also :ref:`deformable <CDeformable>` objects and
 
 This element adjusts the contact properties of the flex. It is mostly identical to geom contact properties, with some
 extensions specific to flexes.
-
-.. _flex-contact-internal:
-
-:at:`internal`: :at-val:`[true, false], "false"`
-   Enables or disables internal collisions which prevent flex self-penetration and element inversion. Note that flex
-   elements that have shared vertices cannot collide (or else there will be permanent contacts). In 1D and 2D, internal
-   collision checks rely on predefined vertex-element pairs, where the vertex is treated as a sphere with the same
-   radius as the flex. These spheres correspond to non-shared vertices of neighboring elements on the periphery of the
-   flex. The pre-defined vertex-element pairs are generated by the model compiler automatically. In 3D, internal
-   collision checks are performed within each tetraheron: each vertex is collided with the plane corresponding to the
-   opposing triangle face (again using the flex radius). The resulting contacts are always created with condim 1, gap 0,
-   margin 0. Note that internal contacts modify the behavior implied by the :ref:`elasticity parameters<flex-elasticity>`
-   and is recommended only for flexes where element inversion cannot be prevented.
 
 .. _flex-contact-selfcollide:
 
@@ -4398,6 +4820,10 @@ extensions specific to flexes.
    hierarchies and sweep-and-prune (which are two different strategies for midphase collision pruning). **auto** selects
    **sap** in 1D and 2D, and **bvh** in 3D. Which strategy performs better depends on the specifics of the model. The
    automatic setting is just a simple rule which we have found to perform well in general.
+
+   For interpolated flexes (**trilinear** or **quadratic** :ref:`dofs<body-flexcomp-dof>`), elements in the same or
+   neighboring :ref:`cells<body-flexcomp-cellcount>` do not self-collide, so self-collision requires at least 3 cells
+   along an axis; **auto** prunes non-neighboring cell pairs by their bounding boxes before testing element pairs.
 
 .. _flex-contact-activelayers:
 
@@ -4415,7 +4841,6 @@ extensions specific to flexes.
 .. _flex-contact-condim:
 .. _flex-contact-priority:
 .. _flex-contact-friction:
-.. _flex-contact-solmix:
 .. _flex-contact-solref:
 .. _flex-contact-solimp:
 .. _flex-contact-margin:
@@ -4423,7 +4848,7 @@ extensions specific to flexes.
 
 .. |deformable/flex/contact attrib list| replace::
    :at:`contype`, :at:`conaffinity`, :at:`condim`, :at:`priority`, :at:`friction`,
-   :at:`solmix`, :at:`solref`, :at:`solimp`, :at:`margin`, :at:`gap`
+   :at:`solref`, :at:`solimp`, :at:`margin`, :at:`gap`
 
 |deformable/flex/contact attrib list|
    Same meaning as regular :ref:`geom <body-geom>` attributes.
@@ -4431,9 +4856,31 @@ extensions specific to flexes.
 .. _flex-contact-passive:
 
 :at:`passive`: :at-val:`[true, false], "false"`
-   When enabled, the contact is not added to the contact solver but it is instead used to compute passive
-   (spring-damper) contact forces. All contacts, regardless of the specified condim, are frictionless (condim 1). This
-   is an experimental feature.
+   When enabled, contact of this flex with another flex, with itself, or with any geom (static, mocap, or moving) is
+   not added to the contact solver and is instead applied as a passive force.
+
+   Contacts with ``condim >= 3`` include isotropic lagged Coulomb sliding friction using the pair's first ``friction``
+   coefficient, integrated implicitly as viscous damping regularized below ``1e-3`` m/s from the normal penalty force
+   and slip velocity at the start of the step (skipping contacts on first impact). Pairs with ``condim`` 4 or 6 still
+   take the passive path as sliding-only (``condim`` 3), ignoring torsional and rolling friction. Mocap bodies have no
+   ``qvel``, so passive contact damping and friction see a stationary surface (matching the constraint solver). Because
+   static friction is approximated by viscous regularization, sustained tangential load produces slow creep on the
+   order of ``1 mm/s``; set ``condim="1"`` for frictionless contacts, or leave this option off when exact dry stiction
+   or torsional/rolling friction is required.
+
+   The force is a penalty on penetration depth whose stiffness is chosen as a natural frequency scaled by the minimum
+   nonzero participating effective mass (the vertex mass, the effective cage node mass scaled by the node-to-vertex
+   ratio for interpolated flexes, or the body's translational effective mass for moving geoms), so a single value is
+   appropriate across model scales and mesh resolutions; it is not user-specified. That stiffness is integrated
+   implicitly, its curvature being carried by the effective metric, and is therefore far stiffer than an explicit force
+   at the same timestep could be. It follows that the feature requires the ``discrete``
+   :ref:`integrator<option-integrator>`, with the ``CG`` or ``Newton`` :ref:`solver<option-solver>` and no
+   :ref:`noslip<option-noslip_iterations>` iterations (with :ref:`sleep<option-flag-sleep>` supported when
+   :ref:`islands<option-flag-island>` are enabled). A model requesting passive flex collisions otherwise is rejected
+   with an error.
+
+   Being a penalty force, it does not guarantee non-penetration: a thin flex moving fast enough to cross another
+   within one step will pass through it. This is an experimental feature.
 
 
 .. _deformable-skin:
@@ -4462,9 +4909,7 @@ vertex. Normals then are computed automatically given the resulting global verte
 Finally, the skin can be inflated by applying an offset to each vertex position along its (computed) normal.
 Skins are one-sided for rendering purposes; this is because back-face culling is needed to avoid shading and aliasing
 artifacts. When the skin is a closed 3D shape this does not matter because the back sides cannot be seen. But if the
-skin is a 2D object, we have to specify both sides and offset them slightly to avoid artifacts. Note that the
-composite objects generate skins automatically. So one can save an XML model with a composite
-object, and obtain an elaborate example of how a skin is specified in the XML.
+skin is a 2D object, we have to specify both sides and offset them slightly to avoid artifacts.
 
 Similar to meshes, skins can be specified directly in the XML via attributes documented later, or loaded from a binary
 SKN file which is in a custom format. The specification of skins is more complex than meshes because of the bone
@@ -4730,8 +5175,9 @@ of the other body, without any joint elements in the child body. Weld constraint
    relative to body1. The position part (first 3 components) gives the anchor coordinates in the local frame of body1,
    and the quaternion part (last 4 components) gives the relative orientation of body2 relative to body1. If the
    quaternion part (i.e., last 4 components of the vector) are all zeros, as in the default setting, this attribute is
-   ignored and the relative pose is the one corresponding to the model reference pose in qpos0. The unusual
-   default is because all equality constraint types share the same default for their numeric parameters.
+   ignored and the relative pose is the one corresponding to the model reference pose in qpos0, which
+   :ref:`mj_setConst` recomputes; ``mjModel.eq_data[11]`` marks such welds. The unusual default is because all
+   equality constraint types share the same default for their numeric parameters.
 
 .. _equality-weld-anchor:
 
@@ -4877,32 +5323,6 @@ as there are edges in the specified flex. See `this model
    Name of the flex whose edges are being constrained.
 
 
-.. _equality-flexvert:
-
-:el-prefix:`equality/` |-| **flexvert** |*|
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-This element constrains the trace and the derminant of the strain tensor to that of the identity matrix as in Chen, Kry,
-and Vouga, "Locking-free Simulation of Isometric Thin Plates", 2019. The strain tensor is computed per triangle and
-averaged over all triangles adjacent to a vertex. This reduces the number of constraints from 2T to 2V, freeing V
-degrees of freedom to avoid locking. It is only supported for dimension 2, i.e., cloth-like flexes. See `this model
-<https://github.com/google-deepmind/mujoco/blob/main/model/flex/poncho.xml>`__ for an example.
-
-.. _equality-flexvert-name:
-.. _equality-flexvert-class:
-.. _equality-flexvert-active:
-.. _equality-flexvert-solref:
-.. _equality-flexvert-solimp:
-
-:at:`name`, :at:`class`, :at:`active`, :at:`solref`, :at:`solimp`
-   Same as in :ref:`connect <equality-connect>` element.
-
-.. _equality-flexvert-flex:
-
-:at:`flex`: :at-val:`string, required`
-   Name of the flex whose vertices are being constrained.
-
-
 .. _equality-flexstrain:
 
 :el-prefix:`equality/` |-| **flexstrain** |*|
@@ -4915,6 +5335,13 @@ at each of the 8 Gauss points, giving 26 constraints per element. For quadratic 
 (3 invariants + 3 shear) are constrained at each of the 27 Gauss points, giving 162 constraints per element. This
 constraint type is only supported for dimension 3 flexes with trilinear or quadratic interpolation. See `this model
 <https://github.com/google-deepmind/mujoco/blob/main/model/flex/strain.xml>`__ for an example.
+
+The strain constraint replaces the stretch elasticity of the flex: the compiled element stiffness holds the constraint
+eigenmodes instead of the :ref:`young<flex-elasticity-young>` and :ref:`poisson<flex-elasticity-poisson>` stiffness,
+and the passive stretch force is not computed. A positive :at:`young` is therefore rejected by the compiler unless
+:ref:`elastic2d<flex-elasticity-elastic2d>` is :at-val:`bend`, in which case it only determines the bending stiffness
+of the shell. Note that deactivating the constraint at runtime leaves the flex without stretch elasticity; to simulate
+a volumetric elastic solid, remove the constraint and set :at:`young` and :at:`poisson` before compiling.
 
 .. _equality-flexstrain-name:
 .. _equality-flexstrain-class:
@@ -4957,13 +5384,17 @@ can also represent different forms of mechanical coupling.
    :width: 400px
    :align: right
 
-This element creates a spatial tendon, which is a minimum-length path passing through specified via-points and
-wrapping around specified obstacle geoms. The objects along the path are defined with the sub-elements
-:ref:`site <spatial-site>` and :ref:`geom <spatial-geom>` below. One can also define :ref:`pulleys <spatial-pulley>`
-which split the path in multiple branches. Each branch of the tendon path must start and end with a site, and if it
-has multiple obstacle geoms they must be separated by sites - so as to avoid the need for an iterative solver at the
-tendon level. This example illustrates a multi-branch tendon acting as a finger extensor, with a counter-weight
-instead of an actuator: `tendon.xml <_static/tendon.xml>`__.
+This element creates a spatial tendon, which is a minimum-length path passing through specified via-points and wrapping
+around specified obstacle geoms. The objects along the path are defined with the sub-elements :ref:`site <spatial-site>`
+and :ref:`geom <spatial-geom>` below. One can also define :ref:`pulleys <spatial-pulley>` which split the path in
+multiple branches. Each branch of the tendon path must start and end with a site. Obstacle geoms are either separated by
+sites, or form a :ref:`wrapping chain<CWrapChain>` of consecutive cylinders; both cases are solved without an iterative
+solver at the tendon level. This example illustrates a multi-branch tendon acting as a finger extensor, with a
+counter-weight instead of an actuator: `tendon.xml <_static/tendon.xml>`__. See :ref:`Tendon wrapping<CWrap>` for an
+overview.
+
+A cylinder on a hinge can also act as a spool, which the tendon is anchored to and winds around by any number of turns,
+like the drum of a winch. See the :ref:`turns<spatial-geom-turns>` attribute of the geom sub-element.
 
 A second form of wrapping is where the tendon is constrained to pass *through* a geom rather than
 wrap around it. This is enabled automatically when a sidesite is specified and its position is inside the volume of
@@ -4977,9 +5408,9 @@ the obstacle geom.
 :ref:`material<tendon-spatial-material>` and :ref:`rgba<tendon-spatial-rgba>` attributes below. A special kind of
 visualization is used for unactuated 2-point tendons with :ref:`range<tendon-spatial-range>` or
 :ref:`springlength<tendon-spatial-springlength>` of the form :at-val:`[0 X]`, with positive X. Such tendons act like a
-cable, applying force only when stretched. Therefore when not stretched, they are drawn as a catenary of
-length X, as in the clip on the right of `this example model
-<https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/catenary.xml>`__.
+:ref:`cable<geCable>`, applying force only when stretched (including damped cables, whose damper does not act while
+slack). Therefore when not stretched, they are drawn as a catenary of length X, as in the clip on the right of `this
+example model <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/catenary.xml>`__.
 
 .. _tendon-spatial-name:
 
@@ -5022,9 +5453,11 @@ length X, as in the clip on the right of `this example model
 .. _tendon-spatial-actuatorfrcrange:
 
 :at:`actuatorfrcrange`: :at-val:`real(2), "0 0"`
-   Range for clamping total actuator forces acting on this tendon. See :ref:`CForceRange` for details. The compiler
-   expects the lower bound to be nonpositive and the upper bound to be nonnegative. |br| Setting this attribute without
-   specifying :at:`actuatorfrclimited` is an error if :at:`compiler-autolimits` is "false".
+   Range for clamping total actuator forces acting on this tendon. See :ref:`CForceRange` for details; to limit several
+   commands of one physical actuator, prefer a single multi-input actuator such as :ref:`pid<actuator-pid>` with
+   :ref:`forcerange<actuator-general-forcerange>`. The compiler expects the lower bound to be nonpositive and the upper
+   bound to be nonnegative. |br| Setting this attribute without specifying :at:`actuatorfrclimited` is an error if
+   :at:`compiler-autolimits` is "false".
 
 .. _tendon-spatial-solreflimit:
 
@@ -5078,14 +5511,19 @@ length X, as in the clip on the right of `this example model
 
 :at:`springlength`: :at-val:`real(2), "-1 -1"`
    Spring resting position, can take either one or two values. If one value is given, it corresponds to the length of
-   the tendon at rest. If it is ``-1``, the tendon resting length is determined from the model reference configuration
-   in ``mjModel.qpos0``.  |br| Note that the default value of ``-1``, which invokes the automatic length computation,
-   was designed with :ref:`spatial<tendon-spatial>` tendons in mind, which can only have nonegative length. In order to
-   set the :at:`springlength` of a :ref:`fixed<tendon-fixed>` tendon to ``-1``, use a nearby value like ``-0.99999``.
+   the tendon at rest. If it is ``-1``, the tendon resting length is determined by the compiler from the spring
+   reference configuration in ``mjModel.qpos_spring``.  |br| Note that the default value of ``-1``, which invokes the
+   automatic length computation, was designed with :ref:`spatial<tendon-spatial>` tendons in mind, which can only have
+   nonegative length. In order to set the :at:`springlength` of a :ref:`fixed<tendon-fixed>` tendon to ``-1``, use a
+   nearby value like ``-0.99999``.
    |br| If two non-decreasing values are given, they define a `dead-band <https://en.wikipedia.org/wiki/Deadband>`_
    range. If the tendon length is between the two values, the force is 0. If it is outside this range, the force behaves
    like a regular spring, with the rest-point corresponding to the nearest :at:`springlength` value. A deadband can be
    used to define tendons whose limits are enforced by springs rather than constraints.
+   |br| A spatial tendon with :at:`springlength` :at-val:`"0 L"`, :math:`L > 0`, is a :ref:`cable<geCable>`: its spring
+   and :ref:`damping<tendon-spatial-damping>` combine into a pull-only tension that vanishes when the tendon is shorter
+   than :math:`L`. Such a cable needs positive :ref:`stiffness<tendon-spatial-stiffness>`: without it, it applies no
+   force at all.
 
 .. _tendon-spatial-stiffness:
 
@@ -5104,6 +5542,18 @@ length X, as in the clip on the right of `this example model
 
    The clip on the right is of
    `this model <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/passive/poly_stiffness.xml>`__.
+
+.. _tendon-spatial-springyield:
+
+:at:`springyield`: :at-val:`real, "0"`
+   Elastic yield threshold for the tendon spring. When positive, the tendon spring reference range is allocated in the
+   mutable state vector ``mjData.plastic`` at offset ``mjModel.tendon_plasticadr[i]`` (2 entries, initialized from
+   ``mjModel.tendon_lengthspring``) and shifts permanently whenever the displacement outside the spring deadband exceeds
+   ``springyield`` (ideal elasto-plasticity). For unilateral slack tendons with ``springlength="0 L"`` (``L > 0``),
+   tensile yielding shifts only the upper bound ``L`` while keeping the lower bound pinned at ``0``. When ``0``
+   (default), plasticity is disabled (``mjModel.tendon_plasticadr[i] == -1``) and the spring is purely elastic; setting
+   ``mjModel.tendon_springyield[i] = 0`` at runtime on an already-plastic tendon (``tendon_plasticadr[i] >= 0``)
+   corresponds to zero yield threshold (full plastic slip).
 
 .. _tendon-spatial-damping:
 
@@ -5172,6 +5622,14 @@ which is why we restrict the geom types allowed here to spheres and cylinders. T
 length for tendon wrapping purposes. If a sidesite is defined, and its position is inside the geom, then the tendon is
 constrained to pass through the geom instead of passing around it.
 
+.. _spatial-geom-wrapchain:
+
+**Wrapping chains:** Consecutive cylinder geoms with no sites between them form a *wrapping chain*, which models a
+tendon running over several idlers, each of which it can lift off. The cylinders must have parallel axes and stay in one
+plane, and each geom in a wrapping chain needs a :at:`sidesite` outside its cylinder, which selects the side of the geom
+that the tendon passes. See :ref:`Wrapping chains<CWrapChain>` and the :ref:`wrapping chain figure<CWrapChainFigure>`
+for the path, the requirements and the limitations.
+
 .. _spatial-geom-geom:
 
 :at:`geom`: :at-val:`string, required`
@@ -5182,9 +5640,53 @@ constrained to pass through the geom instead of passing around it.
 
 :at:`sidesite`: :at-val:`string, optional`
    To prevent the tendon path from snapping from one side of the geom to the other as the model configuration varies,
-   the user can define a preferred "side" of the geom. At runtime, the wrap that is closer to the specified site is
-   automatically selected. Specifying a side site is often needed in practice. If the side site is inside the geom, the
-   tendon is constrained to pass through the interior of the geom.
+   the user can define a preferred "side" of the geom. The tendon then goes around the geom the same way as the path
+   from the first endpoint :math:`p_1`, through the side site :math:`s` (projected onto the surface of the geom), to the
+   second endpoint :math:`p_2`. If the straight segment between the endpoints already passes the geom that way, the
+   tendon does not wrap. Formally, the tendon is the shortest path from :math:`p_1` to :math:`p_2` that is homotopic to
+   the polyline :math:`p_1 \to s \to p_2` in the wrapping plane with the geom removed, i.e., that has the same winding
+   angle around the geom center. In the images below, the side site is green and the polyline is the thin grey line.
+
+   .. image:: images/XMLreference/sidesite_homotopy_light.svg
+      :align: center
+      :width: 90%
+      :class: only-light
+
+   .. image:: images/XMLreference/sidesite_homotopy_dark.svg
+      :align: center
+      :width: 90%
+      :class: only-dark
+
+   The tendon snaps off the geom when an endpoint crosses the ray opposite the side site, so side sites should be placed
+   such that the endpoints do not cross this ray over the range of motion, typically near the middle of the wrapped
+   arc. Specifying a side site is often needed in practice. If the side site is inside the geom, the tendon is
+   constrained to pass through the interior of the geom.
+
+.. _spatial-geom-turns:
+
+:at:`turns`: :at-val:`real, optional`
+   If specified, the geom is a spool: a cylinder on a hinge joint that the tendon is anchored to and winds around by any
+   number of turns, like the drum of a winch. The last joint of the geom's body must be a hinge parallel to the axis of
+   the cylinder, and :at:`sidesite` cannot be specified. The site before the geom is the anchor. It must be in the body
+   of the geom and not on the axis of the cylinder. An anchor inside the cylinder is treated as on its surface while the
+   tendon is wound; when paid out, the tendon runs straight from the anchor, so the length jumps at payout by the
+   anchor's depth (put anchors on the surface). The element after the geom is either a site, the fairlead, which must be
+   in a body that the hinge does not move and stay outside the infinite cylinder, or the first idler of a
+   :ref:`wrapping chain<CWrapChain>` that starts at the spool and ends at the next site, where the idlers and the end
+   site must be in bodies that the hinge does not move. The tendon follows the surface
+   from the anchor around the cylinder and leaves it along the tangent to the fairlead, or along the common tangent to
+   the first idler it touches. The turns are counted around the fairlead, or around the center of the first idler (see
+   the :ref:`spool figure<CSpoolIdlerFigure>`). If the fairlead is displaced from the plane of the anchor along the axis
+   of the cylinder, the turns form a helix. Rotating the hinge winds the tendon on or pays it out, with a moment arm
+   equal to the radius of the cylinder. When all of it is paid out, the tendon starts straight from the anchor, and
+   winds the other way if the rotation continues. See :ref:`Spools<CSpool>` for details and limitations.
+
+   The value is the number of turns around the cylinder in the reference configuration ``qpos0``. It is positive if the
+   tendon, followed from the fairlead or the first idler to the anchor, turns around the hinge axis in the positive
+   direction (by the right-hand rule). Positive turns are therefore those which a positive rotation of the hinge winds
+   on, as in panel (a) of the :ref:`spool figure<CSpoolFigure>`. The path is the one with the nearest number of turns
+   that the positions of the anchor and of the fairlead or the first idler allow, so the value only has to be accurate
+   to within half a turn; 0 selects the shortest path.
 
 
 .. _spatial-pulley:
@@ -5252,6 +5754,8 @@ as above.
 
 .. _tendon-fixed-stiffness:
 
+.. _tendon-fixed-springyield:
+
 .. _tendon-fixed-damping:
 
 .. _tendon-fixed-armature:
@@ -5261,7 +5765,7 @@ as above.
 .. |tendon/fixed attrib list| replace::
    :at:`name`, :at:`class`, :at:`group`, :at:`limited`, :at:`range`, :at:`solreflimit`, :at:`solimplimit`,
    :at:`solreffriction`, :at:`solimpfriction`, :at:`frictionloss`, :at:`margin`, :at:`springlength`, :at:`stiffness`,
-   :at:`damping`, :at:`user`
+   :at:`springyield`, :at:`damping`, :at:`user`
 
 |tendon/fixed attrib list|
    Same as in the :ref:`spatial <tendon-spatial>` element.
@@ -5389,6 +5893,8 @@ specify them independently.
 
 :at:`forcerange`: :at-val:`real(2), "0 0"`
    Range for clamping the force output. The first value must be no greater than the second value.
+   On :ref:`orientation<actuator-orientation>` actuators the force is a 3D torque, clamped on its norm: the second
+   value bounds the torque magnitude and the first value must be 0.
    |br| Setting this attribute without specifying :at:`forcelimited` is an error if :at:`autolimits` is "false" in
    :ref:`compiler <compiler>`.
 
@@ -5447,7 +5953,7 @@ specify them independently.
    Armature inertia (or mass for slider joints) contributed by the actuator to its transmission target (joint or tendon
    only). This is the actual inertia of the spinning element inside the actuator (e.g., a rotor). The contributed value
    is scaled by :ref:`gear<actuator-general-gear>` squared, because the gear ratio scales both forces and velocities,
-   leading to `reflected inertia <https://en.wikipedia.org/wiki/Reflective_inertia>`__. See
+   leading to reflected inertia. See
    :ref:`joint<body-joint-armature>` and :ref:`tendon<tendon-fixed-armature>` armature for more details.
 
    See also the note in :ref:`damping<actuator-general-damping>` regarding multiple actuators acting on the same
@@ -5463,16 +5969,23 @@ specify them independently.
 
 :at:`joint`: :at-val:`string, optional`
    This and the next four attributes determine the type of actuator transmission. All of them are optional, and exactly
-   one of them must be specified. If this attribute is specified, the actuator acts on the given joint. For **hinge**
-   and **slide** joints, the actuator length equals the joint position/angle times the first element of :at:`gear`. For
-   **ball** joints, the first three elements of gear define a 3d rotation axis in the child frame around which the
+   one of them must be specified. If this attribute is specified, the actuator acts on the given joint.
+
+   For **hinge** and **slide** joints, the actuator length equals the joint position/angle times the first element of
+   :at:`gear`.
+
+   For **ball** joints, the first three elements of gear define a 3d rotation axis in the child frame around which the
    actuator produces torque. The actuator length is defined as the dot-product between this gear axis and the angle-axis
    representation of the joint quaternion, and is in units of radian if :at:`gear` is normalized (generally scaled by
-   by the norm of :at:`gear`). Note that after total rotation of more than :math:`\pi`, the length will wrap to :math:`-
-   \pi`, and vice-versa. Therefore :el:`position` servos for ball joints should generally use tighter limits which
-   prevent this wrapping. For **free** joints, gear defines a 3d translation axis in the world frame followed by a 3d
-   rotation axis in the child frame. The actuator generates force and torque relative to the specified axes. The
-   actuator length for free joints is defined as zero (so it should not be used with position servos).
+   the norm of :at:`gear`). Note that the length is defined on a circle: after total rotation of more than :math:`\pi`
+   it wraps to :math:`-\pi`, and vice-versa. :ref:`position<actuator-position>` and
+   :ref:`intvelocity<actuator-intvelocity>` servos on such transmissions interpret their setpoint on the circle, driving
+   towards the nearest representative of the target, so targets can be wound continuously through any number of turns
+   and no control limits are required to prevent wrapping.
+
+   For **free** joints, gear defines a 3d translation axis in the world frame followed by a 3d rotation axis in the
+   child frame. The actuator generates force and torque relative to the specified axes. The actuator length for free
+   joints is defined as zero (so cannot be used with position servos).
 
 .. _actuator-general-jointinparent:
 
@@ -5493,6 +6006,7 @@ specify them independently.
    translation and rotation are global for :at:`jointinparent`.
 
 ..  youtube:: s-0JHanqV1A
+    :aspect: 16:7
     :align: right
     :height: 150px
 
@@ -5502,13 +6016,14 @@ specify them independently.
    When using a :at:`site` transmission, measure the translation and rotation w.r.t the frame of the :at:`refsite`. In
    this case the actuator *does* have length and :el:`position` actuators can be used to directly control an end
    effector, see `refsite.xml
-   <https://github.com/google-deepmind/mujoco/tree/main/test/engine/testdata/actuation/refsite.xml>`__ example
-   model. As above, the length is the dot product of the :at:`gear` vector and the frame difference. So ``gear="0 1 0 0
-   0 0"`` means "Y-offset of :at:`site` in the :at:`refsite` frame", while ``gear="0 0 0 0 0 1"`` means rotation "Z-
-   rotation of :at:`site` in the :at:`refsite` frame". It is recommended to use a normalized :at:`gear` vector with
-   nonzeros in only the first 3 *or* the last 3 elements of :at:`gear`, so the actuator length will be in either length
-   units or radians, respectively. As with ball joints (see :at:`joint` above), for rotations which exceed a total angle
-   of :math:`\pi` will wrap around, so tighter limits are recommended.
+   <https://github.com/google-deepmind/mujoco/tree/main/test/engine/testdata/actuation/refsite.xml>`__ example model. As
+   above, the length is the dot product of the :at:`gear` vector and the frame difference. So ``gear="0 1 0 0 0 0"``
+   means "Y-offset of :at:`site` in the :at:`refsite` frame", while ``gear="0 0 0 0 0 1"`` means rotation "Z- rotation
+   of :at:`site` in the :at:`refsite` frame". It is recommended to use a normalized :at:`gear` vector with nonzeros in
+   only the first 3 *or* the last 3 elements of :at:`gear`, so the actuator length will be in either length units or
+   radians, respectively. As with ball joints (see :ref:`general/joint<actuator-general-joint>` above), rotational
+   lengths are defined on a circle and servo setpoints are interpreted on it; control limits are not required to prevent
+   wrapping.
 
 .. _actuator-general-body:
 
@@ -5553,25 +6068,27 @@ specify them independently.
 
 .. _actuator-general-dyntype:
 
-:at:`dyntype`: :at-val:`[none, integrator, filter, filterexact, muscle, user], "none"`
+:at:`dyntype`: :at-val:`[none, integrator, filter, filterexact, pid, dcmotor, muscle, user], "none"`
    Activation dynamics type for the actuator. The available dynamics types were already described in the :ref:`Actuation
    model <geActuation>` section. Repeating that description in somewhat different notation (corresponding to the mjModel
    and mjData fields involved) we have:
 
-   =========== ======================================
-   Keyword     Description
-   =========== ======================================
-   none        No internal state
-   integrator  act_dot = ctrl
-   filter      act_dot = (ctrl - act) / dynprm[0]
-   filterexact Like filter but with exact integration
-   muscle      act_dot = mju_muscleDynamics(...)
-   user        act_dot = mjcb_act_dyn(...)
-   =========== ======================================
+   ============= ======================================
+   Keyword       Description
+   ============= ======================================
+   none          No internal state
+   integrator    act_dot = ctrl
+   filter        act_dot = (ctrl - act) / dynprm[0]
+   filterexact   Like filter but with exact integration
+   pid           act_dot = position error; see :ref:`pid<actuator-pid>`
+   dcmotor       DC motor electrical dynamics, see :ref:`dcmotor<actuator-dcmotor>`
+   muscle        act_dot = mju_muscleDynamics(...)
+   user          act_dot = mjcb_act_dyn(...)
+   ============= ======================================
 
 .. _actuator-general-gaintype:
 
-:at:`gaintype`: :at-val:`[fixed, affine, muscle, user], "fixed"`
+:at:`gaintype`: :at-val:`[fixed, affine, muscle, dcmotor, pid, so3, user], "fixed"`
    The gain and bias together determine the output of the force generation mechanism, which is currently assumed to be
    affine. As already explained in :ref:`Actuation model <geActuation>`, the general formula is:
    scalar_force = gain_term \* (act or ctrl) + bias_term.
@@ -5584,12 +6101,15 @@ specify them independently.
    fixed   gain_term = gainprm[0]
    affine  gain_term = gain_prm[0] + gain_prm[1]*length + gain_prm[2]*velocity
    muscle  gain_term = mju_muscleGain(...)
+   dcmotor DC motor gain (K or K/R), see :ref:`dcmotor<actuator-dcmotor>`
+   pid     PID controller with setpoint inputs, see :ref:`pid<actuator-pid>`
+   so3     geodesic orientation servo, computed jointly over 3 force outputs, see :ref:`orientation<actuator-orientation>`
    user    gain_term = mjcb_act_gain(...)
    ======= ===============================
 
 .. _actuator-general-biastype:
 
-:at:`biastype`: :at-val:`[none, affine, muscle, user], "none"`
+:at:`biastype`: :at-val:`[none, affine, muscle, dcmotor, so3, user], "none"`
    The keywords have the following meaning:
 
    ======= ================================================================
@@ -5598,8 +6118,12 @@ specify them independently.
    none    bias_term = 0
    affine  bias_term = biasprm[0] + biasprm[1]*length + biasprm[2]*velocity
    muscle  bias_term = mju_muscleBias(...)
+   dcmotor DC motor bias: back-EMF, cogging, LuGre friction, see :ref:`dcmotor<actuator-dcmotor>`
+   so3     damping term of the geodesic orientation servo, see :ref:`orientation<actuator-orientation>`
    user    bias_term = mjcb_act_bias(...)
    ======= ================================================================
+
+   Note that :at:`gaintype` and :at:`biastype` must either both be "so3" or neither.
 
 .. _actuator-general-dynprm:
 
@@ -5623,6 +6147,41 @@ specify them independently.
    Bias parameters. The affine bias type uses three parameters. The length of this array is not enforced by the parser,
    so the user can enter as many parameters as needed. These defaults are not compatible with muscle actuators; see
    :ref:`muscle <actuator-muscle>` below.
+
+.. _actuator-general-velrange:
+
+:at:`velrange`: :at-val:`real(2), "0 0"`
+   Range of the velocity-setpoint input of a :ref:`pid<actuator-pid>` actuator.
+
+.. _actuator-general-ffrange:
+
+:at:`ffrange`: :at-val:`real(2), "0 0"`
+   Range of the feedforward input of a :ref:`pid<actuator-pid>` actuator.
+
+.. _actuator-general-inheritrange:
+
+:at:`inheritrange`: :at-val:`real, "0"`
+   Sets the range of a position servo from the range of its joint or tendon, as described in
+   :ref:`position/inheritrange<actuator-position-inheritrange>`: the :at:`ctrlrange`, or the :at:`actrange` if
+   :at:`dyntype` is "integrator". It has an effect on an actuator with affine bias and either fixed gain, where
+   ``gainprm[0]`` equals ``-biasprm[1]``, or gaintype "pid": the actuators which the
+   :ref:`position<actuator-position>`, :ref:`intvelocity<actuator-intvelocity>` and :ref:`pid<actuator-pid>` shortcuts
+   create.
+
+.. _actuator-general-input:
+
+:at:`input`: :at-val:`string, optional`
+   Input signature of the actuator: which controls make up its control block, recorded in
+   ``mjModel.actuator_ctrlspec``. For gaintype "so3" it selects the orientation chart: "expmap" (3 controls, the
+   default) or "quat" (4 controls); see :ref:`orientation/input<actuator-orientation-input>`. For gaintypes "pid" and
+   "dcmotor" it is a token list selecting the input subset; see :ref:`pid/input<actuator-pid-input>` and
+   :ref:`dcmotor/input<actuator-dcmotor-input>`. For gaintypes "fixed" and "affine" it declares what the single control
+   is, and does not affect the simulation: "pos", a position setpoint; "vel", a velocity setpoint; "pressure", a
+   pressure, the gain being an area. Without a declaration the control is a command, scaled by the gain. The
+   :ref:`position<actuator-position>`, :ref:`velocity<actuator-velocity>`, :ref:`intvelocity<actuator-intvelocity>` and
+   :ref:`cylinder<actuator-cylinder>` shortcuts declare "pos", "vel", "vel" and "pressure" respectively, and
+   :ref:`mj_actuatorInputName` returns the declaration. An input signature inherited from a default class is discarded
+   when the gaintype changes; ``input=""`` restores the gaintype's default.
 
 .. _actuator-general-actearly:
 
@@ -5724,8 +6283,10 @@ Attribute Setting             Attribute Setting
 dyntype   none or filterexact dynprm    timeconst 0 0
 gaintype  fixed               gainprm   kp 0 0
 biastype  affine              biasprm   0 -kp -kv
+input     pos
 ========= =================== ========= =============
 
+On purely rotational transmissions, setpoints are interpreted on the circle; see :ref:`gear<actuator-general-gear>`.
 
 This element has one custom attribute in addition to the common attributes:
 
@@ -5803,11 +6364,13 @@ This element has one custom attribute in addition to the common attributes:
    `damping ratio <https://en.wikipedia.org/wiki/Damping#Damping_ratio_definition>`__.
    A value of 1 corresponds to a *critically damped* oscillator, which often produces desirable behavior.
    Values smaller or larger than 1 correspond to underdamped and overdamped oscillations, respectively.
-   The mass :math:`m` is computed at the reference configuration ``mjModel.qpos0``, taking into account joint
-   :ref:`armature <body-joint-armature>`.
+   The reflected mass :math:`m = (J M^{-1} J^T)^{-1}` is computed at the reference configuration ``mjModel.qpos0`` from
+   the actuator transmission Jacobian :math:`J` and inertia matrix :math:`M` (averaged across force outputs for
+   multi-output actuators), taking into account joint :ref:`armature <body-joint-armature>`, tendon
+   :ref:`armature <tendon-spatial-armature>`, and actuator :ref:`armature <actuator-general-armature>`.
    However, passive :ref:`damping <body-joint-damping>` or :ref:`frictionloss <body-joint-frictionloss>` in the affected
-   joints are not taken into account; if they are non-negligible, :at:`dampratio` values smaller than 1 might be
-   required to achieve desirable motion.
+   joints or tendons are not taken into account; if they are non-negligible, :at:`dampratio` values smaller than 1 might
+   be required to achieve desirable motion.
    When using this attribute, it is recommended to use the implicitfast or implicit :ref:`integrators<geIntegration>`.
 
 .. _actuator-position-timeconst:
@@ -5827,18 +6390,253 @@ This element has one custom attribute in addition to the common attributes:
    :at:`ctrlrange` to :at-val:`[0.1, 0.9]` and :at-val:`[-0.1, 1.1]`, respectively. Values smaller than 1 are useful for
    not hitting the limits; values larger than 1 are useful for maintaining control authority at the limits (being able
    to push on them). This attribute is exclusive with :at:`ctrlrange` and available only for joint and tendon
-   transmissions which have :at:`range` defined. Note that while :at:`inheritrange` is available both as a
-   :ref:`position<actuator-position>` attribute and in the :ref:`default class<default-position-inheritrange>`,
-   saved XMLs always convert it to explicit :at:`ctrlrange` at the actuator.
+   transmissions which have :at:`range` defined. A model which is saved :ref:`as it was compiled
+   <compiler-savecompiled>` has the explicit :at:`ctrlrange` at the actuator in place of this attribute.
+
+.. _actuator-pid:
+
+:el-prefix:`actuator/` |-| **pid** |*|
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+This element creates a PID controller with position and velocity setpoint inputs on a single force output, with optional
+integral action and feedforward. With the default input signature ``[pos, vel]`` the force is
+:math:`k_p (u_{pos} - l) + k_v (u_{vel} - v)` where :math:`l, v` are the actuator length and velocity; with a zero
+velocity setpoint this is identical to :ref:`position<actuator-position>`. The input signature is any subset of
+``[pos, vel, ff]``, selected by :ref:`input<actuator-pid-input>`: an absent setpoint input is fixed at zero, and the
+``ff`` input adds a feedforward force. Integral action is enabled by :ref:`ki<actuator-pid-ki>`: the position error is integrated in
+:ref:`act<siPhysicsState>` and contributes :math:`k_i \cdot act` to the force, with anti-windup clamping by
+:ref:`imax<actuator-pid-imax>`.
+:ref:`slewmax<actuator-pid-slewmax>` limits the rate of change of the effective position setpoint. Each of these
+features, when enabled, adds one activation state, in the order [slew, integral]. The underlying
+:ref:`general<actuator-general>` attributes are set as follows:
+
+========= ===================== ========= =========
+Attribute Setting               Attribute Setting
+========= ===================== ========= =========
+dyntype   none or pid dynprm    imax 0 0
+gaintype  pid                   gainprm   ki 0 0
+biastype  affine                biasprm   0 -kp -kv
+========= ===================== ========= =========
+
+This element has custom attributes in addition to the common attributes:
+
+.. _actuator-pid-name:
+
+.. _actuator-pid-class:
+
+.. _actuator-pid-group:
+
+.. _actuator-pid-nsample:
+
+.. _actuator-pid-interp:
+
+.. _actuator-pid-delay:
+
+.. _actuator-pid-ctrllimited:
+
+.. _actuator-pid-forcelimited:
+
+.. _actuator-pid-ctrlrange:
+
+.. _actuator-pid-forcerange:
+
+.. _actuator-pid-lengthrange:
+
+.. _actuator-pid-gear:
+
+.. _actuator-pid-damping:
+
+.. _actuator-pid-armature:
+
+.. _actuator-pid-cranklength:
+
+.. _actuator-pid-user:
+
+.. _actuator-pid-joint:
+
+.. _actuator-pid-jointinparent:
+
+.. _actuator-pid-tendon:
+
+.. _actuator-pid-slidersite:
+
+.. _actuator-pid-cranksite:
+
+.. _actuator-pid-site:
+
+.. _actuator-pid-refsite:
+
+.. _actuator-pid-kp:
+
+:at:`kp`: :at-val:`real, "1"`
+   Position feedback gain.
+
+.. _actuator-pid-kv:
+
+:at:`kv`: :at-val:`real, "0"`
+   Velocity feedback gain: applied to the velocity error when the ``vel`` input is present, and as pure damping
+   otherwise. When using this attribute, it is recommended to use the implicitfast or implicit
+   :ref:`integrators<geIntegration>`.
+
+.. _actuator-pid-dampratio:
+
+:at:`dampratio`: :at-val:`real, "0"`
+   Damping applied by the actuator, using damping ratio units, as for
+   :ref:`position/dampratio<actuator-position-dampratio>`. This attribute is exclusive with :at:`kv`.
+
+.. _actuator-pid-ki:
+
+:at:`ki`: :at-val:`real, "0"`
+   Integral gain. A nonzero value enables integral action: the position error is integrated in
+   :ref:`act<siPhysicsState>` (:ref:`dyntype<actuator-general-dyntype>` "pid") and contributes :math:`k_i \cdot act`
+   to the force.
+   Requires the ``pos`` input.
+
+.. _actuator-pid-imax:
+
+:at:`imax`: :at-val:`real, "0"`
+   Anti-windup limit on the integral state: accumulation stops beyond ±\ :at:`imax`. The default value 0 means
+   "unclamped".
+
+.. _actuator-pid-slewmax:
+
+:at:`slewmax`: :at-val:`real, "0"`
+   Maximum rate of change of the effective position setpoint. When positive, the commanded setpoint is rate-limited
+   through an activation state holding the effective setpoint, as for the
+   :ref:`dcmotor controller<actuator-dcmotor-controller>`. The default value 0 means "unlimited".
+
+.. _actuator-pid-input:
+
+:at:`input`: :at-val:`string, "pos vel"`
+   Input signature: a space-separated subset of the tokens "pos", "vel" and "ff", packed in this canonical order.
+   Absent setpoint inputs are fixed at zero, so the control vector contains no inert entries.
+
+.. _actuator-pid-posrange:
+
+:at:`posrange`: :at-val:`real(2), "0 0"`
+   Range of the position-setpoint input; an alias of :ref:`ctrlrange<actuator-general-ctrlrange>` (the first
+   input).
+
+.. _actuator-pid-velrange:
+
+:at:`velrange`: :at-val:`real(2), "0 0"`
+   Range of the velocity-setpoint input.
+
+.. _actuator-pid-ffrange:
+
+:at:`ffrange`: :at-val:`real(2), "0 0"`
+   Range of the feedforward input.
+
+.. _actuator-pid-inheritrange:
+
+:at:`inheritrange`: :at-val:`real, "0"`
+   Identical to :ref:`position/inheritrange<actuator-position-inheritrange>`, setting :at:`posrange` from the
+   transmission target's :at:`range`.
+
+.. _actuator-orientation:
+
+:el-prefix:`actuator/` |-| **orientation** |*|
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. youtube:: 17XpwnqyCXs
+   :aspect: 16:7
+   :align: right
+   :width: 40%
+
+This element creates an orientation servo: a geodesic PD controller on a relative orientation, targeting a ball
+:ref:`joint<actuator-general-joint>` or a :ref:`site<actuator-general-site>` with a
+:ref:`refsite<actuator-general-refsite>`. Unlike per-axis :ref:`position<actuator-position>` servos, the servo acts
+jointly on the full orientation: the force is :math:`k_p \log(q^{-1} q_{target}) - k_v \omega`, exact for arbitrary axis
+combinations, with a unique equilibrium at every commanded orientation. The transmission has 3 force outputs; force,
+error and angular velocity are expressed in the child (joint or site) frame. The commanded orientation is given in the
+:ref:`input<actuator-orientation-input>` chart: an exponential-map vector (3 controls, the default) or a quaternion (4
+controls). :ref:`forcerange<actuator-general-forcerange>` clamps the norm of the output torque,
+preserving its direction; the lower bound must be 0.
+:ref:`Actuator sensors<sensor-actuatorpos>` report one value per force output. The integrator variant, which
+stores the orientation setpoint in :ref:`act<siPhysicsState>`, is available via :ref:`general<actuator-general>` with
+:ref:`dyntype<actuator-general-dyntype>` "integrator" and is expmap-only. The video on the right shows this `example
+model <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/actuation/orientation.xml>`__.
+The underlying :el:`general` attributes are set as follows:
+
+========= ======= ========= =========
+Attribute Setting Attribute Setting
+========= ======= ========= =========
+dyntype   none    gainprm   kp 0 0
+gaintype  so3     biasprm   0 -kp -kv
+biastype  so3
+========= ======= ========= =========
+
+.. _actuator-orientation-ctrlrange:
+
+:at:`ctrlrange`: :at-val:`real(2), "0 0"`
+   Range for clamping the control input, as described in :ref:`ctrlrange <actuator-general-ctrlrange>`. For this
+   multi-input actuator, the same range limits are replicated and applied independently to each of the 3 (expmap) or 4
+   (quaternion) control inputs in the control block.
+
+.. _actuator-orientation-forcerange:
+
+:at:`forcerange`: :at-val:`real(2), "0 0"`
+   Range for clamping the torque output, as described in :ref:`forcerange <actuator-general-forcerange>`. The torque is
+   clamped on its norm, preserving its direction: the second value bounds the torque magnitude and the first value must
+   be 0.
+
+This element has custom attributes in addition to the common attributes:
+
+.. _actuator-orientation-name:
+
+.. _actuator-orientation-class:
+
+.. _actuator-orientation-group:
+
+.. _actuator-orientation-nsample:
+
+.. _actuator-orientation-interp:
+
+.. _actuator-orientation-delay:
+
+.. _actuator-orientation-forcelimited:
+
+.. _actuator-orientation-user:
+
+.. _actuator-orientation-joint:
+
+.. _actuator-orientation-site:
+
+.. _actuator-orientation-refsite:
+
+.. _actuator-orientation-kp:
+
+:at:`kp`: :at-val:`real, "1"`
+   Position feedback gain, in units of torque per radian of geodesic error.
+
+.. _actuator-orientation-kv:
+
+:at:`kv`: :at-val:`real, "0"`
+   Damping applied by the actuator, per force output.
+   When using this attribute, it is recommended to use the implicitfast or implicit :ref:`integrators<geIntegration>`.
+
+.. _actuator-orientation-dampratio:
+
+:at:`dampratio`: :at-val:`real, "0"`
+   Damping applied by the actuator, using damping ratio units, as for
+   :ref:`position/dampratio<actuator-position-dampratio>`. This attribute is exclusive with :at:`kv`.
+
+.. _actuator-orientation-input:
+
+:at:`input`: :at-val:`[expmap, quat], "expmap"`
+   `Chart <https://en.wikipedia.org/wiki/Manifold#Charts>`__ of the commanded orientation. With "expmap" the control
+   block is an exponential-map vector (3 controls, in radians). With "quat" the control block is a quaternion (4
+   controls, :ref:`w-first <siLayout>`); the commanded quaternion is normalized by the servo, making the force scale-
+   and antipodally-invariant, and the control block resets to the identity quaternion. The quat chart requires
+   ``dyntype="none"``.
 
 .. _actuator-velocity:
 
 :el-prefix:`actuator/` |-| **velocity** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This element creates a velocity servo. Note that in order to create a PD controller, one has to define two actuators: a
-position servo and a velocity servo. This is because MuJoCo actuators are SISO while a PD controller takes two control
-inputs (reference position and reference velocity).
+This element creates a velocity servo. Note that a PD controller with both position and velocity setpoint inputs is
+provided by the :ref:`pid<actuator-pid>` actuator.
 When using this actuator, it is recommended to use the implicitfast or implicit :ref:`integrators<geIntegration>`.
 The underlying :el:`general` attributes are set as follows:
 
@@ -5848,6 +6646,7 @@ Attribute Setting Attribute Setting
 dyntype   none    dynprm    1 0 0
 gaintype  fixed   gainprm   kv 0 0
 biastype  affine  biasprm   0 0 -kv
+input     vel
 ========= ======= ========= =======
 
 This element has one custom attribute in addition to the common attributes:
@@ -5921,14 +6720,19 @@ This element creates an integrated-velocity servo. For more information, see the
 :ref:`Activation clamping <CActRange>` section of the Modeling chapter. The underlying
 :el:`general` attributes are set as follows:
 
-==========   =========== ========= =========
-Attribute    Setting     Attribute Setting
-==========   =========== ========= =========
-dyntype      integrator  dynprm    1 0 0
-gaintype     fixed       gainprm   kp 0 0
-biastype     affine      biasprm   0 -kp -kv
-actlimited   true
-==========   =========== ========= =========
+========= =========== ========= =========
+Attribute Setting     Attribute Setting
+========= =========== ========= =========
+dyntype   integrator  dynprm    1 0 0
+gaintype  fixed       gainprm   kp 0 0
+biastype  affine      biasprm   0 -kp -kv
+input     vel
+========= =========== ========= =========
+
+Activation clamping is controlled by :at:`actlimited` and :at:`actrange`, like any stateful actuator. On purely
+rotational transmissions, setpoints are interpreted on the circle, as for :ref:`position<actuator-position>`; the
+integrated setpoint is re-anchored to a bounded representative at each timestep, so clamping is not required for
+winding targets.
 
 This element has one custom attribute in addition to the common attributes:
 
@@ -5947,6 +6751,8 @@ This element has one custom attribute in addition to the common attributes:
 .. _actuator-intvelocity-ctrllimited:
 
 .. _actuator-intvelocity-forcelimited:
+
+.. _actuator-intvelocity-actlimited:
 
 .. _actuator-intvelocity-ctrlrange:
 
@@ -5981,9 +6787,10 @@ This element has one custom attribute in addition to the common attributes:
 .. _actuator-intvelocity-armature:
 
 .. |actuator/intvelocity attrib list| replace::
-   :at:`name`, :at:`class`, :at:`group`, :at:`delay`, :at:`ctrllimited`, :at:`forcelimited`, :at:`ctrlrange`,
-   :at:`forcerange`, :at:`actrange`, :at:`lengthrange`, :at:`gear`, :at:`cranklength`, :at:`joint`, :at:`jointinparent`,
-   :at:`tendon`, :at:`cranksite`, :at:`slidersite`, :at:`site`, :at:`refsite`, :at:`user`, :at:`damping`, :at:`armature`
+   :at:`name`, :at:`class`, :at:`group`, :at:`delay`, :at:`ctrllimited`, :at:`forcelimited`, :at:`actlimited`,
+   :at:`ctrlrange`, :at:`forcerange`, :at:`actrange`, :at:`lengthrange`, :at:`gear`, :at:`cranklength`, :at:`joint`,
+   :at:`jointinparent`, :at:`tendon`, :at:`cranksite`, :at:`slidersite`, :at:`site`, :at:`refsite`, :at:`user`,
+   :at:`damping`, :at:`armature`
 
 |actuator/intvelocity attrib list|
    Same as in actuator/ :ref:`general <actuator-general>`.
@@ -6097,16 +6904,18 @@ This element has one custom attribute in addition to the common attributes:
 :el-prefix:`actuator/` |-| **cylinder** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This element is suitable for modeling pneumatic or hydraulic cylinders. The underlying :el:`general` attributes are
-set as follows:
+This element is suitable for modeling pneumatic or hydraulic cylinders. The control is the commanded pressure; the
+activation is the pressure in the cylinder, which follows the control with time constant :at:`timeconst`, and the force
+is the pressure times :at:`area`, plus the bias. The underlying :el:`general` attributes are set as follows:
 
-========= ======= ========= =============
-Attribute Setting Attribute Setting
-========= ======= ========= =============
-dyntype   filter  dynprm    timeconst 0 0
-gaintype  fixed   gainprm   area 0 0
-biastype  affine  biasprm   bias(3)
-========= ======= ========= =============
+========= ======== ========= =============
+Attribute Setting  Attribute Setting
+========= ======== ========= =============
+dyntype   filter   dynprm    timeconst 0 0
+gaintype  fixed    gainprm   area 0 0
+biastype  affine   biasprm   bias(3)
+input     pressure
+========= ======== ========= =============
 
 
 This element has four custom attributes in addition to the common attributes:
@@ -6318,6 +7127,7 @@ This element has nine custom attributes in addition to the common attributes:
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ..  youtube:: BcHZ5BFeTmU
+    :aspect: 16:7
     :align: right
     :height: 150px
 
@@ -6331,7 +7141,9 @@ geckos and insects rather than an industrial vacuum gripper. In order to enable 
 :ref:`gap<body-geom-gap>` attribute of the body's geoms to a positive value. This creates a layer around each geom where
 contacts are detected but no contact forces are generated, and the adhesive force can act across this gap. In the video
 above, such inactive contacts are blue, while active contacts are orange. An adhesion actuator's length is always 0.
-:at:`ctrlrange` is required and must also be nonnegative (no repulsive forces are allowed). The underlying :el:`general`
+:at:`ctrlrange` is required and must also be nonnegative (no repulsive forces are allowed). For adhesion as a
+*passive* property of the contacting surfaces — always on, per contact, and leaving resting penetration unaffected —
+see the :ref:`geom/adhesion<body-geom-adhesion>` attribute. The underlying :el:`general`
 attributes are set as follows:
 
 =========== ======= =========== ========
@@ -6396,8 +7208,11 @@ the stateless case.
 - :ref:`resistance<actuator-dcmotor-resistance>`, :ref:`motorconst<actuator-dcmotor-motorconst>` and
   :ref:`nominal<actuator-dcmotor-nominal>` are each optional, but some combination of them is required.
   See Section 2.1 of the `technical note <_static/dcmotor.pdf>`__.
-- The control :ref:`input<actuator-dcmotor-input>` semantic is either the voltage applied to the motor terminals (the
-  default), or a position or velocity target for a :ref:`PID controller<actuator-dcmotor-controller>`.
+- The control block is selected by :ref:`input<actuator-dcmotor-input>`: any subset of ``[pos, vel, ff]``, where
+  ``pos`` and ``vel`` are setpoint inputs to the on-board :ref:`PID controller<actuator-dcmotor-controller>` and
+  ``ff`` is a torque feedforward added to its output; the ``voltage`` input is the raw terminal voltage. The
+  default is the plain voltage-commanded motor. With
+  ``input="none"`` the actuator has no control inputs at all and acts as a purely passive device.
 - Optional features include electrical dynamics (:ref:`inductance<actuator-dcmotor-inductance>`),
   :ref:`cogging torque<actuator-dcmotor-cogging>`, :ref:`thermal resistance variation<actuator-dcmotor-thermal>`, and
   :ref:`LuGre<actuator-dcmotor-lugre>` friction.
@@ -6477,7 +7292,8 @@ This element has the following custom attributes in addition to the common attri
    :at-val:`Kt` is the torque constant and :at-val:`Ke` the back-EMF constant; they can differ when magnetic saturation
    is present. If both are positive, the effective constant is :math:`K = \sqrt{K_t K_e}` (geometric mean). If only one
    is positive, :math:`K` equals that value. If a datasheet specifies the speed constant :math:`K_v` in rad/(V·s), use
-   :math:`K_e = 1/K_v`. (see `tech note <_static/dcmotor.pdf>`__, Sections 1.1 and 2.1)
+   :math:`K_e = 1/K_v`. Both constants must be non-negative, and :math:`K` must be positive unless
+   :ref:`input<actuator-dcmotor-input>` is "none". (see `tech note <_static/dcmotor.pdf>`__, Sections 1.1 and 2.1)
 
 .. _actuator-dcmotor-nominal:
 
@@ -6501,9 +7317,9 @@ This element has the following custom attributes in addition to the common attri
    Thermal model, defined as :at:`thermal` = ":at-val:`resistance` :at-val:`capacitance` :at-val:`timeconst`
    :at-val:`tempcoef` :at-val:`reftemp` :at-val:`ambient`" (K/W, J/K, s, 1/K, °C, °C). The first three sub-values
    specify the thermal time constant: :at-val:`timeconst` = :at-val:`resistance` :math:`\times` :at-val:`capacitance`.
-   Specify either :at-val:`timeconst` directly, or :at-val:`resistance` and :at-val:`capacitance`; if all three are
-   given, :at-val:`timeconst` takes precedence. If all are 0 (the default), thermal modeling is disabled. Adds one
-   activation variable for winding temperature. (see `tech note <_static/dcmotor.pdf>`__, Sections 1.3 and 2.3)
+   Specify any two of them; if all three are given, :at-val:`capacitance` = :at-val:`timeconst` / :at-val:`resistance`.
+   If all are 0 (the default), thermal modeling is disabled. Adds one activation variable for winding temperature.
+   (see `tech note <_static/dcmotor.pdf>`__, Sections 1.3 and 2.3)
 
 .. _actuator-dcmotor-saturation:
 
@@ -6512,6 +7328,7 @@ This element has the following custom attributes in addition to the common attri
    :at-val:`current_rate`". :at-val:`torque` and :at-val:`current` are alternative specifications of the maximum
    continuous torque: if :at-val:`current` is given, :at-val:`torque` :math:`= K \cdot` :at-val:`current`; if both are
    given, :at-val:`torque` takes precedence. Sets :at:`forcerange` to [:math:`-\tau_{\max},\, \tau_{\max}`].
+   An authored :at:`saturation` clears any inherited :at:`forcerange` before applying these limits.
    :at-val:`current_rate` sets the maximum rate of change of current :math:`(di/dt)_{\max}` (requires
    :ref:`inductance<actuator-dcmotor-inductance>`). A value of 0 (the default) for any sub-value disables the respective
    limit. (see `tech note <_static/dcmotor.pdf>`__, Section 2)
@@ -6536,22 +7353,39 @@ This element has the following custom attributes in addition to the common attri
 
 .. _actuator-dcmotor-input:
 
-:at:`input`: :at-val:`[voltage, position, velocity], "voltage"`
-   Specifies the input signal semantics. In "voltage" mode, the control directly sets applied motor voltage. In
-   "position" or "velocity" modes, the :ref:`PID controller<actuator-dcmotor-controller>` uses the control as a
-   reference setpoint relative to the joint trajectory. (see `tech note <_static/dcmotor.pdf>`__, Section 2.5)
+:at:`input`: :at-val:`string, "voltage"`
+   Input signature: a space-separated subset of the tokens "pos", "vel", "ff" and "voltage", required in this
+   canonical order. The ``pos`` and ``vel`` inputs are setpoints for the on-board
+   :ref:`controller<actuator-dcmotor-controller>`, and ``ff`` is a torque feedforward added to its output, as for
+   :ref:`pid/input<actuator-pid-input>`. The ``voltage`` input is different in kind: it is the raw terminal voltage
+   of the physical device, applied downstream of the controller and its :at-val:`Vmax` clamp.
+   ``input="voltage"`` (the default) is the plain voltage-commanded motor. Absent setpoint inputs are fixed at zero.
+   The keyword "none" selects the empty signature: the actuator has no control inputs and is purely
+   passive, useful for modeling :ref:`friction<actuator-dcmotor-lugre>` and :ref:`cogging<actuator-dcmotor-cogging>`
+   as passive joint forces. The terminal voltage is zero, so back-EMF drives current through the (shorted) motor and
+   brakes the joint; setting :ref:`motorconst<actuator-dcmotor-motorconst>` to zero disables the electrical branch
+   (:ref:`resistance<actuator-dcmotor-resistance>` must still be positive).
+   (see `tech note <_static/dcmotor.pdf>`__, Section 2.5)
 
 .. _actuator-dcmotor-controller:
 
 :at:`controller`: :at-val:`real(6), "0 0 0 0 0 0"`
    PID controller parameters, defined as :at:`controller` = ":at-val:`kp` :at-val:`ki` :at-val:`kd`
-   :at-val:`slewmax` :at-val:`Imax` :at-val:`Vmax`". Depending on the :at:`input` mode, the controller stabilizes
-   either position or velocity. If the :at:`input` mode is voltage, :at-val:`kp`, :at-val:`ki`, :at-val:`kd` are
-   ignored. :at-val:`Vmax` sets the maximum drive voltage :math:`v_{\max}` (Volt); in position/velocity modes it clamps
-   the controller output, in voltage mode it clamps the control signal (if :at:`ctrlrange` is also set, the tighter
-   limit wins). A value of 0 (the default) disables the respective feature. When positive, :at-val:`slewmax` limits the
-   setpoint rate-of-change, :at-val:`Imax` clamps the integrator state (anti-windup), and :at-val:`Vmax` clamps the
-   drive voltage. (see `tech note <_static/dcmotor.pdf>`__, Section 2.5)
+   :at-val:`slewmax` :at-val:`Imax` :at-val:`Vmax`". The gains are in torque space, as for
+   :ref:`pid<actuator-pid>`: the controller commands the torque
+   :math:`\tau = k_p (u_{pos} - l) + k_d (u_{vel} - \dot{l}) + k_i x_I + u_{f\!f}` over the inputs present in the
+   :ref:`input<actuator-dcmotor-input>` signature, absent setpoints being fixed at zero, and drives the voltage
+   :math:`v = (R/K)\,\tau + K \dot{l}`, the second term compensating back-EMF as in a current-controlled driver:
+   commanded torque is delivered exactly until a limit is reached. Torque-space gains from datasheet voltage-space
+   values are obtained by multiplying by :math:`K/R`. The integrator state
+   :math:`x_I` accumulates position error and requires the ``pos`` input; controller gains require a controller
+   input and a positive :ref:`motorconst<actuator-dcmotor-motorconst>`.
+   A value of 0 (the default) disables the respective feature. When positive, :at-val:`slewmax` limits the
+   rate-of-change of the first input (position setpoint in rad/s, or with signatures lacking ``pos``, velocity
+   setpoint or torque feedforward), :at-val:`Imax` clamps the integrator state (anti-windup), and :at-val:`Vmax`
+   clamps the controller's drive voltage :math:`v_{\max}` (Volt). It does not bound the raw ``voltage`` input,
+   which is added downstream: use :at:`ctrlrange` to limit a voltage command.
+   (see `tech note <_static/dcmotor.pdf>`__, Section 2.5)
 
 .. _actuator-plugin:
 
@@ -6572,7 +7406,7 @@ Associate this actuator with an :ref:`engine plugin<exPlugin>`. Either :at:`plug
 
 .. _actuator-plugin-dyntype:
 
-:at:`dyntype`: :at-val:`[none, integrator, filter, filterexact, muscle, user], "none"`
+:at:`dyntype`: :at-val:`[none, integrator, filter, filterexact, pid, dcmotor, muscle, user], "none"`
    Activation dynamics type for the actuator. The available dynamics types were already described in the :ref:`Actuation
    model <geActuation>` section. If :ref:`dyntype<actuator-general-dyntype>` is not "none", an activation variable will
    be added to the actuator. This variable will be added after any activation state computed by the plugin (see
@@ -8163,19 +8997,31 @@ See `example model <https://github.com/google-deepmind/mujoco/blob/main/test/eng
 .. _sensor-insidesite-objtype:
 
 :at:`objtype`: :at-val:`[body, xbody, geom, site, camera], required`
-   The type of the object whose position will be queried.
-   See :ref:`framepos<sensor-framepos>`.
+   The type of the object to be queried. When :at:`enclosed` is ``"false"``, this specifies the coordinate frame whose
+   origin is checked (see :ref:`framepos<sensor-framepos>`). When :at:`enclosed` is ``"true"``, ``body`` checks all geoms
+   directly attached to the body, ``xbody`` checks all geoms in the kinematic subtree rooted at the body, and ``camera``
+   is not supported.
 
 .. _sensor-insidesite-objname:
 
 :at:`objname`: :at-val:`string, required`
-   The name of the object whose position will be queried.
+   The name of the object to be queried.
    See :ref:`framepos<sensor-framepos>`.
 
 .. _sensor-insidesite-site:
 
 :at:`site`: :at-val:`string`
    The site defining the volume used for the inside check.
+
+.. _sensor-insidesite-enclosed:
+
+:at:`enclosed`: :at-val:`bool, "false"`
+   If true, checks full geometric enclosure instead of only checking whether the frame origin is inside the site. The
+   sensor measures how much the object juts out of the site (the directed Hausdorff distance): positive values indicate
+   how far the furthest point protrudes outside the site boundary, while zero or negative values indicate the object is
+   fully enclosed (with the magnitude representing clearance to the boundary). Both the site and all queried geoms/sites
+   must be compact convex shapes. For ``objtype="body"`` or ``objtype="xbody"``, the sensor returns the maximum value
+   across all geoms on the body or in its kinematic subtree, respectively (at least one geom must be present).
 
 
 
@@ -8386,8 +9232,9 @@ input to learning-based agents and in environment logic.
 
 Unlike the purely geometric :ref:`collision-sensors` that act independently of the dynamics pipeline, the contact
 sensor reports information that was discovered during the collision and constraint steps, extracting data
-from ``mjData.{contact, efc_force}``, ignoring contacts that were filtered out by the :ref:`standard<coSelection>`
-mechanism and produce no force.
+from ``mjData.{contact, efc_force}``. Contacts in ``mjData.contact`` that are excluded from constraint force
+computation (for example, within the :ref:`gap<body-geom-gap>` zone) are still matched and reported, with zero
+force and torque.
 
 Contact sensor output involves three stages: **matching**, **reduction**, and **extraction**.
 
@@ -8444,7 +9291,7 @@ Extraction
 
 .. _sensor-contact-data:
 
-:at:`data`: :at-val:`[found, force, torque, dist, pos, normal, tangent], "found"`
+:at:`data`: :at-val:`[found, force, torque, dist, pos, normal, tangent, linvel, angvel], "found"`
    Specification of which data field(s) to report from the selected contacts.
 
    - :at-val:`found` **real(1)**: This field serves two purposes. First, it indicates whether a contact was found in
@@ -8458,6 +9305,11 @@ Extraction
    - :at-val:`normal`: **real(3)**: The contact normal direction, in the global frame.
    - :at-val:`tangent`: **real(3)**: The first tangent direction, in the global frame.
      In order to complete the full 3x3 contact frame, use tangent2 = cross(normal, tangent).
+   - :at-val:`linvel`: **real(3)**: The relative linear velocity of the second contacting body with respect to the first
+     at the contact position, expressed in the contact frame. Positive normal velocity (first component) corresponds to
+     separation. Cannot be combined with ``reduce="netforce"``.
+   - :at-val:`angvel`: **real(3)**: The relative angular velocity of the second contacting body with respect to the
+     first, expressed in the contact frame. Cannot be combined with ``reduce="netforce"``.
 
    Importantly, the :at:`data` attribute can contain **multiple sequential data types**, as long as the relative
    order---as listed above---is maintained. For example, :at:`data` = :at-val:`"found force dist"` will return 5 numbers
@@ -8487,6 +9339,13 @@ Extraction
       In the case that a direction cannot be determined, as when only a :at:`site` is used as the matching criterion, or
       when both subtrees are the same, the normal direction is the same as it is in ``mjData.contact``, where the normal
       points from the first to the second geom, and the two geoms are sorted according to their order in :ref:`mjtGeom`.
+
+   Computation stage
+      The computation stage (``sensor_needstage``) of a contact sensor depends on the requested :at:`data` fields and
+      :ref:`reduce<sensor-contact-reduce>` criterion. If :at:`data` includes ``force`` or ``torque``, or if
+      :at:`reduce` is ``maxforce`` or ``netforce``, the sensor is evaluated at ``mjSTAGE_ACC``; otherwise, if
+      :at:`data` includes ``linvel`` or ``angvel``, it is evaluated at ``mjSTAGE_VEL``; otherwise it is evaluated at
+      ``mjSTAGE_POS``.
 
 .. _sensor-contact-reduce:
 
@@ -8535,14 +9394,108 @@ Extraction
    :width: 30%
    :target: https://github.com/google-deepmind/mujoco/blob/main/model/tactile/tactile.xml
 
-The tactile sensor returns the maximum penetration depth and the sliding velocities in the tangent frame at given points
-between the geom associated with the sensor and the SDF geoms in contact with it. The sensor is associated with a geom
-and a mesh. It is activated by the contact between its associated geom and other geoms. The vertices of the mesh, when
-positioned in the geom frame, are the points at which sensor values are computed, so the dimension of the output is 3
-times the number of vertices in the mesh. The mesh must have 3 normal vectors per vertex, which are used to compute the
-tangent frame. If the penetration depth is positive (no contact), then all values are 0 for the corresponding vertex.
-Only contacts with geoms of type SDF contribute to the sensor output. The sensor can be visualized by enabling the
-visualization of contact points.
+The tactile sensor evaluates penetration depth and tangential sliding speeds across the vertices (taxels) of a
+:at:`mesh` positioned in a :at:`geom` frame. For a sensor mesh with :math:`N` vertices, the sensor outputs :math:`3N`
+values in three contiguous blocks of length :math:`N`: non-negative penetration depth :math:`d \ge 0` (``0`` when not in
+contact) and two tangential sliding speeds :math:`|v_{t_1}|, |v_{t_2}| \ge 0` (populated when the mesh defines 3 normal
+vectors per vertex, as in :ref:`builtin<asset-mesh-builtin>` ``wedge`` and ``plate`` meshes).
+
+Because the sensor is activated by contacts on any geom in the same weld body, the sensor's :at:`geom` can be a
+non-colliding surface mesh (``contype="0" conaffinity="0"``) while primitive geoms on the body handle collisions:
+
+.. code-block:: xml
+
+   <asset>
+     <mesh name="plate" builtin="plate" params="25 25" scale="0.04 0.04 0.005"/>
+   </asset>
+   <worldbody>
+     <body name="pad">
+       <geom type="box" size="0.04 0.04 0.005"/>
+       <geom name="sensor_surface" type="mesh" mesh="plate" contype="0" conaffinity="0"/>
+     </body>
+   </worldbody>
+   <sensor>
+     <tactile geom="sensor_surface" mesh="plate"/>
+   </sensor>
+
+Signed distance at each taxel is evaluated analytically for colliding primitives and via plugins for ``sdf`` geoms. Any
+``mesh`` geom that may collide with the sensor requires precomputing an SDF octree (otherwise it is ignored by the
+sensor). Enable :ref:`mjsMesh.needsdf<mjsMesh>` on colliding meshes via :ref:`mjSpec` before compiling:
+
+.. code-block:: C
+
+   mjSpec* spec = mj_parseXML("model.xml", NULL, NULL, 0);
+   mjsMesh* mesh = mjs_asMesh(mjs_findElement(spec, mjOBJ_MESH, "object"));
+   mesh->needsdf = 1;
+   mjModel* m = mj_compile(spec, NULL);
+
+**Visualization**
+
+- **3D scene**: Enabling :ref:`mjVIS_CONTACTPOINT<mjtVisFlag>` shades active mesh triangles with RGB channels
+  proportional to penetration depth (red) and tangential speeds (green, blue).
+- **2D image sensor**: In ``simulate``, any :ref:`user<sensor-user>` sensor with ``sensor_intprm = [width, height, 0]``,
+  ``dim = width * height * 3``, and a non-zero sequence byte in ``sensordata[adr + dim - 1]`` is rendered as an RGB
+  image in the *Sensor* panel.
+
+**Laplacian post-processing**
+
+Optical tactile sensors on hardware observe lateral displacement of embedded markers or a printed pattern as an
+elastomer pad deforms. MuJoCo computes only the raw independent normal depth :math:`d(x, y)` and tangential speeds at
+each taxel; it does not perform elastomer post-processing internally. Spatial coupling across a clamped elastomer
+surface can be modeled in user code by solving the 2D Poisson equation with zero Dirichlet boundary conditions:
+
+.. math::
+
+   -\nabla^2 \phi(x, y) = d(x, y) \quad \text{in } \Omega, \qquad \phi = 0 \quad \text{on } \partial\Omega.
+
+.. image:: images/XMLreference/tactile_laplacian_light.svg
+   :width: 100%
+   :align: center
+   :class: only-light
+
+.. image:: images/XMLreference/tactile_laplacian_dark.svg
+   :width: 100%
+   :align: center
+   :class: only-dark
+
+Discretizing :math:`-\nabla^2` with a 5-point stencil on an :math:`n_x \times n_y` grid gives a constant banded
+symmetric positive-definite system :math:`L \phi = d` with bandwidth ``nband = nx + 1``. Factoring :math:`L` once at
+initialization with :ref:`mju_cholFactorBand` allows solving for :math:`\phi` at runtime via :ref:`mju_cholSolveBand`
+and taking central differences :math:`(\Delta x, \Delta y) = \alpha \nabla \phi` to warp a pattern
+:math:`I(x + \Delta x, y + \Delta y)`:
+
+.. code-block:: C
+
+   // assemble and factor banded negative 2D Laplacian (-nabla^2) on an (nx x ny) grid
+   void makeLaplacian(mjtNum* L, int nx, int ny) {
+     int n = nx * ny, nband = nx + 1;
+     mju_zero(L, n * nband);
+     for (int i = 0; i < ny; i++) {
+       for (int j = 0; j < nx; j++) {
+         int k = i*nx + j;
+         L[k*nband + nx] = 4;
+         if (j > 0) L[k*nband + nx - 1] = -1;
+         if (i > 0) L[k*nband]          = -1;
+       }
+     }
+     mju_cholFactorBand(L, n, nband, 0, 0, 0);
+   }
+
+   // solve Poisson equation (-nabla^2 phi = d) and compute lateral displacement
+   void tactileDisplacement(mjtNum* dx, mjtNum* dy, mjtNum* phi,
+                            const mjtNum* L, const mjtNum* d,
+                            int nx, int ny, mjtNum alpha) {
+     mju_cholSolveBand(phi, L, d, nx * ny, nx + 1, 0);
+     for (int i = 0; i < ny; i++) {
+       for (int j = 0; j < nx; j++) {
+         int k = i*nx + j;
+         mjtNum px = (j < nx-1 ? phi[k+1]  : 0) - (j > 0 ? phi[k-1]  : 0);
+         mjtNum py = (i < ny-1 ? phi[k+nx] : 0) - (i > 0 ? phi[k-nx] : 0);
+         dx[k] = 0.5 * alpha * px;
+         dy[k] = 0.5 * alpha * py;
+       }
+     }
+   }
 
 .. _sensor-tactile-geom:
 
@@ -8556,6 +9509,8 @@ visualization of contact points.
 
 .. _sensor-tactile-name:
 
+.. _sensor-tactile-cutoff:
+
 .. _sensor-tactile-nsample:
 
 .. _sensor-tactile-interp:
@@ -8566,7 +9521,7 @@ visualization of contact points.
 
 .. _sensor-tactile-user:
 
-:at:`name`, :at:`nsample`, :at:`interval`, :at:`delay`, :at:`user`:
+:at:`name`, :at:`cutoff`, :at:`nsample`, :at:`interval`, :at:`delay`, :at:`user`:
    See :ref:`CSensor`.
 
 .. _sensor-e_potential:
@@ -8809,6 +9764,11 @@ be set to their values in the default configuration.
 :at:`mquat`: :at-val:`real(4*mjModel.nmocap), default = mjModel.body_quat`
    Vector of mocap body quaternions, copied into mjData.mocap_quat when the simulation state is set to this keyframe.
 
+.. _keyframe-key-plastic:
+
+:at:`plastic`: :at-val:`real(mjModel.nplastic), default = initial plastic state`
+   Vector of plastic states, copied into mjData.plastic when the simulation state is set to this keyframe.
+
 
 
 .. _visual:
@@ -8844,19 +9804,24 @@ is effectively a miscellaneous subsection.
 .. _visual-global-orthographic:
 
 :at:`orthographic`: :at-val:`[false, true], "false"`
-   Whether the free camera uses a perspective projection (the default) or an orthographic projection. Setting this
-   attribute changes the semantic of the :ref:`global/fovy<visual-global-fovy>` attribute, see below.
+   Whether the free camera defaults to a perspective projection (the default) or an orthographic projection. The eye
+   of an orthographic free or tracking camera is placed behind the model, using :ref:`statistic/center
+   <statistic-center>` and :ref:`statistic/extent<statistic-extent>`, so that zooming in does not clip it. Objects that
+   move far from both the model center and the lookat point can still end up behind the eye and be clipped.
 
 .. _visual-global-fovy:
 
 :at:`fovy`: :at-val:`real, "45"`
-   This attribute specifies the vertical field of view of the free camera, i.e., the camera that is always available in
-   the visualizer even if no cameras are explicitly defined in the model. If the camera uses a perspective projection,
-   the field-of-view is expressed in degrees, regardless of the global :ref:`compiler/angle <compiler-angle>` setting.
-   If the camera uses an orthographic projection, the field-of-view is expressed in units of length; note that in this
-   case the default of 45 is too large for most scenes and should likely be reduced. In either case, the horizontal
-   field of view is computed automatically given the window size and the vertical field of view. The same convention
-   applies to the :ref:`camera/fovy <body-camera-fovy>` attribute.
+   This attribute specifies the vertical field of view of the free camera (and tracking camera), i.e., the camera that
+   is always available in the visualizer even if no cameras are explicitly defined in the model. In perspective
+   projection it is the vertical opening angle in degrees (regardless of the global :ref:`compiler/angle
+   <compiler-angle>` setting). In orthographic projection the vertical view height (the distance between the top and
+   bottom frustum planes, in units of length) is computed from :at:`fovy` and the camera's distance to the lookat point
+   so it matches the perspective view height at the lookat point; in the visualizer UI, the field of view control
+   displays and edits this distance in units of length. In either projection, the horizontal field of view is computed
+   automatically from the viewport aspect ratio and the vertical field of view. For modeled cameras defined in the
+   model, see :ref:`camera/fovy <body-camera-fovy>` (where orthographic :at:`fovy` is specified directly in units of
+   length).
 
 .. _visual-global-ipd:
 
@@ -8919,10 +9884,10 @@ is effectively a miscellaneous subsection.
 
 .. _visual-global-bvactive:
 
-:at:`bvactive`: :at-val:`[false, true], "true"`
+:at:`bvactive`: :at-val:`[false, true], "false"`
    This attribute specifies whether collision and raycasting code should mark elements of Bounding Volume Hierarchies
-   as intersecting, for the purpose of visualization. Setting this attribute to "false" can speed up simulation for
-   models with high-resolution meshes.
+   as intersecting, for the purpose of visualization. Setting this attribute to "true" can slow down simulation for
+   models with high-resolution meshes, due to the O(N) cost of clearing visualization flags at each step.
 
 .. _visual-quality:
 
@@ -8945,10 +9910,12 @@ visualization should somehow be simplified.
 .. _visual-quality-offsamples:
 
 :at:`offsamples`: :at-val:`int, "4"`
-   This attribute specifies the number of multi-samples for offscreen rendering. Larger values produce better
-   anti-aliasing but can slow down the GPU. Set this to 0 to disable multi-sampling. Note that this attribute only
-   affects offscreen rendering. For regular window rendering, multi-sampling is specified in an OS-dependent way when
-   the OpenGL context for the window is first created, and cannot be changed from within MuJoCo.
+   This attribute specifies the number of multi-samples for anti-aliasing. Larger values produce better
+   anti-aliasing but can slow down the GPU. Values less than or equal to 1 disable multi-sampling. In the
+   :ref:`Filament renderer<FilamentRendering>`, this attribute controls multi-sampling for window rendering and can be
+   changed at runtime. In the classic OpenGL renderer, it only affects offscreen rendering; for window rendering,
+   multi-sampling is specified in an OS-dependent way when the OpenGL context is first created, and cannot be changed
+   from within MuJoCo.
    |br| When rendering segmentation images, multi-sampling is automatically disabled so as not to average segmentation
    indices. However, some rendering backends ignore the automatic disabling. If your segmentation images contain bad
    indices, try manually setting this attribute to 0.
@@ -8981,11 +9948,12 @@ visualization should somehow be simplified.
 :el-prefix:`visual/` |-| **headlight** |?|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This element is used to adjust the properties of the headlight. There is always a built-in headlight, in addition to any
-lights explicitly defined in the model. The headlight is a directional light centered at the current camera and pointed
-in the direction in which the camera is looking. It does not cast shadows (which would be invisible anyway). Note that
-lights are additive, so if explicit lights are defined in the model, the intensity of the headlight would normally need
-to be reduced.
+This element is used to adjust the properties of the built-in headlight. The headlight is a directional light centered
+at the current camera and pointed in the direction in which the camera is looking. It does not cast shadows (which would
+be invisible anyway). Note that lights are additive, so when the headlight is enabled alongside explicit lights in the
+model, its intensity may need to be reduced. The headlight can be enabled or disabled by setting its
+:ref:`active <visual-headlight-active>` attribute.
+
 
 .. _visual-headlight-ambient:
 
@@ -9005,8 +9973,11 @@ to be reduced.
 
 .. _visual-headlight-active:
 
-:at:`active`: :at-val:`int, "1"`
-   This attribute enables and disables the headlight. A value of 0 means disabled, any other value means enabled.
+:at:`active`: :at-val:`[false, true, auto], "auto"`
+   This attribute enables or disables the headlight. (Note that integer values 0 ("false"), 1 ("true"), and 2 ("auto")
+   are also accepted.) The default value of "auto" allows the runtime to decide whether or not the headlight should be
+   enabled. For example, some tools can turn on the headlight if there are no other lights in the scene. For backwards
+   compatibility, legacy renderers assume an "auto" headlight is always on.
 
 
 .. _visual-map:
@@ -9378,6 +10349,48 @@ if omitted.
 | The available attributes are: :ref:`scale <asset-mesh-scale>` and :ref:`maxhullvert <asset-mesh-maxhullvert>`.
 
 
+.. _default-texture:
+
+.. _default-texture-type:
+
+.. _default-texture-colorspace:
+
+.. _default-texture-gridsize:
+
+.. _default-texture-gridlayout:
+
+.. _default-texture-builtin:
+
+.. _default-texture-rgb1:
+
+.. _default-texture-rgb2:
+
+.. _default-texture-mark:
+
+.. _default-texture-markrgb:
+
+.. _default-texture-random:
+
+.. _default-texture-width:
+
+.. _default-texture-height:
+
+.. _default-texture-hflip:
+
+.. _default-texture-vflip:
+
+.. _default-texture-nchannel:
+
+.. _default-texture-embed:
+
+:el-prefix:`default/` |-| **texture** |?|
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+| This element sets the attributes of the dummy :ref:`texture <asset-texture>` element of the defaults class.
+| All texture attributes are available here except: name, class, content_type, file, fileright, fileleft, fileup,
+  filedown, filefront, fileback.
+
+
 .. _default-material:
 
 .. _default-material-texture:
@@ -9445,6 +10458,8 @@ if omitted.
 
 .. _default-joint-springref:
 
+.. _default-joint-springyield:
+
 .. _default-joint-armature:
 
 .. _default-joint-damping:
@@ -9490,8 +10505,6 @@ if omitted.
 
 .. _default-geom-shellinertia:
 
-.. _default-geom-solmix:
-
 .. _default-geom-solref:
 
 .. _default-geom-solimp:
@@ -9499,6 +10512,10 @@ if omitted.
 .. _default-geom-margin:
 
 .. _default-geom-gap:
+
+.. _default-geom-surfacevel:
+
+.. _default-geom-adhesion:
 
 .. _default-geom-fromto:
 
@@ -9517,6 +10534,8 @@ if omitted.
 .. _default-geom-fitscale:
 
 .. _default-geom-rgba:
+
+.. _default-geom-castshadow:
 
 .. _default-geom-fluidshape:
 
@@ -9542,6 +10561,8 @@ if omitted.
 .. _default-site-quat:
 
 .. _default-site-material:
+
+.. _default-site-mesh:
 
 .. _default-site-size:
 
@@ -9601,6 +10622,8 @@ if omitted.
 
 .. _default-camera-sensorsize:
 
+.. _default-camera-distortion:
+
 .. _default-camera:
 
 
@@ -9641,6 +10664,8 @@ if omitted.
 
 .. _default-light-cutoff:
 
+.. _default-light-softness:
+
 .. _default-light-exponent:
 
 .. _default-light-mode:
@@ -9667,6 +10692,8 @@ if omitted.
 .. _default-pair-gap:
 
 .. _default-pair-margin:
+
+.. _default-pair-adhesion:
 
 :el-prefix:`default/` |-| **pair** |?|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -9724,7 +10751,11 @@ if omitted.
 
 .. _default-tendon-stiffness:
 
+.. _default-tendon-springyield:
+
 .. _default-tendon-damping:
+
+.. _default-tendon-armature:
 
 .. _default-tendon-rgba:
 
@@ -9784,6 +10815,14 @@ if omitted.
 
 .. _default-general-biasprm:
 
+.. _default-general-velrange:
+
+.. _default-general-ffrange:
+
+.. _default-general-inheritrange:
+
+.. _default-general-input:
+
 .. _default-general-actearly:
 
 :el-prefix:`default/` |-| **general** |?|
@@ -9825,9 +10864,11 @@ if omitted.
 :el-prefix:`default/` |-| **motor** |?|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This and the next three elements set the attributes of the :ref:`general <actuator-general>` element using
-:ref:`Actuator shortcuts <CActShortcuts>`. It does not make sense to use more than one such shortcut in the same
-defaults class, because they set the same underlying attributes, replacing any previous settings. All
+This and the following shortcut elements set the single actuator default of the class, see
+:ref:`Actuator shortcuts <CActShortcuts>`. Any actuator in the class inherits its mechanical attributes; the shortcut's
+own parameters are inherited only by actuators written with the same shortcut or with :ref:`general <actuator-general>`.
+Using more than one shortcut in the same defaults class is not useful, because each resets the gain, bias and dynamics
+parameters set by the previous one. All
 :ref:`motor <actuator-motor>` attributes are available here except: name, class, joint, jointinparent, site, refsite,
 tendon, slidersite, cranksite.
 
@@ -9920,6 +10961,8 @@ refsite, tendon, slidersite, cranksite.
 
 .. _default-intvelocity-forcelimited:
 
+.. _default-intvelocity-actlimited:
+
 .. _default-intvelocity-ctrlrange:
 
 .. _default-intvelocity-forcerange:
@@ -9957,6 +11000,95 @@ refsite, tendon, slidersite, cranksite.
 
 All :ref:`intvelocity <actuator-intvelocity>` attributes are available here except: name, class, joint, jointinparent,
 site, refsite, tendon, slidersite, cranksite.
+
+
+.. _default-pid:
+
+.. _default-pid-ctrllimited:
+
+.. _default-pid-forcelimited:
+
+.. _default-pid-ctrlrange:
+
+.. _default-pid-posrange:
+
+.. _default-pid-velrange:
+
+.. _default-pid-ffrange:
+
+.. _default-pid-forcerange:
+
+.. _default-pid-inheritrange:
+
+.. _default-pid-gear:
+
+.. _default-pid-damping:
+
+.. _default-pid-armature:
+
+.. _default-pid-cranklength:
+
+.. _default-pid-user:
+
+.. _default-pid-group:
+
+.. _default-pid-nsample:
+
+.. _default-pid-interp:
+
+.. _default-pid-delay:
+
+.. _default-pid-kp:
+
+.. _default-pid-kv:
+
+.. _default-pid-dampratio:
+
+.. _default-pid-ki:
+
+.. _default-pid-imax:
+
+.. _default-pid-slewmax:
+
+.. _default-pid-input:
+
+:el-prefix:`default/` |-| **pid** |?|
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+All :ref:`pid <actuator-pid>` attributes are available here except: name, class, joint, jointinparent,
+site, refsite, tendon, slidersite, cranksite.
+
+
+.. _default-orientation:
+
+.. _default-orientation-forcelimited:
+
+.. _default-orientation-ctrlrange:
+
+.. _default-orientation-forcerange:
+
+.. _default-orientation-user:
+
+.. _default-orientation-group:
+
+.. _default-orientation-nsample:
+
+.. _default-orientation-interp:
+
+.. _default-orientation-delay:
+
+.. _default-orientation-kp:
+
+.. _default-orientation-kv:
+
+.. _default-orientation-dampratio:
+
+.. _default-orientation-input:
+
+:el-prefix:`default/` |-| **orientation** |?|
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+All :ref:`orientation <actuator-orientation>` attributes are available here except: name, class, joint, site, refsite.
 
 
 .. _default-damper:
@@ -10218,8 +11350,9 @@ other custom computations.
 
 .. _custom-text-data:
 
-:at:`data`: :at-val:`string, required`
-   Custom text to be copied into mjModel.
+:at:`data`: :at-val:`string, optional`
+   Custom text to be copied into mjModel. Alternatively, the text can be provided in a
+   `CDATA section <https://www.w3.org/TR/xml/#sec-cdata-sect>`__ of the form ``<![CDATA[ ... ]]>`` in the ``<text>`` element.
 
 
 .. _custom-tuple:
@@ -10306,7 +11439,7 @@ plugin, or when global plugin configuration is desired. See plugin :ref:`declara
 
 Configuration of a plugin instance. When implicitly declaring a plugin under a model element, configuration is
 performed with identical semantics using :el:`element/plugin/config`. The elements which currently support plugins are
-:el:`body`, :el:`composite`, :el:`actuator` and :el:`sensor`.
+:el:`body`, :el:`flexcomp`, :el:`actuator` and :el:`sensor`.
 
 .. _plugin-config-key:
 

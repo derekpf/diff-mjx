@@ -19,14 +19,22 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__unix__) || (defined(__APPLE__) && defined(__MACH__)) || defined(__EMSCRIPTEN__)
+#include <sched.h>
+#endif
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
 #include <unistd.h>
 #endif
 
+#include <mujoco/mjexport.h>
+#include <mujoco/mjtype.h>
 #include "engine/engine_crossplatform.h"  // IWYU pragma: keep
-#include "engine/engine_macro.h"
 
 //------------------------- cross-platform aligned malloc/free -------------------------------------
 
@@ -34,11 +42,65 @@
 static void mju_defaultLogHandler(const mjLogMessage* msg);
 
 
+//------------------------- UTF-8 file operations --------------------------------------------------
+
+#ifdef _WIN32
+// convert UTF-8 string to newly allocated wide string; caller must free
+static wchar_t* utf8ToWide(const char* str) {
+  if (!str) {
+    return NULL;
+  }
+  int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str, -1, NULL, 0);
+  if (wlen == 0) {
+    return NULL;
+  }
+  wchar_t* wstr = (wchar_t*)malloc(wlen * sizeof(wchar_t));
+  if (!wstr) {
+    return NULL;
+  }
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str, -1, wstr, wlen);
+  return wstr;
+}
+#endif
+
+
+// open file with UTF-8 filename support
+FILE* mju_fopen(const char* filename, const char* mode) {
+#ifdef _WIN32
+  wchar_t* wfilename = utf8ToWide(filename);
+  wchar_t* wmode = utf8ToWide(mode);
+  FILE* fp = (wfilename && wmode) ? _wfopen(wfilename, wmode) : NULL;
+  free(wfilename);
+  free(wmode);
+  return fp;
+#else
+  return fopen(filename, mode);
+#endif
+}
+
+
+// stat file with UTF-8 filename support
+int mju_stat(const char* filename, struct stat* file_stat) {
+#if defined(_WIN32) && !defined(__MINGW32__)
+  wchar_t* wfilename = utf8ToWide(filename);
+  if (!wfilename) {
+    return -1;
+  }
+  struct _stat* wfile_stat = (struct _stat*)file_stat;
+  int result = _wstat(wfilename, wfile_stat);
+  free(wfilename);
+  return result;
+#else
+  return stat(filename, file_stat);
+#endif
+}
+
+
 //------------------------------ malloc and free ---------------------------------------------------
 
 // user memory handlers
-void* (*mju_user_malloc) (size_t) = 0;
-void (*mju_user_free) (void*) = 0;
+MJAPI void* (*mju_user_malloc) (size_t) = 0;
+MJAPI void (*mju_user_free) (void*) = 0;
 
 // cross-platform aligned malloc
 static inline void* mju_alignedMalloc(size_t size, size_t align) {
@@ -58,12 +120,38 @@ static inline void mju_alignedFree(void* ptr) {
 #endif
 }
 
+
+mjNO_SANITIZE_CFI static void* call_user_malloc(size_t size) {
+  return mju_user_malloc(size);
+}
+
+
+mjNO_SANITIZE_CFI static void call_user_free(void* ptr) {
+  mju_user_free(ptr);
+}
+
+
+mjNO_SANITIZE_CFI static void call_user_error(const char* msg) {
+  mju_user_error(msg);
+}
+
+
+mjNO_SANITIZE_CFI static void call_user_warning(const char* msg) {
+  mju_user_warning(msg);
+}
+
+
+mjNO_SANITIZE_CFI static void call_log_handler(mjfLogHandler handler, const mjLogMessage* msg) {
+  handler(msg);
+}
+
+
 // allocate memory; byte-align on 64; pad size to multiple of 64
 void* mju_malloc(size_t size) {
   void* ptr = 0;
 
   if (mju_user_malloc) {
-    ptr = mju_user_malloc(size);
+    ptr = call_user_malloc(size);
   } else {
     if (size > 0 && (size % 64)) {
       size += 64 - (size % 64);
@@ -83,7 +171,7 @@ void* mju_malloc(size_t size) {
 void mju_free(void* ptr) {
   if (!ptr) return;
   if (mju_user_free) {
-    mju_user_free(ptr);
+    call_user_free(ptr);
   } else {
     mju_alignedFree(ptr);
   }
@@ -96,15 +184,16 @@ void mju_free(void* ptr) {
 static mjfLogHandler global_log_handler = mju_defaultLogHandler;
 
 // legacy error/warning handlers (deprecated)
-void (*mju_user_error) (const char*) = 0;
-void (*mju_user_warning) (const char*) = 0;
+MJAPI void (*mju_user_error) (const char*) = 0;
+MJAPI void (*mju_user_warning) (const char*) = 0;
 
 // default handler configuration
 static mjLogConfig log_config = {.logto_console = true,
                                  .logto_file = true,
                                  .logfile = "MUJOCO_LOG.TXT",
                                  .topics = 0};
-static mjtBool env_checked = 0;
+static mjtBool env_init_claimed = 0;  // claimed by first thread to enter init
+static mjtBool env_init_done = 0;     // set after log_config init completes
 
 // parse MUJOCO_LOG_TOPICS env var to seed initial topic bitmask
 // example: MUJOCO_LOG_TOPICS="time_stp,sleep"
@@ -143,9 +232,21 @@ static void mju_initLogTopicsFromEnv(void) {
 
 // private pointer getter encapsulates lazy init with zero copy overhead
 static const mjLogConfig* mju_getLogConfigPtr(void) {
-  if (!env_checked) {
-    mju_initLogTopicsFromEnv();
-    env_checked = 1;
+  if (!mj_atomic_load_bool(&env_init_done)) {
+    // atomically claim right to initialize; only one thread gets old value 0
+    if (!mj_atomic_exchange_bool(&env_init_claimed, 1)) {
+      mju_initLogTopicsFromEnv();
+      mj_atomic_store_bool(&env_init_done, 1);
+    } else {
+      // another thread is initializing; spin until it completes
+      while (!mj_atomic_load_bool(&env_init_done)) {
+#if defined(_WIN32)
+        Sleep(0);
+#elif defined(__unix__) || (defined(__APPLE__) && defined(__MACH__)) || defined(__EMSCRIPTEN__)
+        sched_yield();
+#endif
+      }
+    }
   }
   return &log_config;
 }
@@ -171,8 +272,9 @@ mjLogConfig mju_getLogConfig(void) {
 
 // set default handler configuration
 void mju_setLogConfig(mjLogConfig config) {
-  env_checked = 1;
   log_config = config;
+  mj_atomic_store_bool(&env_init_claimed, 1);
+  mj_atomic_store_bool(&env_init_done, 1);
 }
 
 // restore default processing
@@ -182,8 +284,9 @@ void mju_clearHandlers(void) {
                              .logto_file = true,
                              .logfile = "MUJOCO_LOG.TXT",
                              .topics = 0};
-  env_checked = 1;
+  mj_atomic_store_bool(&env_init_claimed, 1);
   mju_initLogTopicsFromEnv();
+  mj_atomic_store_bool(&env_init_done, 1);
 
   mju_user_error = 0;
   mju_user_warning = 0;
@@ -197,7 +300,7 @@ static void mju_localTimeStr(char* buf, int buf_sz) {
   struct tm timeinfo;
   time(&rawtime);
 
-#if defined(_POSIX_C_SOURCE) || defined(__APPLE__) || defined(__STDC_VERSION_TIME_H__) || defined(__EMSCRIPTEN__)
+#if defined(_POSIX_C_SOURCE) || defined(__APPLE__) || defined(__STDC_VERSION_TIME_H__) || defined(__EMSCRIPTEN__) || defined(__linux__)
   localtime_r(&rawtime, &timeinfo);
 #elif defined(_WIN32)
   localtime_s(&timeinfo, &rawtime);
@@ -246,13 +349,13 @@ static void mju_defaultLogHandler(const mjLogMessage* msg) {
 
   if (msg->level == mjLOG_ERROR && mju_user_error) {
     char buf[2048];
-    mju_user_error(mju_legacy_text(msg, buf, sizeof(buf)));
+    call_user_error(mju_legacy_text(msg, buf, sizeof(buf)));
     return;
   }
 
   if (msg->level == mjLOG_WARNING && mju_user_warning) {
     char buf[2048];
-    mju_user_warning(mju_legacy_text(msg, buf, sizeof(buf)));
+    call_user_warning(mju_legacy_text(msg, buf, sizeof(buf)));
     return;
   }
 
@@ -262,7 +365,7 @@ static void mju_defaultLogHandler(const mjLogMessage* msg) {
   }
 
   if (cfg->logto_file && cfg->logfile[0]) {
-    FILE* fp = fopen(cfg->logfile, "a+t");
+    FILE* fp = mju_fopen(cfg->logfile, "a+t");
     if (fp) {
       mju_fprint_message(fp, timestr, msg);
       fclose(fp);
@@ -302,10 +405,10 @@ void mju_message(const mjLogMessage* msg) {
   // around the call because longjmp would leave it permanently true on this thread
   if (msg->level != mjLOG_ERROR) {
     in_log = true;
-    mju_activeHandler()(msg);
+    call_log_handler(mju_activeHandler(), msg);
     in_log = false;
   } else {
-    mju_activeHandler()(msg);
+    call_log_handler(mju_activeHandler(), msg);
   }
 }
 
@@ -348,7 +451,7 @@ void mju_writeLog(const char* type, const char* msg) {
   char timestr[64];
   mju_localTimeStr(timestr, sizeof(timestr));
 
-  FILE* fp = fopen("MUJOCO_LOG.TXT", "a+t");
+  FILE* fp = mju_fopen("MUJOCO_LOG.TXT", "a+t");
   if (fp) {
     fprintf(fp, "%s\n%s: %s\n\n", timestr, type, msg);
     fclose(fp);

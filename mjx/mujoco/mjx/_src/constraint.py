@@ -759,8 +759,8 @@ def make_constraint(m: Model, d: Data, soft: bool = False) -> Data:
 
   if not efcs:
     z = jp.empty(0)
-    d = d.tree_replace({'_impl.efc_J': jp.empty((0, m.nv))})
-    d = d.tree_replace({
+    d = d.tree_replace({'_impl.efc_J': jp.empty((0, m.nv))})  # pyrefly: ignore[bad-assignment]
+    d = d.tree_replace({  # pyrefly: ignore[bad-assignment]
         '_impl.efc_D': z,
         '_impl.efc_aref': z,
         '_impl.efc_frictionloss': z,
@@ -794,7 +794,7 @@ def make_constraint(m: Model, d: Data, soft: bool = False) -> Data:
 
   is_contact = d._impl.efc_type >= ConstraintType.CONTACT_FRICTIONLESS
   aref, r, pos, margin, frictionloss, scale = fn(efc, is_contact)
-  d = d.tree_replace({
+  d = d.tree_replace({  # pyrefly: ignore[bad-assignment]
       '_impl.efc_J': efc.J,
       '_impl.efc_softness_scale': scale,
       '_impl.efc_D': 1 / r,
@@ -802,6 +802,6 @@ def make_constraint(m: Model, d: Data, soft: bool = False) -> Data:
       '_impl.efc_pos': pos,
       '_impl.efc_margin': margin,
   })
-  d = d.tree_replace({'_impl.efc_frictionloss': frictionloss})
+  d = d.tree_replace({'_impl.efc_frictionloss': frictionloss})  # pyrefly: ignore[bad-assignment]
 
   return d

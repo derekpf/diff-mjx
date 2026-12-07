@@ -15,6 +15,7 @@
 #include "engine/engine_vis_interact.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #include <mujoco/mjdata.h>
 #include <mujoco/mjmodel.h>
@@ -28,6 +29,7 @@
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
 #include "engine/engine_util_spatial.h"
+#include "engine/engine_vis_visualize.h"
 
 // transform pose from room to model space
 void mjv_room2model(mjtNum* modelpos, mjtNum* modelquat, const mjtNum* roompos,
@@ -79,11 +81,10 @@ void mjv_model2room(mjtNum* roompos, mjtNum* roomquat, const mjtNum* modelpos,
     mju_f2n(translate, scn->translate, 3);
     mju_f2n(rotate, scn->rotate, 4);
 
-    // map from model to room space
-    mju_mulPose(roompos, roomquat, translate, rotate, modelpos, modelquat);
-
-    // scale position
-    mju_scl3(roompos, roompos, scn->scale);
+    // scale position and map from model to room space
+    mjtNum scaledpos[3];
+    mju_scl3(scaledpos, modelpos, scn->scale);
+    mju_mulPose(roompos, roomquat, translate, rotate, scaledpos, modelquat);
   }
 
   // disabled: copy
@@ -247,6 +248,20 @@ mjtNum mjv_frustumHeight(const mjvScene* scn) {
 }
 
 
+static mjtNum cameraFrustumHeight(const mjModel* m, const mjvCamera* cam) {
+  float zclip[2] = {0, 0}, zver[2] = {0, 0};
+  mjv_cameraFrustum(zver, NULL, zclip, m, cam);
+  if (cam->orthographic) {
+    return (zver[1] + zver[0]);
+  } else {
+    if (zclip[0] < mjMINVAL) {
+      mjERROR("mjvScene frustum_near too small");
+    }
+    return (zver[1] + zver[0]) / zclip[0];
+  }
+}
+
+
 // rotate 3D vec in horizontal plane by angle between (0,1) and (forward_x,forward_y)
 void mjv_alignToCamera(mjtNum* res, const mjtNum* vec, const mjtNum* forward) {
   mjtNum xaxis[2], yaxis[2];
@@ -311,12 +326,12 @@ static void convert2D(mjtNum* res, int action, mjtNum dx, mjtNum dy, const mjtNu
 
 
 // move camera with mouse; action is mjtMouse
-void mjv_moveCamera(const mjModel* m, int action, mjtNum reldx, mjtNum reldy,
-                    const mjvScene* scn, mjvCamera* cam) {
+void mjv_moveCamera(const mjModel* m, int action, mjtNum reldx, mjtNum reldy, mjvCamera* cam) {
   mjtNum headpos[3], forward[3], up[3], right[3];
   mjtNum vec[3], dif[3], scl;
 
   // fixed camera: nothing to do
+  // note: mjv_cameraFrame, which we use below, requires mjData for non-fixed camera
   if (cam->type == mjCAMERA_FIXED) {
     return;
   }
@@ -337,18 +352,38 @@ void mjv_moveCamera(const mjModel* m, int action, mjtNum reldx, mjtNum reldy,
     }
 
     // get camera info and align
-    mjv_cameraInModel(headpos, forward, NULL, scn);
+    mjv_cameraFrame(headpos, forward, NULL, NULL, NULL, cam);
     convert2D(vec, action, reldx, reldy, forward);
 
     // compute scaling: rendered lookat displacement = mouse displacement
-    mju_sub3(dif, cam->lookat, headpos);
-    scl = mjv_frustumHeight(scn) * mju_dot3(dif, forward);
-
-    // multiply by mystery coefficient TODO: b/346130949
-    if (cam->orthographic) scl *= 0.15;
+    if (cam->orthographic) {
+      scl = cameraFrustumHeight(m, cam);
+    } else {
+      mju_sub3(dif, cam->lookat, headpos);
+      scl = cameraFrustumHeight(m, cam) * mju_dot3(dif, forward);
+    }
 
     // move lookat point in opposite direction
     mju_addToScl3(cam->lookat, vec, -scl);
+    break;
+
+  case mjMOUSE_TURN_V:
+  case mjMOUSE_TURN_H:
+    if (cam->type == mjCAMERA_TRACKING) {
+      return;
+    }
+
+    mjv_cameraFrame(headpos, forward, NULL, NULL, NULL, cam);
+    if (action == mjMOUSE_TURN_H) {
+      cam->azimuth -= reldx * 180.0;
+    }
+    if (action == mjMOUSE_TURN_V) {
+      cam->elevation = mju_clip(cam->elevation - reldy * 180.0, -89, 89);
+    }
+    mjv_cameraFrame(NULL, forward, NULL, NULL, NULL, cam);
+
+    // move lookat point so that camera faces new direction
+    mju_addScl3(cam->lookat, headpos, forward, cam->distance);
     break;
 
   case mjMOUSE_ZOOM:
@@ -362,7 +397,7 @@ void mjv_moveCamera(const mjModel* m, int action, mjtNum reldx, mjtNum reldy,
       return;
     }
 
-    mjv_cameraInModel(headpos, forward, up, scn);
+    mjv_cameraFrame(headpos, forward, up, NULL, NULL, cam);
     mju_cross(right, forward, up);
 
     // y-axis movement moves forward/backward (ie. camera dolly) on horizontal plane or up/down
@@ -408,6 +443,9 @@ void mjv_movePerturb(const mjModel* m, const mjData* d, int action, mjtNum reldx
   const mjtNum zaxis[3] = {0, 0, 1};
 
   int sel = pert->select;
+  if (sel <= 0 || sel >= m->nbody) {
+    return;
+  }
   const mjtNum* xmat = d->xmat+9*sel;
   mjtNum forward[3], vec[3], scl, q1[4], xiquat[4];
 
@@ -616,11 +654,12 @@ void mjv_initPerturb(const mjModel* m, mjData* d, const mjvScene* scn, mjvPertur
   mjv_cameraInModel(headpos, forward, NULL, scn);
 
   // compute scaling: rendered pert->refselpos displacement = mouse displacement
-  mju_sub3(dif, pert->refselpos, headpos);
-  pert->scale = mjv_frustumHeight(scn) * mju_dot3(dif, forward);
-
-  // multiply by mystery coefficient TODO: b/346130949
-  if (scn->camera[0].orthographic) pert->scale *= 0.15;
+  if (scn->camera[0].orthographic) {
+    pert->scale = mjv_frustumHeight(scn);
+  } else {
+    mju_sub3(dif, pert->refselpos, headpos);
+    pert->scale = mjv_frustumHeight(scn) * mju_dot3(dif, forward);
+  }
 
   mj_freeStack(d);
 }
@@ -684,7 +723,7 @@ void mjv_applyPerturbForce(const mjModel* m, mjData* d, const mjvPerturb* pert) 
   int sel = pert->select;
 
   // exit if nothing to do
-  if (sel < 0 || sel >= m->nbody || !(pert->active | pert->active2)) {
+  if (sel <= 0 || sel >= m->nbody || !(pert->active | pert->active2)) {
     return;
   }
 
@@ -741,12 +780,17 @@ void mjv_applyPerturbForce(const mjModel* m, mjData* d, const mjvPerturb* pert) 
   if (((pert->active | pert->active2) & mjPERT_ROTATE)) {
     // spring perturbation torque, with critical damping
     mjtNum stiffness = m->vis.map.stiffnessrot;
-    mjtNum xiquat[4], difquat[4];
+    mjtNum xiquat[4], difquat[4], rottorque[3];
     mju_mulQuat(xiquat, d->xquat+4*sel, m->body_iquat+4*sel);
     mju_negQuat(xiquat, xiquat);
     mju_mulQuat(difquat, pert->refquat, xiquat);
-    mju_quat2Vel(torque, difquat, 1.0/(stiffness*inertia));
-    mju_addToScl3(torque, body_rotvel, -mju_sqrt(stiffness)*inertia);
+    mju_quat2Vel(rottorque, difquat, 1.0/(stiffness*inertia));
+    mju_addToScl3(rottorque, body_rotvel, -mju_sqrt(stiffness)*inertia);
+    if ((pert->active | pert->active2) & mjPERT_TRANSLATE) {
+      mju_addTo3(torque, rottorque);
+    } else {
+      mju_copy3(torque, rottorque);
+    }
   }
 }
 
@@ -795,7 +839,67 @@ mjvGLCamera mjv_averageCamera(const mjvGLCamera* cam1, const mjvGLCamera* cam2) 
     cam.orthographic = cam1->orthographic;
   }
 
+  // projection and lens distortion: both views of a stereo camera have the same lens
+  cam.projection = cam1->projection;
+  for (int i=0; i < mjNDISTCOEF; i++) {
+    cam.distortion[i] = cam1->distortion[i];
+  }
+
   return cam;
+}
+
+
+// converts a mjvCamera to a mjvGLCamera
+mjvGLCamera mjv_camera2GLCamera(const mjModel* model, const mjData* data,
+                                const mjvCamera* mjv_camera) {
+  mjvGLCamera gl_camera;
+  memset(&gl_camera, 0, sizeof(mjvGLCamera));
+  gl_camera.orthographic = mjv_camera->orthographic;
+  gl_camera.projection = mjv_camera->orthographic ? mjPROJ_ORTHOGRAPHIC : mjPROJ_PERSPECTIVE;
+  if (mjv_camera->type == mjCAMERA_FIXED) {
+    const int cid = mjv_camera->fixedcamid;
+    if (cid < 0 || cid >= model->ncam) {
+      mjERROR("fixed camera id is outside valid range");
+    }
+    gl_camera.projection = model->cam_projection[cid];
+    gl_camera.orthographic = model->cam_projection[cid] == mjPROJ_ORTHOGRAPHIC;
+    for (int i=0; i < mjNDISTCOEF; i++) {
+      gl_camera.distortion[i] = model->cam_distortion[mjNDISTCOEF*cid + i];
+    }
+  } else if (mjv_camera->type == mjCAMERA_TRACKING) {
+    const int bid = mjv_camera->trackbodyid;
+    if (bid < 0 || bid >= model->nbody) {
+      mjERROR("track body id is outside valid range");
+    }
+  }
+
+  mjtNum headpos[3], forward[3], up[3];
+  mjv_cameraFrame(headpos, forward, up, NULL, data, mjv_camera);
+
+  float zver[2], zhor[2], zclip[2];
+  mjv_cameraFrustum(zver, zhor, zclip, model, mjv_camera);
+
+  // move the eye of an orthographic free or tracking camera behind the model
+  if (gl_camera.orthographic &&
+      (mjv_camera->type == mjCAMERA_FREE || mjv_camera->type == mjCAMERA_TRACKING)) {
+    const mjtNum* lookat = (mjv_camera->type == mjCAMERA_TRACKING)
+                           ? data->subtree_com + 3*mjv_camera->trackbodyid
+                           : mjv_camera->lookat;
+    mjv_orthographicEye(headpos, zclip, model, lookat, forward);
+  }
+
+  for (int i = 0; i < 3; i++) {
+    gl_camera.pos[i] = (float)(headpos[i]);
+    gl_camera.forward[i] = (float)forward[i];
+    gl_camera.up[i] = (float)up[i];
+  }
+  gl_camera.frustum_top = zver[0];
+  gl_camera.frustum_bottom = -zver[1];
+  gl_camera.frustum_center = (zhor[1] - zhor[0]) / 2;
+  gl_camera.frustum_width = (zhor[1] + zhor[0]) / 2;
+  gl_camera.frustum_near = zclip[0];
+  gl_camera.frustum_far = zclip[1];
+  return gl_camera;
 }
 
 
@@ -803,41 +907,31 @@ mjvGLCamera mjv_averageCamera(const mjvGLCamera* cam1, const mjvGLCamera* cam2) 
 int mjv_flexBodyId(const mjModel* m, const mjData* d, int flexid, int vertid, mjtNum flexpnt[3]) {
   int flexbodyid = -1;
   if (m->flex_interp[flexid]) {
-    mjtNum* coord = m->flex_vert0 + 3*(m->flex_vertadr[flexid] + vertid);
-    int order = m->flex_interp[flexid];
-    order = order < 0 ? -order : order;
-    int npc = (order+1)*(order+1)*(order+1);
-
-    // cell lookup: get local coords and node indices
-    mjtNum loc[3];
-    int nodeindices[27];  // max npc for quadratic: 3^3 = 27
-    mju_cellLookup(coord, m->flex_cellnum+3*flexid, order, loc, nodeindices);
-
-    // find node with largest weight in this cell
-    // in shell mode, skip interior nodes (pinned to worldbody)
+    // lattice node with the largest interpolation weight of this vertex
+    // in shell mode, skip nodes without degrees of freedom
+    int gv = m->flex_vertadr[flexid] + vertid;
+    int node[mjMAXFLEXINTERPW];
+    mjtNum weight[mjMAXFLEXINTERPW];
+    int nn = mj_flexInterpWeights(m, flexid, m->flex_vert0 + 3*gv, node, weight);
     int nodeid = -1;
     int nstart = m->flex_nodeadr[flexid];
     mjtNum w = 0;
     int shell_mode = m->flex_interp[flexid] < 0;
-    for (int j = 0; j < npc; j++) {
-      mjtNum ww = mju_evalBasis(loc, j, order);
-      int nid = nodeindices[j];
-      // skip interior nodes in shell mode (they map to worldbody)
+    for (int j = 0; j < nn; j++) {
+      int nid = node[j];
       if (shell_mode && m->body_dofnum[m->flex_nodebodyid[nstart + nid]] == 0) {
         continue;
       }
-      if (ww > w) {
-        w = ww;
+      if (weight[j] > w) {
+        w = weight[j];
         nodeid = nid;
       }
     }
-    flexbodyid = m->flex_nodebodyid[nstart + nodeid];
-    if (m->flex_centered[flexid]) {
-      mju_copy3(flexpnt, d->xpos + 3*flexbodyid);
-    } else {
-      mju_mulMatVec3(flexpnt, d->xmat + 9*flexbodyid, m->flex_node + 3*(nstart + nodeid));
-      mju_addTo3(flexpnt, d->xpos + 3*flexbodyid);
+    if (nodeid < 0) {
+      return -1;
     }
+    flexbodyid = m->flex_nodebodyid[nstart + nodeid];
+    mj_flexNodePos(m, d, flexid, nstart + nodeid, flexpnt);
   } else {
     flexbodyid = m->flex_vertbodyid[m->flex_vertadr[flexid] + vertid];
     mju_copy3(flexpnt, d->flexvert_xpos + 3*(m->flex_vertadr[flexid] + vertid));
@@ -860,7 +954,8 @@ int mjv_select(const mjModel* m, const mjData* d, const mjvOption* vopt,
   mju_normalize3(left);
 
   // compute frustum halfwidth so as to match viewport aspect ratio
-  mjtNum halfwidth = 0.5*aspectratio*(cam.frustum_top - cam.frustum_bottom);
+  mjtNum halfwidth = cam.frustum_width ? cam.frustum_width
+                     : 0.5*aspectratio*(cam.frustum_top - cam.frustum_bottom);
 
   // compute up and left offsets from normalized cursor
   mjtNum d_up = cam.frustum_bottom + rely*(cam.frustum_top-cam.frustum_bottom);
@@ -897,6 +992,10 @@ int mjv_select(const mjModel* m, const mjData* d, const mjvOption* vopt,
   if (vopt->flags[mjVIS_FLEXVERT] || vopt->flags[mjVIS_FLEXEDGE] ||
       vopt->flags[mjVIS_FLEXFACE] || vopt->flags[mjVIS_FLEXSKIN]) {
     for (int i=0; i < m->nflex; i++) {
+      if (!vopt->flexgroup[mjMAX(0, mjMIN(mjNGROUP-1, m->flex_group[i]))]) {
+        continue;
+      }
+
       // process one flex
       int vertid;
       mjtNum newdist =
@@ -920,6 +1019,10 @@ int mjv_select(const mjModel* m, const mjData* d, const mjvOption* vopt,
   *skinid = -1;
   if (vopt->flags[mjVIS_SKIN]) {
     for (int i=0; i < m->nskin; i++) {
+      if (!vopt->skingroup[mjMAX(0, mjMIN(mjNGROUP-1, m->skin_group[i]))]) {
+        continue;
+      }
+
       // process one skin
       int vertid;
       mjtNum newdist = mju_raySkin(m->skin_facenum[i], m->skin_vertnum[i],

@@ -21,11 +21,19 @@ mark_as_advanced(MUJOCO_DEP_VERSION_libwebp)
 include(FindOrFetch)
 
 set(LIBWEBP_PATCH_COMMAND
-  git apply --reject --whitespace=fix ${mujoco_SOURCE_DIR}/cmake/libwebp-apple-float16.patch
+  git --git-dir=. -c core.autocrlf=false -c core.whitespace=cr-at-eol apply --verbose --whitespace=fix --ignore-space-change ${mujoco_SOURCE_DIR}/cmake/libwebp-apple-float16.patch
 )
 
 set(BUILD_SHARED_LIBS_OLD ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
+if(APPLE)
+    set(_LIBWEBP_CMAKE_C_FLAGS_OLD "${CMAKE_C_FLAGS}")
+    set(_LIBWEBP_CMAKE_CXX_FLAGS_OLD "${CMAKE_CXX_FLAGS}")
+    if(DEFINED MUJOCO_MACOSX_VERSION_MIN)
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+    endif()
+endif()
 
 fetchpackage(
     PACKAGE_NAME  libwebp
@@ -35,6 +43,10 @@ fetchpackage(
     PATCH_COMMAND ${LIBWEBP_PATCH_COMMAND}
 )
 
+if(APPLE)
+    set(CMAKE_C_FLAGS "${_LIBWEBP_CMAKE_C_FLAGS_OLD}")
+    set(CMAKE_CXX_FLAGS "${_LIBWEBP_CMAKE_CXX_FLAGS_OLD}")
+    unset(_LIBWEBP_CMAKE_C_FLAGS_OLD)
+    unset(_LIBWEBP_CMAKE_CXX_FLAGS_OLD)
+endif()
 set(BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS_OLD})
-
-

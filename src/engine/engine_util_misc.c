@@ -15,17 +15,17 @@
 #include "engine/engine_util_misc.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <mujoco/mjdata.h>
 #include <mujoco/mjmacro.h>
-#include <mujoco/mjmodel.h>
+#include <mujoco/mjtype.h>
 #include "engine/engine_array_safety.h"
-#include "engine/engine_macro.h"
+#include "engine/engine_crossplatform.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_spatial.h"
@@ -35,39 +35,46 @@
 // check for intersection of two 2D line segments
 static mjtBool is_intersect(const mjtNum* p1, const mjtNum* p2,
                             const mjtNum* p3, const mjtNum* p4) {
-  mjtNum a, b;
+  mjtNum u[2] = {p2[0] - p1[0], p2[1] - p1[1]};
+  mjtNum v[2] = {p4[0] - p3[0], p4[1] - p3[1]};
 
   // compute determinant, check
-  mjtNum det = (p4[1]-p3[1])*(p2[0]-p1[0]) - (p4[0]-p3[0])*(p2[1]-p1[1]);
+  mjtNum det = v[1]*u[0] - v[0]*u[1];
   if (mju_abs(det) < mjMINVAL) {
     return false;
   }
 
   // compute intersection point on each line
-  a = ((p4[0]-p3[0])*(p1[1]-p3[1]) - (p4[1]-p3[1])*(p1[0]-p3[0])) / det;
-  b = ((p2[0]-p1[0])*(p1[1]-p3[1]) - (p2[1]-p1[1])*(p1[0]-p3[0])) / det;
+  mjtNum s = (det > 0 ? 1 : -1);
+  mjtNum w[2] = {p1[0] - p3[0], p1[1] - p3[1]};
+  mjtNum d[2] = {p2[0] - p4[0], p2[1] - p4[1]};
+  mjtNum a0 = (v[0]*w[1] - v[1]*w[0]) * s;
+  mjtNum a1 = (v[0]*d[1] - v[1]*d[0]) * s;
+  mjtNum b0 = (u[0]*w[1] - u[1]*w[0]) * s;
+  mjtNum b1 = (u[0]*d[1] - u[1]*d[0]) * s;
 
-  return ((a >= 0 && a <= 1 && b >= 0 && b <= 1) ? true : false);
+  return (a0 >= 0 && a1 < 0 && b0 >= 0 && b1 < 0);
 }
 
 
 // curve length along circle
 static mjtNum length_circle(const mjtNum* p0, const mjtNum* p1, int ind, mjtNum radius) {
-  mjtNum p0n[2] = {p0[0], p0[1]};
-  mjtNum p1n[2] = {p1[0], p1[1]};
-
   // compute angle between 0 and pi
-  mju_normalize(p0n, 2);
-  mju_normalize(p1n, 2);
-  mjtNum angle = mju_acos(mju_dot(p0n, p1n, 2));
+  mjtNum cross = p0[1]*p1[0] - p0[0]*p1[1];
+  mjtNum angle = mju_atan2(mju_abs(cross), mju_dot(p0, p1, 2));
 
   // flip if necessary
-  mjtNum cross = p0[1]*p1[0]-p0[0]*p1[1];
-  if ((cross > 0 && ind) || (cross < 0 && !ind)) {
+  if (angle > 1e-6 && ((cross > 0 && ind) || (cross < 0 && !ind))) {
     angle = 2*mjPI - angle;
   }
 
   return radius*angle;
+}
+
+
+// signed angle swept from p to q around the origin, in (-pi, pi]
+static mjtNum winding_angle(const mjtNum p[2], const mjtNum q[2]) {
+  return mju_atan2(p[0]*q[1] - p[1]*q[0], p[0]*q[0] + p[1]*q[1]);
 }
 
 
@@ -100,9 +107,22 @@ static mjtNum wrap_circle(mjtNum pnt[4], const mjtNum end[4], const mjtNum* side
     a = 1;
   }
 
-  // check for intersection and side
+  // check for intersection
   mjtNum tmp[2] = {a*dif[0] + end[0], a*dif[1] + end[1]};
-  if (tmp[0]*tmp[0]+tmp[1]*tmp[1] > sqrad && (!side || mju_dot(side, tmp, 2) >= 0)) {
+  int clear = tmp[0]*tmp[0] + tmp[1]*tmp[1] > sqrad;
+
+  // side: the path is homotopic to the polyline end0 -> side -> end1, whose winding angle around
+  // the center determines the wrap orientation; the segment end0 -> end1 is in the same homotopy
+  // class iff its winding angle is the same (they differ by multiples of 2*pi)
+  int ccw = 0;
+  mjtNum wside = 0;
+  if (side) {
+    wside = winding_angle(end, side) + winding_angle(side, end+2);
+    if (clear && mju_abs(wside - winding_angle(end, end+2)) < mjPI) {
+      return -1;
+    }
+    ccw = (wside > 0);
+  } else if (clear) {
     return -1;
   }
 
@@ -119,15 +139,9 @@ static mjtNum wrap_circle(mjtNum pnt[4], const mjtNum end[4], const mjtNum* side
     sol[i][1][0] = (end[2]*sqrad - sgn*radius*end[3]*sqrt1)/sqlen1;
     sol[i][1][1] = (end[3]*sqrad + sgn*radius*end[2]*sqrt1)/sqlen1;
 
-    // goodness: close to sd, or shorter path
-    if (side) {
-      mju_add(tmp, sol[i][0], sol[i][1], 2);
-      mju_normalize(tmp, 2);
-      good[i] = mju_dot(tmp, side, 2);
-    } else {
-      mju_sub(tmp, sol[i][0], sol[i][1], 2);
-      good[i] = -mju_dot(tmp, tmp, 2);
-    }
+    // goodness: shorter path
+    mju_sub(tmp, sol[i][0], sol[i][1], 2);
+    good[i] = -mju_dot(tmp, tmp, 2);
 
     // penalize for intersection
     if (is_intersect(end, sol[i][0], end+2, sol[i][1])) {
@@ -135,8 +149,8 @@ static mjtNum wrap_circle(mjtNum pnt[4], const mjtNum end[4], const mjtNum* side
     }
   }
 
-  // select the better solution
-  int i = (good[0] > good[1] ? 0 : 1);
+  // select the solution: with side, by orientation (i=1 is counterclockwise), otherwise the better
+  int i = side ? ccw : (good[0] > good[1] ? 0 : 1);
   pnt[0] = sol[i][0][0];
   pnt[1] = sol[i][0][1];
   pnt[2] = sol[i][1][0];
@@ -145,6 +159,13 @@ static mjtNum wrap_circle(mjtNum pnt[4], const mjtNum end[4], const mjtNum* side
   // check for intersection
   if (is_intersect(end, pnt, end+2, pnt+2)) {
     return -1;
+  }
+
+  // side: the path winds like the polyline, so the arc angle is its winding minus that of the
+  // tangent segments; unlike length_circle, this is accurate for wraps close to 2*pi
+  if (side) {
+    mjtNum arc = wside - winding_angle(end, pnt) - winding_angle(pnt+2, end+2);
+    return radius*mju_abs(arc);
   }
 
   // return curve length
@@ -158,7 +179,6 @@ static mjtNum wrap_circle(mjtNum pnt[4], const mjtNum end[4], const mjtNum* side
 static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
   // algorithm parameters
   const int maxiter = 20;
-  const mjtNum zinit = 1 - 1e-7;
   const mjtNum tolerance = 1e-6;
 
   // constants
@@ -207,8 +227,9 @@ static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
   mjtNum G = mju_acos(cosG);
 
   // init
-  mjtNum z = zinit;
-  mjtNum f = mju_asin(A*z) + mju_asin(B*z) - 2*mju_asin(z) + G;
+  mjtNum phi = mjPI/2;
+  mjtNum z = mju_sin(phi);
+  mjtNum f = mju_asin(A*z) + mju_asin(B*z) - 2*phi + G;
 
   // make sure init is not on the other side
   if (f > 0) {
@@ -219,9 +240,8 @@ static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
   int iter;
   for (iter=0; iter < maxiter && mju_abs(f) > tolerance; iter++) {
     // derivative
-    mjtNum df = A/mju_max(mjMINVAL, mju_sqrt(1-z*z*A*A)) +
-                B/mju_max(mjMINVAL, mju_sqrt(1-z*z*B*B)) -
-                2/mju_max(mjMINVAL, mju_sqrt(1-z*z));
+    mjtNum df = mju_cos(phi)*(A/mju_max(mjMINVAL, mju_sqrt(1-z*z*A*A)) +
+                              B/mju_max(mjMINVAL, mju_sqrt(1-z*z*B*B))) - 2;
 
     // check sign; SHOULD NOT OCCUR
     if (df > -mjMINVAL) {
@@ -229,16 +249,17 @@ static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
     }
 
     // new point
-    mjtNum z1 = z - f/df;
+    mjtNum phi1 = phi - f/df;
 
     // make sure we are moving to the left; SHOULD NOT OCCUR
-    if (z1 > z) {
+    if (phi1 > phi) {
       return 0;
     }
 
     // update solution
-    z = z1;
-    f = mju_asin(A*z) + mju_asin(B*z) - 2*mju_asin(z) + G;
+    phi = phi1;
+    z = mju_sin(phi);
+    f = mju_asin(A*z) + mju_asin(B*z) - 2*phi + G;
 
     // exit if positive; SHOULD NOT OCCUR
     if (f > tolerance) {
@@ -256,10 +277,10 @@ static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
   mjtNum ang;
   if (end[0]*end[3] - end[1]*end[2] > 0) {
     mju_copy(vec, end, 2);
-    ang = mju_asin(z) - mju_asin(A*z);
+    ang = phi - mju_asin(A*z);
   } else {
     mju_copy(vec, end+2, 2);
-    ang = mju_asin(z) - mju_asin(B*z);
+    ang = phi - mju_asin(B*z);
   }
   mju_normalize(vec, 2);
   pnt[0] = radius*(mju_cos(ang)*vec[0] - mju_sin(ang)*vec[1]);
@@ -417,6 +438,473 @@ mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3],
 }
 
 
+
+//------------------------------ chain wrapping ----------------------------------------------------
+
+// planar chain: element 0 is the start point, or a start circle that the path leaves with a given
+// orientation, elements 1..m are the circles, element m+1 is the end point; the polyline passes
+// through the start point (or center), the sidesites projected onto their circles and the end point
+typedef struct {
+  int m;                 // number of circles
+  const mjtNum* end;     // endpoints (4)
+  const mjtNum* center;  // circle centers (2*m)
+  const mjtNum* radius;  // circle radii (m)
+  mjtNum* poly;          // polyline points (2*(m+2))
+  mjtNum* pre;           // prefix sums of polyline winding angles around each center (m*(m+2))
+  int* keep;             // 1 if the circle can be touched (m)
+  int* orient;           // local turn sign of the polyline at each sidesite (m)
+  mjtNum r0;             // radius of the start circle, 0 for a start point
+  int o0;                // orientation in which the path leaves the start circle
+  mjtNum* start;         // point where the path leaves the start circle (2, optional)
+} WrapChain;
+
+
+// center of chain element i
+static const mjtNum* chain_center(const WrapChain* c, int i) {
+  return i == 0 ? c->end : (i > c->m ? c->end+2 : c->center+2*(i-1));
+}
+
+
+// radius of chain element i, 0 for endpoints
+static mjtNum chain_radius(const WrapChain* c, int i) {
+  return i == 0 ? c->r0 : (i > c->m ? 0 : c->radius[i-1]);
+}
+
+
+// local orientation of chain element i, 0 for endpoints, that of the start circle for element 0
+static int chain_orient(const WrapChain* c, int i) {
+  return i == 0 ? c->o0 : (i > c->m ? 0 : c->orient[i-1]);
+}
+
+
+// signed angle swept by the segment a -> b around c, in (-pi, pi]
+static mjtNum sweep(const mjtNum c[2], const mjtNum a[2], const mjtNum b[2]) {
+  mjtNum p[2] = {a[0]-c[0], a[1]-c[1]};
+  mjtNum q[2] = {b[0]-c[0], b[1]-c[1]};
+  return winding_angle(p, q);
+}
+
+
+// winding angle of the polyline from element i to element j around the center of circle k
+static mjtNum chain_winding(const WrapChain* c, int k, int i, int j) {
+  const mjtNum* pre = c->pre + (k-1)*(c->m+2);
+  return pre[j] - pre[i];
+}
+
+
+// distance between 2D points
+static mjtNum dist2d(const mjtNum a[2], const mjtNum b[2]) {
+  return mju_sqrt((b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]));
+}
+
+
+// squared distance from point p to segment a-b
+static mjtNum seg_dist2(const mjtNum p[2], const mjtNum a[2], const mjtNum b[2]) {
+  mjtNum ab[2] = {b[0]-a[0], b[1]-a[1]};
+  mjtNum ap[2] = {p[0]-a[0], p[1]-a[1]};
+  mjtNum dd = ab[0]*ab[0] + ab[1]*ab[1];
+  mjtNum t = dd > 0 ? mju_clip((ap[0]*ab[0] + ap[1]*ab[1]) / dd, 0, 1) : 0;
+  mjtNum e[2] = {ap[0] - t*ab[0], ap[1] - t*ab[1]};
+  return e[0]*e[0] + e[1]*e[1];
+}
+
+
+// common tangent leaving element i with orientation oi and arriving at element j with orientation
+// oj (1: counterclockwise, -1: clockwise, ignored for endpoints): tangent points ti, tj and unit
+// direction u; overlapping circles on opposite sides are pinched at a common point
+static void chain_tangent(mjtNum ti[2], mjtNum tj[2], mjtNum u[2], const WrapChain* c,
+                          int i, int oi, int j, int oj) {
+  const mjtNum* ci = chain_center(c, i);
+  const mjtNum* cj = chain_center(c, j);
+  mjtNum ri = chain_radius(c, i), rj = chain_radius(c, j);
+  mjtNum dif[2] = {cj[0]-ci[0], cj[1]-ci[1]};
+  mjtNum dist = mju_sqrt(dif[0]*dif[0] + dif[1]*dif[1]);
+
+  // tangent line: dot(dif, w) = oi*ri - oj*rj, with w the right perpendicular of u
+  mjtNum rho = oi*ri - oj*rj;
+  mjtNum x = dist > mjMINVAL ? rho/dist : (rho < 0 ? -2 : 2);
+  mjtNum phi = mju_atan2(dif[1], dif[0]) + mju_asin(mju_clip(x, -1, 1));
+  u[0] = mju_cos(phi);
+  u[1] = mju_sin(phi);
+
+  // tangent points: the outward normal is o*w at both ends
+  ti[0] = ci[0] + oi*ri*u[1];
+  ti[1] = ci[1] - oi*ri*u[0];
+  tj[0] = cj[0] + oj*rj*u[1];
+  tj[1] = cj[1] - oj*rj*u[0];
+
+  // no cross tangent (overlapping circles, opposite sides): pinch at the radius-weighted point
+  if (mju_abs(x) >= 1 && oi*oj < 0 && ri > 0 && rj > 0) {
+    mjtNum rsum = ri + rj;
+    ti[0] = tj[0] = (rj*ci[0] + ri*cj[0]) / rsum;
+    ti[1] = tj[1] = (rj*ci[1] + ri*cj[1]) / rsum;
+  }
+}
+
+
+// check the straight piece from element i (point ti) to element j (point tj) against circle k: the
+// piece must clear k, and when closed onto the polyline points of i and j, it must have the same
+// winding angle around the center of k as the polyline (same homotopy class)
+static int chain_check(const WrapChain* c, int k, int i, const mjtNum ti[2],
+                       int j, const mjtNum tj[2]) {
+  const mjtNum* ck = chain_center(c, k);
+  mjtNum rk = c->radius[k-1];
+  if (seg_dist2(ck, ti, tj) < rk*rk) {
+    return 0;
+  }
+  mjtNum w = sweep(ck, c->poly+2*i, ti) + sweep(ck, ti, tj) + sweep(ck, tj, c->poly+2*j);
+  return mju_abs(w - chain_winding(c, k, i, j)) < mjPI;
+}
+
+
+// check a straight piece against the touchable circles other than its ends: all, or between them
+static int chain_valid(const WrapChain* c, int i, const mjtNum ti[2], int j, const mjtNum tj[2],
+                       int all) {
+  for (int k=1; k <= c->m; k++) {
+    if (!c->keep[k-1] || k == i || k == j || (!all && (k < i || k > j))) {
+      continue;
+    }
+    if (!chain_check(c, k, i, ti, j, tj)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+
+// signed arc angle on circle a, entered from element h and left towards element b: the winding
+// angle of the polyline from h to b around the center of a, minus that of the rest of the path
+// closed onto the polyline (tangent pieces h -> a and a -> b, arcs on h and b)
+static mjtNum chain_angle(const WrapChain* c, int h, const mjtNum th[2], const mjtNum tin[2],
+                          int a, const mjtNum tout[2], const mjtNum tb[2], int b) {
+  const mjtNum* ca = chain_center(c, a);
+  mjtNum rest = sweep(ca, c->poly+2*h, th) + sweep(ca, th, tin) +
+                sweep(ca, tout, tb) + sweep(ca, tb, c->poly+2*b);
+  return chain_winding(c, a, h, b) - rest;
+}
+
+
+// 1 if circle k is lifted off by the tangent from element i to element j, local orientations
+static int chain_lifted(const WrapChain* c, int k, int i, int j) {
+  mjtNum ti[2], tj[2], u[2];
+  chain_tangent(ti, tj, u, c, i, chain_orient(c, i), j, chain_orient(c, j));
+  return chain_check(c, k, i, ti, j, tj);
+}
+
+
+// two-chain funnel over the touchable circles with local orientations: the circles on each side of
+// the path form a chain beyond the apex; each element is pushed once and popped or passed by the
+// apex at most once; returns the number of path elements, written to elem
+static int chain_funnel(int* elem, int* left, int* right, const WrapChain* c) {
+  int npath = 0, nleft = 0, nright = 0, hleft = 0, hright = 0;
+  elem[npath++] = 0;
+
+  // add elements, the end point to the left chain
+  for (int v=1; v <= c->m+1; v++) {
+    if (v <= c->m && !c->keep[v-1]) {
+      continue;
+    }
+    int ccw = chain_orient(c, v) >= 0;
+    int* same = ccw ? left : right;
+    int* other = ccw ? right : left;
+    int* nsame = ccw ? &nleft : &nright;
+    int* hsame = ccw ? &hleft : &hright;
+    int* nother = ccw ? &nright : &nleft;
+    int* hother = ccw ? &hright : &hleft;
+
+    // pop the own chain while its tail is lifted off
+    while (*nsame > *hsame) {
+      int prev = *nsame - *hsame > 1 ? same[*nsame-2] : elem[npath-1];
+      if (!chain_lifted(c, same[*nsame-1], prev, v)) {
+        break;
+      }
+      (*nsame)--;
+    }
+
+    // own chain emptied: advance the apex along the other chain while its head is touched
+    if (*nsame == *hsame) {
+      while (*nother > *hother && !chain_lifted(c, other[*hother], elem[npath-1], v)) {
+        elem[npath++] = other[(*hother)++];
+      }
+    }
+
+    // push
+    same[(*nsame)++] = v;
+  }
+
+  // path: apex chain followed by the left chain, which ends with the end point
+  for (int q=hleft; q < nleft; q++) {
+    elem[npath++] = left[q];
+  }
+  return npath;
+}
+
+
+// shortest path through the DAG of valid tangent pieces between the nodes start, (circle,
+// orientation) for both orientations of each touchable circle, and end, with arc angles that agree
+// with their orientations; returns the number of path elements (0 if none), written to elem, ori
+static int chain_dp(int* elem, int* ori, const WrapChain* c, int all,
+                    mjtNum* scratch, int* iscratch) {
+  int m = c->m;
+
+  // nodes
+  int n = 0;
+  int* nelem = iscratch;
+  int* nori = iscratch + 2*m+2;
+  nelem[n] = 0;
+  nori[n++] = c->o0;
+  for (int k=1; k <= m; k++) {
+    if (c->keep[k-1]) {
+      nelem[n] = k;
+      nori[n++] = 1;
+      nelem[n] = k;
+      nori[n++] = -1;
+    }
+  }
+  nelem[n] = m+1;
+  nori[n++] = 0;
+
+  // tangent pieces and their validity
+  int* valid = nori + 2*m+2;
+  int* arg = valid + n*n;
+  mjtNum* tan = scratch;
+  mjtNum* best = scratch + 4*n*n;
+  for (int a=0; a < n; a++) {
+    for (int b=0; b < n; b++) {
+      int ab = a*n + b;
+      best[ab] = mjMAXVAL;
+      arg[ab] = -1;
+      valid[ab] = 0;
+      if (nelem[a] < nelem[b]) {
+        mjtNum u[2];
+        chain_tangent(tan+4*ab, tan+4*ab+2, u, c, nelem[a], nori[a], nelem[b], nori[b]);
+        valid[ab] = chain_valid(c, nelem[a], tan+4*ab, nelem[b], tan+4*ab+2, all);
+      }
+    }
+  }
+
+  // first piece from the start point
+  for (int b=1; b < n; b++) {
+    if (valid[b]) {
+      best[b] = dist2d(tan+4*b, tan+4*b+2);
+    }
+  }
+
+  // shortest path ending with piece a -> b, over the previous element h
+  for (int a=1; a < n-1; a++) {
+    mjtNum ra = chain_radius(c, nelem[a]);
+    for (int b=a+1; b < n; b++) {
+      int ab = a*n + b;
+      if (!valid[ab]) {
+        continue;
+      }
+      mjtNum len = dist2d(tan+4*ab, tan+4*ab+2);
+      for (int h=0; h < a; h++) {
+        int ha = h*n + a;
+        if (nelem[h] >= nelem[a] || best[ha] >= mjMAXVAL) {
+          continue;
+        }
+        mjtNum alpha = chain_angle(c, nelem[h], tan+4*ha, tan+4*ha+2,
+                                   nelem[a], tan+4*ab, tan+4*ab+2, nelem[b]);
+        if (nori[a]*alpha < -mjMINVAL) {
+          continue;
+        }
+        mjtNum cand = best[ha] + ra*mju_abs(alpha) + len;
+        if (cand < best[ab]) {
+          best[ab] = cand;
+          arg[ab] = h;
+        }
+      }
+    }
+  }
+
+  // shortest last piece
+  int last = -1;
+  mjtNum bestlen = mjMAXVAL;
+  for (int a=0; a < n-1; a++) {
+    if (best[a*n+n-1] < bestlen) {
+      bestlen = best[a*n+n-1];
+      last = a;
+    }
+  }
+  if (last < 0) {
+    return 0;
+  }
+
+  // backtrack, reverse
+  int npath = 0;
+  elem[npath] = m+1;
+  ori[npath++] = 0;
+  for (int a=last, b=n-1; a >= 0;) {
+    elem[npath] = nelem[a];
+    ori[npath++] = nori[a];
+    int h = arg[a*n+b];
+    b = a;
+    a = h;
+  }
+  for (int q=0; q < npath/2; q++) {
+    int tmp = elem[q];
+    elem[q] = elem[npath-1-q];
+    elem[npath-1-q] = tmp;
+    tmp = ori[q];
+    ori[q] = ori[npath-1-q];
+    ori[npath-1-q] = tmp;
+  }
+  return npath;
+}
+
+
+// tangent points, arc angles and segment directions of the path through npath elements with
+// orientations ori; returns the length, sets consistent to 1 if every arc angle agrees with its
+// orientation and every piece is valid against all touchable circles
+static mjtNum chain_path(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir, int* consistent,
+                         const WrapChain* c, const int* elem, const int* ori, int npath) {
+  if (c->m) {
+    mju_zero(pnt, 4*c->m);
+    mju_zero(angle, c->m);
+    for (int k=0; k < c->m; k++) {
+      active[k] = 0;
+    }
+  }
+
+  mjtNum len = 0, prev[4] = {0};
+  *consistent = 1;
+  for (int q=0; q < npath-1; q++) {
+    // straight piece
+    mjtNum cur[4];
+    chain_tangent(cur, cur+2, dir+2*q, c, elem[q], ori[q], elem[q+1], ori[q+1]);
+    len += dist2d(cur, cur+2);
+    if (q == 0 && c->start) {
+      mju_copy(c->start, cur, 2);
+    }
+    if (*consistent && !chain_valid(c, elem[q], cur, elem[q+1], cur+2, 1)) {
+      *consistent = 0;
+    }
+
+    // arc on the circle where the piece starts
+    if (q > 0) {
+      int a = elem[q];
+      mjtNum alpha = chain_angle(c, elem[q-1], prev, prev+2, a, cur, cur+2, elem[q+1]);
+      if (ori[q]*alpha < -mjMINVAL) {
+        *consistent = 0;
+      }
+      len += c->radius[a-1] * mju_abs(alpha);
+      angle[a-1] = alpha;
+      active[a-1] = 1;
+      mju_copy(pnt+4*(a-1), prev+2, 2);
+      mju_copy(pnt+4*(a-1)+2, cur, 2);
+    }
+    mju_copy(prev, cur, 4);
+  }
+
+  return len;
+}
+
+
+// planar wrap over a chain of circles, see mju_wrapChain; the start is a circle of radius r0 with
+// center end[0..1] that the path leaves with orientation o0 at the point written to start, or a
+// point if r0 is 0; the polyline through the side sites starts at poly0, or at end[0..1] if NULL
+static mjtNum wrapChain(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir,
+                        const mjtNum end[4], int m, const mjtNum* center, const mjtNum* radius,
+                        const mjtNum* side, mjtNum r0, int o0, mjtNum start[2],
+                        const mjtNum poly0[2], mjtNum* scratch, int* iscratch) {
+  WrapChain c = {m, end, center, radius, scratch, scratch + 2*(m+2), iscratch, iscratch + m,
+                 r0, r0 > 0 ? o0 : 0, start};
+  mjtNum* dpscratch = c.pre + m*(m+2);
+  int* elem = iscratch + 2*m;
+  int* ori = elem + m+2;
+  int* left = ori + m+2;
+  int* right = left + m+2;
+  int* dpiscratch = right + m+2;
+
+  // polyline: endpoints, sidesites projected onto their circles (direction only)
+  mju_copy(c.poly, poly0 ? poly0 : end, 2);
+  mju_copy(c.poly+2*(m+1), end+2, 2);
+  for (int k=0; k < m; k++) {
+    mjtNum dif[2] = {side[2*k]-center[2*k], side[2*k+1]-center[2*k+1]};
+    mju_normalize(dif, 2);
+    c.poly[2*k+2] = center[2*k] + radius[k]*dif[0];
+    c.poly[2*k+3] = center[2*k+1] + radius[k]*dif[1];
+  }
+
+  // prefix windings, local turn signs
+  for (int k=0; k < m; k++) {
+    mjtNum* pre = c.pre + k*(m+2);
+    pre[0] = 0;
+    for (int q=0; q < m+1; q++) {
+      pre[q+1] = pre[q] + sweep(center+2*k, c.poly+2*q, c.poly+2*q+2);
+    }
+    c.orient[k] = pre[k+2] - pre[k] > 0 ? 1 : -1;
+  }
+
+  // touchable circles: positive radius, no endpoint inside, not contained in another circle
+  for (int k=0; k < m; k++) {
+    const mjtNum* ck = center+2*k;
+    mjtNum rk = radius[k];
+    c.keep[k] = rk >= mjMINVAL &&
+                dist2d(end, ck) >= rk &&
+                dist2d(end+2, ck) >= rk;
+    for (int j=0; j < m && c.keep[k]; j++) {
+      if (j != k && dist2d(ck, center+2*j) + rk <= radius[j] && (rk < radius[j] || j < k)) {
+        c.keep[k] = 0;
+      }
+    }
+  }
+
+  // funnel with local orientations, verified
+  int consistent;
+  int npath = chain_funnel(elem, left, right, &c);
+  for (int q=0; q < npath; q++) {
+    ori[q] = chain_orient(&c, elem[q]);
+  }
+  mjtNum len = chain_path(pnt, angle, active, dir, &consistent, &c, elem, ori, npath);
+  if (consistent) {
+    return len;
+  }
+
+  // fallback: shortest valid path, checked against all circles or only those it passes
+  for (int all=1; all >= 0; all--) {
+    npath = chain_dp(elem, ori, &c, all, dpscratch, dpiscratch);
+    if (npath) {
+      return chain_path(pnt, angle, active, dir, &consistent, &c, elem, ori, npath);
+    }
+  }
+
+  // no valid path (out-of-order geodesic or overlapping circles): touch all circles
+  npath = 0;
+  elem[npath++] = 0;
+  for (int k=1; k <= m; k++) {
+    if (c.keep[k-1]) {
+      elem[npath++] = k;
+    }
+  }
+  elem[npath++] = m+1;
+  for (int q=0; q < npath; q++) {
+    ori[q] = chain_orient(&c, elem[q]);
+  }
+  return chain_path(pnt, angle, active, dir, &consistent, &c, elem, ori, npath);
+}
+
+
+// planar wrap over a chain of circles, see header
+mjtNum mju_wrapChain(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir,
+                     const mjtNum end[4], int m, const mjtNum* center, const mjtNum* radius,
+                     const mjtNum* side, mjtNum* scratch, int* iscratch) {
+  return wrapChain(pnt, angle, active, dir, end, m, center, radius, side, 0, 0, NULL, NULL,
+                   scratch, iscratch);
+}
+
+
+// planar wrap over a chain of circles that starts on a circle, see header
+mjtNum mju_wrapChainCircle(mjtNum* pnt, mjtNum* angle, int* active, mjtNum* dir, mjtNum start[2],
+                           const mjtNum end[4], const mjtNum center0[2], mjtNum r0, int o0, int m,
+                           const mjtNum* center, const mjtNum* radius, const mjtNum* side,
+                           mjtNum* scratch, int* iscratch) {
+  return wrapChain(pnt, angle, active, dir, end, m, center, radius, side, r0, o0, start, center0,
+                   scratch, iscratch);
+}
+
+
 //------------------------------ misc geometry -----------------------------------------------------
 
 // all 3 semi-axes of a geom
@@ -449,8 +937,8 @@ void mju_geomSemiAxes(mjtNum semiaxes[3], const mjtNum size[3], mjtGeom type) {
 
 
 // return 1 if point is inside a primitive geom, 0 otherwise
-int mju_insideGeom(const mjtNum pos[3], const mjtNum mat[9], const mjtNum size[3], mjtGeom type,
-                   const mjtNum point[3]) {
+int mju_insidePrimitive(const mjtNum pos[3], const mjtNum mat[9], const mjtNum size[3], mjtGeom type,
+                        const mjtNum point[3]) {
   // vector from geom to point
   mjtNum vec[3];
   mju_sub3(vec, point, pos);
@@ -621,25 +1109,19 @@ void mju_evalBasisArray(mjtNum* basis, const mjtNum x[3], int order) {
 //   coord: [0,1]^3 parametric coordinates
 //   cellnum: cell counts (cx, cy, cz)
 //   order: interpolation order (1=trilinear, 2=triquadratic)
-//   local: output local parametric coordinates within cell [0,1]^3
+//   cell: flat cell index (ci*cy*cz + cj*cz + ck), or -1 to compute from coord
+//   local: output local parametric coordinates within cell (extrapolated within [-0.02, 1.02]^3 if
+//          cell differs from the natural cell of coord)
 //   nodeindices: output array of global node indices for the cell (size (order+1)^3, may be NULL)
 //   returns: number of nodes per cell (order+1)^3
-int mju_cellLookup(const mjtNum coord[3], const int cellnum[3], int order, mjtNum local[3],
-                   int* nodeindices) {
-  int cx = cellnum[0], cy = cellnum[1], cz = cellnum[2];
+int mju_cellLookup(const mjtNum coord[3], const int cellnum[3], int order, int cell,
+                   mjtNum local[3], int* nodeindices) {
+  int cy = cellnum[1], cz = cellnum[2];
 
-  // find containing cell
-  int ci = (int)mju_floor(coord[0] * cx);
-  int cj = (int)mju_floor(coord[1] * cy);
-  int ck = (int)mju_floor(coord[2] * cz);
-  ci = mjMIN(ci, cx - 1); ci = mjMAX(ci, 0);
-  cj = mjMIN(cj, cy - 1); cj = mjMAX(cj, 0);
-  ck = mjMIN(ck, cz - 1); ck = mjMAX(ck, 0);
-
-  // local parametric coordinates within cell
-  local[0] = mju_clip(coord[0] * cx - ci, 0, 1);
-  local[1] = mju_clip(coord[1] * cy - cj, 0, 1);
-  local[2] = mju_clip(coord[2] * cz - ck, 0, 1);
+  // find containing cell and local coordinates
+  int ijk[3];
+  mju_flexCellLocal(ijk, local, coord, cellnum, cell);
+  int ci = ijk[0], cj = ijk[1], ck = ijk[2];
 
   // build node indices for this cell
   if (nodeindices) {
@@ -668,35 +1150,59 @@ int mju_cellLookup(const mjtNum coord[3], const int cellnum[3], int order, mjtNu
 }
 
 
-// interpolate a function at x with given interpolation coefficients and order n
-void mju_interpolate3D(mjtNum res[3], const mjtNum x[3], const mjtNum* coeff, int order,
-                       const int* nodeindices) {
-  int npoint = (order + 1) * (order + 1) * (order + 1);
+// active cell of a point at [0,1]^3 parametric coordinates coord: its (clamped) natural cell if
+// that cell is not empty, otherwise the nearest non-empty cell (distance to the cell box in cell
+// units, first minimum in cell order); cellempty can be NULL (no empty cells)
+int mju_flexActiveCell(const mjtNum coord[3], const int cellnum[3], const mjtBool* cellempty) {
+  int cx = cellnum[0], cy = cellnum[1], cz = cellnum[2];
+  int ci = mjMAX(0, mjMIN(cx - 1, (int)mju_floor(coord[0] * cx)));
+  int cj = mjMAX(0, mjMIN(cy - 1, (int)mju_floor(coord[1] * cy)));
+  int ck = mjMAX(0, mjMIN(cz - 1, (int)mju_floor(coord[2] * cz)));
+  int cell = ci*cy*cz + cj*cz + ck;
+  if (!cellempty || !cellempty[cell]) {
+    return cell;
+  }
 
-  if (npoint > 27) {
-    for (int j=0; j < npoint; j++) {
-      int idx = nodeindices ? nodeindices[j] : j;
-      mju_addToScl3(res, coeff+3*idx, mju_evalBasis(x, j, order));
+  // nearest non-empty cell
+  mjtNum u[3] = {coord[0] * cx, coord[1] * cy, coord[2] * cz};
+  mjtNum best = mjMAXVAL;
+  for (int i=0; i < cx; i++) {
+    mjtNum dx = u[0] - mju_clip(u[0], i, i + 1);
+    for (int j=0; j < cy; j++) {
+      mjtNum dy = u[1] - mju_clip(u[1], j, j + 1);
+      for (int k=0; k < cz; k++) {
+        int c = i*cy*cz + j*cz + k;
+        if (cellempty[c]) {
+          continue;
+        }
+        mjtNum dz = u[2] - mju_clip(u[2], k, k + 1);
+        mjtNum dist2 = dx*dx + dy*dy + dz*dz;
+        if (dist2 < best) {
+          best = dist2;
+          cell = c;
+        }
+      }
     }
-    return;
   }
-
-  mjtNum basis[27];
-  mju_evalBasisArray(basis, x, order);
-
-  for (int j=0; j < npoint; j++) {
-    int idx = nodeindices ? nodeindices[j] : j;
-    mju_addToScl3(res, coeff+3*idx, basis[j]);
-  }
+  return cell;
 }
 
 
 static void flexInterpRotation(int order, const mjtNum* xpos_c,
-                               const mjtNum local[3], mjtNum* quat) {
+                               const mjtNum dref[3], const mjtNum local[3],
+                               mjtNum* quat) {
   mjtNum mat[9] = {0};
 
   if (order > 0) {
     mju_defGradient(mat, local, xpos_c, order);
+    for (int col = 0; col < 3; col++) {
+      if (dref[col] > mjMINVAL) {
+        mjtNum inv = 1 / dref[col];
+        mat[0*3 + col] *= inv;
+        mat[1*3 + col] *= inv;
+        mat[2*3 + col] *= inv;
+      }
+    }
   } else {
     // order 0: fallback to identity matrix
     mat[0] = 1;
@@ -705,10 +1211,7 @@ static void flexInterpRotation(int order, const mjtNum* xpos_c,
   }
 
   // find rotation
-  quat[0] = 1;
-  quat[1] = 0;
-  quat[2] = 0;
-  quat[3] = 0;
+  mju_unit4(quat);
   mju_mat2Rot(quat, mat);
   mju_negQuat(quat, quat);
 }
@@ -743,7 +1246,13 @@ void mju_flexGatherCellState(int order, int cy, int cz, int ci, int cj, int ck,
 
   if (quat && xpos_c) {
     mjtNum p[3] = {.5, .5, .5};
-    flexInterpRotation(order, xpos_c, p, quat);
+    mjtNum dref[3] = {1, 1, 1};
+    if (xpos0_g && order > 0) {
+      int gidx0 = (ci*order)*ny_g*nz_g + (cj*order)*nz_g + (ck*order);
+      int gidx1 = ((ci+1)*order)*ny_g*nz_g + ((cj+1)*order)*nz_g + ((ck+1)*order);
+      mju_sub3(dref, xpos0_g + 3*gidx1, xpos0_g + 3*gidx0);
+    }
+    flexInterpRotation(order, xpos_c, dref, p, quat);
   }
 }
 
@@ -788,10 +1297,7 @@ void mju_flexInterpRotation2D(int order, const mjtNum* xpos_f, int npe,
   }
 
   // extract rotation via polar decomposition
-  quat[0] = 1;
-  quat[1] = 0;
-  quat[2] = 0;
-  quat[3] = 0;
+  mju_unit4(quat);
   mju_mat2Rot(quat, mat);
   mju_negQuat(quat, quat);
 }
@@ -851,6 +1357,7 @@ void mju_flexGatherFaceState(int order, int cx, int cy, int cz,
 
   // gather nodes
   int local = 0;
+  int gidx0 = 0, gidx1 = 0;
   for (int l0 = 0; l0 <= order; l0++) {
     for (int l1 = 0; l1 <= order; l1++) {
       int g[3];
@@ -858,6 +1365,8 @@ void mju_flexGatherFaceState(int order, int cx, int cy, int cz,
       g[na0] = q0 * order + l0;
       g[na1] = q1 * order + l1;
       int gidx = g[0] * ny_g * nz_g + g[1] * nz_g + g[2];
+      if (local == 0) gidx0 = gidx;
+      gidx1 = gidx;
 
       if (xpos_f && xpos_g) mju_copy3(xpos_f + 3*local, xpos_g + 3*gidx);
       if (vel_f && vel_g) mju_copy3(vel_f + 3*local, vel_g + 3*gidx);
@@ -869,8 +1378,44 @@ void mju_flexGatherFaceState(int order, int cx, int cy, int cz,
   }
 
   if (quat && xpos_f) {
-    mjtNum p[2] = {.5, .5};
-    mju_flexInterpRotation2D(order, xpos_f, npe, na0, na1, normal_axis, p, quat);
+    if (xpos0_g && order > 0) {
+      mjtNum d0 = xpos0_g[3*gidx1 + na0] - xpos0_g[3*gidx0 + na0];
+      mjtNum d1 = xpos0_g[3*gidx1 + na1] - xpos0_g[3*gidx0 + na1];
+      mjtNum t1[3] = {0, 0, 0};
+      mjtNum t2[3] = {0, 0, 0};
+      int idx = 0;
+      for (int l0 = 0; l0 <= order; l0++) {
+        for (int l1 = 0; l1 <= order; l1++) {
+          mjtNum grad0 = dphi(0.5, l0, order) * phi(0.5, l1, order);
+          mjtNum grad1 = phi(0.5, l0, order) * dphi(0.5, l1, order);
+          for (int d = 0; d < 3; d++) {
+            t1[d] += xpos_f[3*idx + d] * grad0;
+            t2[d] += xpos_f[3*idx + d] * grad1;
+          }
+          idx++;
+        }
+      }
+      if (d0 > mjMINVAL) mju_scl3(t1, t1, 1 / d0);
+      if (d1 > mjMINVAL) mju_scl3(t2, t2, 1 / d1);
+      mjtNum normal[3];
+      mju_cross(normal, t1, t2);
+      mjtNum mat[9] = {0};
+      mjtNum* vecs[3];
+      vecs[na0] = t1;
+      vecs[na1] = t2;
+      vecs[normal_axis] = normal;
+      for (int col = 0; col < 3; col++) {
+        mat[0*3 + col] = vecs[col][0];
+        mat[1*3 + col] = vecs[col][1];
+        mat[2*3 + col] = vecs[col][2];
+      }
+      mju_unit4(quat);
+      mju_mat2Rot(quat, mat);
+      mju_negQuat(quat, quat);
+    } else {
+      mjtNum p[2] = {.5, .5};
+      mju_flexInterpRotation2D(order, xpos_f, npe, na0, na1, normal_axis, p, quat);
+    }
   }
 }
 
@@ -895,151 +1440,6 @@ void mju_flexFaceNormal2D(mjtNum normal[3], mjtNum t1[3], mjtNum t2[3],
     }
   }
   mju_cross(normal, t1, t2);
-}
-
-
-// helper: get nodexpos value for node (i,j,k) in an nx*ny*nz grid
-static inline const mjtNum* nodeAt(const mjtNum* nodexpos, int ny, int nz, int i, int j, int k) {
-  return nodexpos + 3*(i*ny*nz + j*nz + k);
-}
-
-// reconstruct interior node positions from boundary nodes via Transfinite Interpolation
-void mju_shellTrackInterior(mjtNum* nodexpos, int nx, int ny, int nz) {
-  // need at least 3 nodes in each direction to have interior nodes
-  if (nx < 3 || ny < 3 || nz < 3) {
-    return;
-  }
-
-  for (int i = 1; i < nx-1; i++) {
-    for (int j = 1; j < ny-1; j++) {
-      for (int k = 1; k < nz-1; k++) {
-        // parametric coordinates in [0, 1]
-        mjtNum s = (mjtNum)i / (nx-1);
-        mjtNum t = (mjtNum)j / (ny-1);
-        mjtNum u = (mjtNum)k / (nz-1);
-
-        mjtNum result[3] = {0, 0, 0};
-
-        // --- face contributions (bilinear interpolation on each face pair) ---
-        // x-faces: i=0 and i=nx-1
-        for (int d = 0; d < 3; d++) {
-          result[d] += (1-s) * nodeAt(nodexpos, ny, nz, 0, j, k)[d]
-                     +    s  * nodeAt(nodexpos, ny, nz, nx-1, j, k)[d];
-        }
-        // y-faces: j=0 and j=ny-1
-        for (int d = 0; d < 3; d++) {
-          result[d] += (1-t) * nodeAt(nodexpos, ny, nz, i, 0, k)[d]
-                     +    t  * nodeAt(nodexpos, ny, nz, i, ny-1, k)[d];
-        }
-        // z-faces: k=0 and k=nz-1
-        for (int d = 0; d < 3; d++) {
-          result[d] += (1-u) * nodeAt(nodexpos, ny, nz, i, j, 0)[d]
-                     +    u  * nodeAt(nodexpos, ny, nz, i, j, nz-1)[d];
-        }
-
-        // --- edge corrections (subtract 12 edges, each linearly interpolated) ---
-        // edges along x (4 edges: (j,k) at corners of y-z face)
-        for (int d = 0; d < 3; d++) {
-          result[d] -= (1-t)*(1-u) * nodeAt(nodexpos, ny, nz, i, 0, 0)[d];
-          result[d] -= (1-t)*   u  * nodeAt(nodexpos, ny, nz, i, 0, nz-1)[d];
-          result[d] -=    t *(1-u) * nodeAt(nodexpos, ny, nz, i, ny-1, 0)[d];
-          result[d] -=    t *   u  * nodeAt(nodexpos, ny, nz, i, ny-1, nz-1)[d];
-        }
-        // edges along y (4 edges: (i,k) at corners of x-z face)
-        for (int d = 0; d < 3; d++) {
-          result[d] -= (1-s)*(1-u) * nodeAt(nodexpos, ny, nz, 0, j, 0)[d];
-          result[d] -= (1-s)*   u  * nodeAt(nodexpos, ny, nz, 0, j, nz-1)[d];
-          result[d] -=    s *(1-u) * nodeAt(nodexpos, ny, nz, nx-1, j, 0)[d];
-          result[d] -=    s *   u  * nodeAt(nodexpos, ny, nz, nx-1, j, nz-1)[d];
-        }
-        // edges along z (4 edges: (i,j) at corners of x-y face)
-        for (int d = 0; d < 3; d++) {
-          result[d] -= (1-s)*(1-t) * nodeAt(nodexpos, ny, nz, 0, 0, k)[d];
-          result[d] -= (1-s)*   t  * nodeAt(nodexpos, ny, nz, 0, ny-1, k)[d];
-          result[d] -=    s *(1-t) * nodeAt(nodexpos, ny, nz, nx-1, 0, k)[d];
-          result[d] -=    s *   t  * nodeAt(nodexpos, ny, nz, nx-1, ny-1, k)[d];
-        }
-
-        // --- corner corrections (add 8 corners back) ---
-        for (int d = 0; d < 3; d++) {
-          result[d] += (1-s)*(1-t)*(1-u) * nodeAt(nodexpos, ny, nz, 0, 0, 0)[d];
-          result[d] += (1-s)*(1-t)*   u  * nodeAt(nodexpos, ny, nz, 0, 0, nz-1)[d];
-          result[d] += (1-s)*   t *(1-u) * nodeAt(nodexpos, ny, nz, 0, ny-1, 0)[d];
-          result[d] += (1-s)*   t *   u  * nodeAt(nodexpos, ny, nz, 0, ny-1, nz-1)[d];
-          result[d] +=    s *(1-t)*(1-u) * nodeAt(nodexpos, ny, nz, nx-1, 0, 0)[d];
-          result[d] +=    s *(1-t)*   u  * nodeAt(nodexpos, ny, nz, nx-1, 0, nz-1)[d];
-          result[d] +=    s *   t *(1-u) * nodeAt(nodexpos, ny, nz, nx-1, ny-1, 0)[d];
-          result[d] +=    s *   t *   u  * nodeAt(nodexpos, ny, nz, nx-1, ny-1, nz-1)[d];
-        }
-
-        // write result to interior node
-        mju_copy3(nodexpos + 3*(i*ny*nz + j*nz + k), result);
-      }
-    }
-  }
-}
-
-
-// helper to accumulate weights in a sparse list
-static void addWeight(int* nb, int* body, mjtNum* bweight, int b, mjtNum w) {
-  for (int i = 0; i < *nb; i++) {
-    if (body[i] == b) {
-      if (bweight) {
-        bweight[i] += w;
-      }
-      return;
-    }
-  }
-  body[*nb] = b;
-  if (bweight) {
-    bweight[*nb] = w;
-  }
-  (*nb)++;
-}
-
-// compute TFI weights for an interior node (i,j,k) and distribute to boundary nodes
-void mju_shellTFIWeights(int nx, int ny, int nz, int i, int j, int k,
-                         mjtNum w, int* nb, int* body, mjtNum* bweight,
-                         const int* nodebodyid, int nstart) {
-  mjtNum s = (mjtNum)i / (nx-1);
-  mjtNum t = (mjtNum)j / (ny-1);
-  mjtNum u = (mjtNum)k / (nz-1);
-
-  // face contributions
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + j*nz + k], w * (1-s));
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + j*nz + k], w * s);
-
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + 0*nz + k], w * (1-t));
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + (ny-1)*nz + k], w * t);
-
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + j*nz + 0], w * (1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + j*nz + (nz-1)], w * u);
-
-  // edge corrections
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + 0*nz + 0], -w * (1-t)*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + 0*nz + (nz-1)], -w * (1-t)*u);
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + (ny-1)*nz + 0], -w * t*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + i*ny*nz + (ny-1)*nz + (nz-1)], -w * t*u);
-
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + j*nz + 0], -w * (1-s)*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + j*nz + (nz-1)], -w * (1-s)*u);
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + j*nz + 0], -w * s*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + j*nz + (nz-1)], -w * s*u);
-
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + 0*nz + k], -w * (1-s)*(1-t));
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + (ny-1)*nz + k], -w * (1-s)*t);
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + 0*nz + k], -w * s*(1-t));
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + (ny-1)*nz + k], -w * s*t);
-
-  // corner corrections
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + 0*nz + 0], w * (1-s)*(1-t)*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + 0*nz + (nz-1)], w * (1-s)*(1-t)*u);
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + (ny-1)*nz + 0], w * (1-s)*t*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + 0*ny*nz + (ny-1)*nz + (nz-1)], w * (1-s)*t*u);
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + 0*nz + 0], w * s*(1-t)*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + 0*nz + (nz-1)], w * s*(1-t)*u);
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + (ny-1)*nz + 0], w * s*t*(1-u));
-  addWeight(nb, body, bweight, nodebodyid[nstart + (nx-1)*ny*nz + (ny-1)*nz + (nz-1)], w * s*t*u);
 }
 
 
@@ -1402,23 +1802,38 @@ static int historyFindIndex(const mjtNum* times, int n, int cursor, mjtNum t) {
 // buffer layout: [user(1), cursor(1), times(n), values(n*dim)]
 void mju_historyInit(mjtNum* buf, int n, int dim, const mjtNum* times, const mjtNum* values,
                      mjtNum user) {
+  mjtNum* buf_times = buf + 2;
+  mjtNum* buf_values = buf + 2 + n;
+  int cursor = (times == buf_times) ? (int)buf[1] : n - 1;
+  if (cursor < 0 || cursor >= n) {
+    cursor = n - 1;
+  }
+
   // check strict monotonicity of times
-  for (int i = 0; i < n-1; i++) {
-    if (times[i+1] - times[i] < mjMINVAL) {
+  for (int i=0; i < n-1; i++) {
+    int idx0 = (times == buf_times) ? historyPhysicalIndex(cursor, n, i) : i;
+    int idx1 = (times == buf_times) ? historyPhysicalIndex(cursor, n, i+1) : i+1;
+    if (times[idx1] - times[idx0] < mjMINVAL) {
       mjERROR("times must be strictly increasing, got times[%d]=%g >= times[%d]=%g",
-              i, times[i], i+1, times[i+1]);
+              i, times[idx0], i+1, times[idx1]);
     }
   }
 
   // buf layout: [user(1), cursor(1), times(n), values(n*dim)]
-  buf[0] = user;           // user value
-  buf[1] = (mjtNum)(n-1);  // cursor points to newest (logical index n-1 = physical index n-1)
+  buf[0] = user;            // user value
+  buf[1] = (mjtNum)cursor;  // cursor points to newest (logical index n-1)
 
-  mjtNum* buf_times = buf + 2;
-  mjtNum* buf_values = buf + 2 + n;
-
-  if (times != buf_times) mju_copy(buf_times, times, n);
-  if (values) mju_copy(buf_values, values, n*dim);
+  if (times != buf_times) {
+    mju_copy(buf_times, times, n);
+    if (values) {
+      mju_copy(buf_values, values, n*dim);
+    }
+  } else if (values) {
+    for (int i=0; i < n; i++) {
+      int phys = historyPhysicalIndex(cursor, n, i);
+      mju_copy(buf_values + phys*dim, values + i*dim, dim);
+    }
+  }
 }
 
 
@@ -1567,6 +1982,12 @@ const mjtNum* mju_historyRead(const mjtNum* buf, int n, int dim, mjtNum* res, mj
 // the pyramid frame is: V0_i = N + mu_i*T_i
 //                       V1_i = N - mu_i*T_i
 void mju_encodePyramid(mjtNum* pyramid, const mjtNum* force, const mjtNum* mu, int dim) {
+  // special handling of frictionless contacts
+  if (dim == 1) {
+    pyramid[0] = force[0];
+    return;
+  }
+
   mjtNum a = force[0]/(dim-1), b;
 
   // arbitrary redundancy resolution:
@@ -1603,20 +2024,28 @@ void mju_decodePyramid(mjtNum* force, const mjtNum* pyramid, const mjtNum* mu, i
 
 // integrate spring-damper analytically, return pos(t)
 mjtNum mju_springDamper(mjtNum pos0, mjtNum vel0, mjtNum k, mjtNum b, mjtNum t) {
-  mjtNum det, c1, c2, r1, r2, w;
+  mjtNum det, det_tol, c1, c2, r1, r2, w;
 
   // determinant of characteristic equation
   det = b*b - 4*k;
 
+  // scale tolerance with determinant terms to make regime selection invariant to time units
+  det_tol = mjMINVAL * mju_max(b*b, 4*mju_abs(k));
+
   // overdamping
   //  pos(t) = c1*exp(r1*t) + c2*exp(r2*t);  r12 = (-b +- sqrt(det))/2
-  if (det > mjMINVAL) {
+  if (det > det_tol) {
     // compute w = sqrt(det)/2
     w = mju_sqrt(det)/2;
 
-    // compute r1,r2
-    r1 = -b/2 + w;
-    r2 = -b/2 - w;
+    // avoid cancellation: compute the root of larger magnitude, then use r1*r2 = k
+    if (b >= 0) {
+      r2 = -b/2 - w;
+      r1 = k/r2;
+    } else {
+      r1 = -b/2 + w;
+      r2 = k/r1;
+    }
 
     // compute coefficients
     c1 = (pos0*r2-vel0) / (r2-r1);
@@ -1628,7 +2057,7 @@ mjtNum mju_springDamper(mjtNum pos0, mjtNum vel0, mjtNum k, mjtNum b, mjtNum t) 
 
   // critical damping
   //  pos(t) = exp(-b*t/2) * (c1 + c2*t)
-  else if (det <= mjMINVAL && det >= -mjMINVAL) {
+  else if (det <= det_tol && det >= -det_tol) {
     // compute coefficients
     c1 = pos0;
     c2 = vel0 + b*c1/2;
@@ -1738,38 +2167,22 @@ mjtNum mju_max(mjtNum a, mjtNum b) {
 
 // clip x to the range [min, max]
 mjtNum mju_clip(mjtNum x, mjtNum min, mjtNum max) {
-  if (x < min) {
-    return min;
-  } else if (x > max) {
-    return max;
-  } else {
-    return x;
-  }
+  return x < min ? min : (x > max ? max : x);
 }
 
 
 // sign function
 mjtNum mju_sign(mjtNum x) {
-  if (x < 0) {
-    return -1;
-  } else if (x > 0) {
-    return 1;
-  } else {
-    return 0;
-  }
+  return (x > 0.0) - (x < 0.0);
 }
 
 
 // round to nearest integer
 int mju_round(mjtNum x) {
-  mjtNum lower = floor(x);
-  mjtNum upper = ceil(x);
-
-  if (x-lower < upper-x) {
-    return (int)lower;
-  } else {
-    return (int)upper;
-  }
+  double d = (double)x;
+  if (d > INT_MAX) return INT_MAX;
+  if (d < INT_MIN) return INT_MIN;
+  return (int)round(d);
 }
 
 
@@ -1962,6 +2375,10 @@ int mju_str2Type(const char* str) {
     return mjOBJ_PLUGIN;
   }
 
+  else if (!strcmp(str, "frame")) {
+    return mjOBJ_FRAME;
+  }
+
   else {
     return mjOBJ_UNKNOWN;
   }
@@ -1994,7 +2411,10 @@ const char* mju_warningText(int warning, size_t info) {
 
   switch ((mjtWarning) warning) {
   case mjWARN_INERTIA:
-    mjSNPRINTF(str, "Inertia matrix is too close to singular at DOF %zu. Check model.", info);
+    mjSNPRINTF(str,
+               "Inertia matrix is too close to singular, or the effective-metric solve failed to "
+               "converge, at DOF %zu. Check model.",
+               info);
     break;
 
   case mjWARN_CONTACTFULL:

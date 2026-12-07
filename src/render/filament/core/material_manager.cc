@@ -33,46 +33,11 @@
 
 namespace mujoco {
 
-template <class T>
-static void Combine(uint64_t& seed, const T* v) {
-  seed ^= std::hash<T>()(*v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-}
-
 static void Combine(uint64_t& seed, const mjrfTexture* texture) {
   if (texture) {
     const uint64_t id = Texture::downcast(texture)->Id();
     Combine(seed, &id);
   }
-}
-
-template <typename T>
-static uint64_t hash(const T& obj) {
-  static_assert(std::is_trivially_copyable_v<T>,
-                "Only trivially copyable types are hashable.");
-  int num_bytes = sizeof(T);
-  const std::byte* ptr = reinterpret_cast<const std::byte*>(&obj);
-  uint64_t seed = 0;
-  while (num_bytes >= sizeof(uint64_t)) {
-    Combine(seed, reinterpret_cast<const uint64_t*>(ptr));
-    ptr += sizeof(uint64_t);
-    num_bytes -= sizeof(uint64_t);
-  }
-  while (num_bytes >= sizeof(uint32_t)) {
-    Combine(seed, reinterpret_cast<const uint32_t*>(ptr));
-    ptr += sizeof(uint32_t);
-    num_bytes -= sizeof(uint32_t);
-  }
-  while (num_bytes >= sizeof(uint16_t)) {
-    Combine(seed, reinterpret_cast<const uint16_t*>(ptr));
-    ptr += sizeof(uint16_t);
-    num_bytes -= sizeof(uint16_t);
-  }
-  while (num_bytes >= sizeof(uint8_t)) {
-    Combine(seed, reinterpret_cast<const uint8_t*>(ptr));
-    ptr += sizeof(uint8_t);
-    num_bytes -= sizeof(uint8_t);
-  }
-  return seed;
 }
 
 MaterialManager::MaterialManager(ObjectManager* object_mgr)
@@ -106,7 +71,7 @@ static MaterialManager::MaterialKey BuildMaterialKey(
   // Normally, hashing the struct by memory would be a problem because of
   // padding and other uninitialized data. However, we do a memset(0) on the
   // entire structure in mjr_defaultMaterial so this should be safe.
-  uint64_t key = hash(material);
+  uint64_t key = StructHash(material);
   Combine(key, &geom_type);
   Combine(key, &material_type);
   Combine(key, material.color_texture);
@@ -123,39 +88,53 @@ static MaterialManager::MaterialKey BuildMaterialKey(
 
 MaterialManager::MaterialType MaterialManager::GetMaterialType(
     const mjrfMaterial& material, const Mesh* mesh) {
-  if (material.decor_ux) {
+  if (material.haze_ratio >= 0) {
+    return ObjectManager::kHaze;
+  } else if (material.decor) {
     if (material.color_texture) {
       return ObjectManager::kUnlitUi;
+    } else if (material.color[3] < 1.0f) {
+      return ObjectManager::kDecorFade;
     } else {
       return ObjectManager::kDecor;
     }
   } else if (material.orm_texture) {
-    if (material.opacity_texture) {
+    if (material.opacity_texture || material.color[3] < 1.0f) {
       return ObjectManager::kPbrPackedTransparent;
+    } else if (material.reflectance > 0) {
+      return ObjectManager::kPbrPackedReflect;
     } else {
       return ObjectManager::kPbrPacked;
     }
   } else if (material.metallic_texture) {
-    if (material.opacity_texture) {
-      return ObjectManager::kPbrPackedTransparent;
+    if (material.opacity_texture || material.color[3] < 1.0f) {
+      return ObjectManager::kPbrTransparent;
+    } else if (material.reflectance > 0) {
+      return ObjectManager::kPbrReflect;
     } else {
       return ObjectManager::kPbr;
     }
   } else if (material.roughness_texture) {
-    if (material.color[3] < 1.0f) {
+    if (material.opacity_texture || material.color[3] < 1.0f) {
       return ObjectManager::kPbrTransparent;
+    } else if (material.reflectance > 0) {
+      return ObjectManager::kPbrReflect;
     } else {
       return ObjectManager::kPbr;
     }
   } else if (material.metallic >= 0) {
-    if (material.color[3] < 1.0f) {
+    if (material.opacity_texture || material.color[3] < 1.0f) {
       return ObjectManager::kPbrTransparent;
+    } else if (material.reflectance > 0) {
+      return ObjectManager::kPbrReflect;
     } else {
       return ObjectManager::kPbr;
     }
   } else if (material.roughness >= 0) {
-    if (material.color[3] < 1.0f) {
+    if (material.opacity_texture || material.color[3] < 1.0f) {
       return ObjectManager::kPbrTransparent;
+    } else if (material.reflectance > 0) {
+      return ObjectManager::kPbrReflect;
     } else {
       return ObjectManager::kPbr;
     }
@@ -194,10 +173,10 @@ MaterialManager::MaterialType MaterialManager::GetMaterialType(
       return ObjectManager::kPhong2dUv;
     }
   } else {
+    // Reached only by a mesh without texture coordinates. Meshes are not planar
+    // reflectors, so reflectance has no reflect variant here.
     if (material.color[3] < 1.0f) {
       return ObjectManager::kPhong2dFade;
-    } else if (material.reflectance > 0) {
-      return ObjectManager::kPhong2dReflect;
     } else {
       return ObjectManager::kPhong2d;
     }
@@ -236,12 +215,21 @@ MaterialManager::MaterialKey MaterialManager::PrepareMaterialInstance(
   return key;
 }
 
-filament::MaterialInstance* MaterialManager::GetInstance(MaterialKey key) {
+const filament::MaterialInstance* MaterialManager::GetInstance(MaterialKey key) {
+  if (key == 0) {
+    return const_cast<filament::Material*>(GetEngine()->getDefaultMaterial())
+        ->getDefaultInstance();
+  }
+
   auto it = instances_.find(key);
   if (it == instances_.end()) {
     return nullptr;
   }
   return it->second;
+}
+
+void MaterialManager::SetBaseColorType(filament::RgbaType base_color_type) {
+  base_color_type_ = base_color_type;
 }
 
 void MaterialManager::UpdateMaterialInstance(
@@ -253,8 +241,15 @@ void MaterialManager::UpdateMaterialInstance(
 
   const filament::Material* fmaterial = instance->getMaterial();
   if (fmaterial->hasParameter("BaseColorFactor")) {
-    instance->setParameter("BaseColorFactor", filament::RgbaType::sRGB,
+    instance->setParameter("BaseColorFactor", base_color_type_,
                            ReadFloat4(material.color));
+  }
+  if (fmaterial->hasParameter("HazeColor")) {
+    instance->setParameter("HazeColor", filament::RgbaType::LINEAR,
+                           ReadFloat4(material.color));
+  }
+  if (fmaterial->hasParameter("HazeRatio")) {
+    instance->setParameter("HazeRatio", material.haze_ratio);
   }
   if (fmaterial->hasParameter("SegmentationColor")) {
     const uint8_t r = material.segmentation_id >> 0;
@@ -296,15 +291,34 @@ void MaterialManager::UpdateMaterialInstance(
   if (fmaterial->hasParameter("Reflectance")) {
     instance->setParameter("Reflectance", material.reflectance);
   }
+  if (fmaterial->hasParameter("ReflectionNormal")) {
+    instance->setParameter("ReflectionNormal",
+                           ReadFloat3(material.reflection_normal));
+  }
+  if (fmaterial->hasParameter("ReflectionViewProj")) {
+    instance->setParameter("ReflectionViewProj",
+                           ReadMat4(material.reflection_view_proj));
+  }
 
-  // All textures use the same default sampler.
+  // Use CLAMP_TO_EDGE for UI/ImGui textures so opposite borders do not bleed
+  // across UV 0/1 boundaries under bilinear magnification.
+  const auto wrap_mode = material.decor
+                             ? filament::TextureSampler::WrapMode::CLAMP_TO_EDGE
+                             : filament::TextureSampler::WrapMode::REPEAT;
+  // UI textures are drawn at their native size, and Dear ImGui rasterizes
+  // glyphs with horizontal oversampling (2 atlas texels per pixel), so a
+  // mipmapped minification filter would sample text from a half-resolution
+  // mip level. Sample them without mipmaps, like Dear ImGui's own backends.
+  const auto min_filter =
+      material.decor
+          ? filament::TextureSampler::MinFilter::LINEAR
+          : filament::TextureSampler::MinFilter::LINEAR_MIPMAP_LINEAR;
   filament::TextureSampler sampler;
-  sampler.setWrapModeR(filament::TextureSampler::WrapMode::REPEAT);
-  sampler.setWrapModeS(filament::TextureSampler::WrapMode::REPEAT);
-  sampler.setWrapModeT(filament::TextureSampler::WrapMode::REPEAT);
+  sampler.setWrapModeR(wrap_mode);
+  sampler.setWrapModeS(wrap_mode);
+  sampler.setWrapModeT(wrap_mode);
   sampler.setMagFilter(filament::TextureSampler::MagFilter::LINEAR);
-  sampler.setMinFilter(
-      filament::TextureSampler::MinFilter::LINEAR_MIPMAP_LINEAR);
+  sampler.setMinFilter(min_filter);
 
   auto TrySetTexture = [&](const char* name, const mjrfTexture* texture,
                            mjtTextureRole role) {

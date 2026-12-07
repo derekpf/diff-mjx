@@ -17,12 +17,18 @@ set(MUJOCO_ENGINE_SRCS
     engine_callback.c
     engine_callback.h
     engine_collision_box.c
+    engine_collision_continuous.c
+    engine_collision_continuous.h
     engine_collision_convex.c
     engine_collision_convex.h
     engine_collision_driver.c
     engine_collision_driver.h
+    engine_collision_flex.c
+    engine_collision_flex.h
     engine_collision_gjk.c
     engine_collision_gjk.h
+    engine_collision_nonconvex.c
+    engine_collision_nonconvex.h
     engine_collision_primitive.c
     engine_collision_primitive.h
     engine_collision_sdf.c
@@ -44,6 +50,8 @@ set(MUJOCO_ENGINE_SRCS
     engine_global_table.h
     engine_inverse.c
     engine_inverse.h
+    engine_ipc.c
+    engine_ipc.h
     engine_init.c
     engine_init.h
     engine_inline.h
@@ -54,6 +62,8 @@ set(MUJOCO_ENGINE_SRCS
     engine_macro.h
     engine_memory.c
     engine_memory.h
+    engine_metric.c
+    engine_metric.h
     engine_name.c
     engine_name.h
     engine_passive.c
@@ -68,6 +78,7 @@ set(MUJOCO_ENGINE_SRCS
     engine_sensor.h
     engine_setconst.c
     engine_setconst.h
+    engine_simd.h
     engine_sleep.c
     engine_sleep.h
     engine_solver.c
@@ -79,7 +90,6 @@ set(MUJOCO_ENGINE_SRCS
     engine_thread.h
     engine_util_blas.c
     engine_util_blas.h
-    engine_util_blas_avx.h
     engine_util_errmem.c
     engine_util_errmem.h
     engine_util_misc.c
@@ -88,7 +98,6 @@ set(MUJOCO_ENGINE_SRCS
     engine_util_solve.h
     engine_util_sparse.c
     engine_util_sparse.h
-    engine_util_sparse_avx.h
     engine_util_spatial.c
     engine_util_spatial.h
     engine_vis_init.c

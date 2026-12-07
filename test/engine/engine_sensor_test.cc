@@ -354,7 +354,7 @@ TEST_F(RelativeFrameSensorTest, FrameVelGeneral) {
   )";
   MjModelPtr model = LoadModelFromString(xml);
   MjDataPtr data = MakeData(model);
-  mjtNum dt = 1e-6;  // timestep used for finite differencing
+  mjtNum dt = MjTol(1e-6, 1e-3);  // timestep used for finite differencing
 
   // set (arbitrary) joint velocities and call forward dynamics
   data->qvel[0] = 1;
@@ -391,8 +391,8 @@ TEST_F(RelativeFrameSensorTest, FrameVelGeneral) {
   mju_quat2Vel(angvel_findiff, dquat, dt);
 
   // compare analytic and finite-differenced relative velocities
-  EXPECT_THAT(linvel, Pointwise(MjNear(10 * dt, 0.15), linvel_findiff));
-  EXPECT_THAT(angvel, Pointwise(MjNear(10 * dt, 0.2), angvel_findiff));
+  EXPECT_THAT(linvel, Pointwise(MjNear(10 * dt, 1.5e-2), linvel_findiff));
+  EXPECT_THAT(angvel, Pointwise(MjNear(10 * dt, 2e-3), angvel_findiff));
 }
 
 // ------------------------- general sensor tests  -----------------------------
@@ -471,6 +471,114 @@ TEST_F(SensorTest, PotentialEnergyFreeJointSpring) {
   data->qpos[2] = 3;
   mj_forward(model.get(), data.get());
   EXPECT_NEAR(data->sensordata[0], 0.5 * 2 * 14, MjTol(1e-12, 1e-5));
+}
+
+// potential energy includes edge springs of 2D and 3D flexes
+TEST_F(SensorTest, FlexEdgeSpringPotentialEnergy2D3D) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0">
+      <flag energy="enable"/>
+    </option>
+    <worldbody>
+      <body name="a0">
+        <geom size="0.05"/>
+      </body>
+      <body name="a1" pos="1 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom size="0.05"/>
+      </body>
+      <body name="a2" pos="0 1 0">
+        <geom size="0.05"/>
+      </body>
+      <body name="t0" pos="3 0 0">
+        <geom size="0.05"/>
+      </body>
+      <body name="t1" pos="4 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom size="0.05"/>
+      </body>
+      <body name="t2" pos="3 1 0">
+        <geom size="0.05"/>
+      </body>
+      <body name="t3" pos="3 0 1">
+        <geom size="0.05"/>
+      </body>
+    </worldbody>
+    <deformable>
+      <flex name="tri" dim="2" body="a0 a1 a2" element="0 1 2">
+        <edge damping="0.1"/>
+      </flex>
+      <flex name="tet" dim="3" body="t0 t1 t2 t3" element="0 1 2 3">
+        <edge damping="0.1"/>
+      </flex>
+    </deformable>
+    <sensor>
+      <e_potential/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  ASSERT_EQ(m->nflex, 2);
+  m->flex_edgestiffness[0] = 100;
+  m->flex_edgestiffness[1] = 50;
+  MjDataPtr d = MakeData(m);
+
+  d->qpos[0] = 0.2;
+  d->qpos[1] = -0.3;
+  mj_forward(m.get(), d.get());
+
+  // edge springs generate passive forces on both flexes
+  EXPECT_LT(d->qfrc_spring[0], -10.0);
+  EXPECT_GT(d->qfrc_spring[1], 10.0);
+
+  mjtNum expected = 0;
+  for (int f = 0; f < m->nflex; f++) {
+    int adr = m->flex_edgeadr[f];
+    for (int e = adr; e < adr + m->flex_edgenum[f]; e++) {
+      if (!m->flexedge_rigid[e]) {
+        mjtNum disp = m->flexedge_length0[e] - d->flexedge_length[e];
+        expected += 0.5 * m->flex_edgestiffness[f] * disp * disp;
+      }
+    }
+  }
+  EXPECT_GT(expected, 1.0);
+  EXPECT_NEAR(d->energy[0], expected, MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d->sensordata[0], expected, MjTol(1e-12, 1e-5));
+}
+
+// interpolated flexes are skipped in edge spring potential energy even if
+// flex_edgestiffness > 0 is set at runtime
+TEST_F(SensorTest, FlexEdgeSpringPotentialEnergyInterpolatedSkipped) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0">
+      <flag energy="enable"/>
+    </option>
+    <worldbody>
+      <flexcomp name="test" type="grid" count="2 2 2" spacing="1 1 1" dim="3" dof="trilinear">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+    <sensor>
+      <e_potential/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  ASSERT_EQ(m->nflex, 1);
+  ASSERT_NE(m->flex_interp[0], 0);
+  m->flex_edgestiffness[0] = 100;
+  MjDataPtr d = MakeData(m);
+
+  mj_forward(m.get(), d.get());
+
+  EXPECT_EQ(d->energy[0], 0);
+  EXPECT_EQ(d->sensordata[0], 0);
 }
 
 TEST_F(SensorTest, KineticEnergy) {
@@ -694,13 +802,16 @@ TEST_F(SensorTest, BadContact) {
 
   Case test_cases[] = {
       {"geom1='sphere1' geom2='sphere2' data='dist force normal'",
-       "must be in order: found, force, torque, dist, pos, normal, tangent"},
+       "must be in order: found, force, torque, dist, pos, normal, tangent, "
+       "linvel, angvel"},
       {"geom1='sphere1' geom2='sphere2' num='-3'",
        "'num' must be positive in sensor"},
       {"geom1='sphere1' geom2='sphere2' site='site'",
-       "at most one of (geom1, body1, subtree1, site) can be specified"},
+       "at most one of 'geom1', 'body1', 'subtree1', 'site' can be specified"},
       {"geom2='sphere1' body2='body'",
-       "at most one of (geom2, body2, subtree2) can be specified"},
+       "at most one of 'geom2', 'body2', 'subtree2' can be specified"},
+      {"geom1='sphere1' geom2='sphere2' reduce='netforce' data='linvel'",
+       "netforce reduction is incompatible with linvel or angvel"},
   };
 
   for (const auto& test : test_cases) {
@@ -956,6 +1067,161 @@ TEST_F(SensorTest, ContactNet) {
   mj_deleteModel(model);
 }
 
+TEST_F(SensorTest, ContactNetEmpty) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="b1" pos="0 0 1">
+        <freejoint/>
+        <geom type="sphere" size="0.1"/>
+      </body>
+      <body name="b2" pos="0 0 5">
+        <freejoint/>
+        <geom type="sphere" size="0.1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <contact body1="b1" body2="b2" reduce="netforce"
+               data="found force torque dist pos normal tangent"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+
+  mj_forward(model.get(), data.get());
+  ASSERT_EQ(data->ncon, 0);
+  EXPECT_THAT(GetSensor(model.get(), data.get(), 0),
+              ElementsAre(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+}
+
+TEST_F(SensorTest, ContactStage) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="floor" type="plane" size="1 1 1"/>
+      <body name="b" pos="0 0 0.08">
+        <freejoint/>
+        <geom name="sphere" type="sphere" size="0.1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <contact name="pos_found" data="found dist pos normal tangent" reduce="mindist"/>
+      <contact name="vel_lin" data="found linvel angvel"/>
+      <contact name="acc_force" data="found force"/>
+      <contact name="acc_torque" data="torque"/>
+      <contact name="acc_force_vel" data="force linvel"/>
+      <contact name="acc_maxforce" data="found dist" reduce="maxforce"/>
+      <contact name="acc_netforce" data="found dist" reduce="netforce"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mju_zero(data->sensordata, model->nsensordata);
+
+  EXPECT_EQ(model->sensor_needstage[0], mjSTAGE_POS);
+  EXPECT_EQ(model->sensor_needstage[1], mjSTAGE_VEL);
+  EXPECT_EQ(model->sensor_needstage[2], mjSTAGE_ACC);
+  EXPECT_EQ(model->sensor_needstage[3], mjSTAGE_ACC);
+  EXPECT_EQ(model->sensor_needstage[4], mjSTAGE_ACC);
+  EXPECT_EQ(model->sensor_needstage[5], mjSTAGE_ACC);
+  EXPECT_EQ(model->sensor_needstage[6], mjSTAGE_ACC);
+
+  data->qvel[0] = 1.0;
+  data->qvel[1] = 2.0;
+  data->qvel[2] = -0.5;
+  data->qvel[3] = 0.3;
+  data->qvel[4] = -0.4;
+  data->qvel[5] = 0.7;
+
+  // mj_fwdPosition + mj_sensorPos should populate only the POS-stage sensor
+  mj_fwdPosition(model.get(), data.get());
+  mj_sensorPos(model.get(), data.get());
+  EXPECT_THAT(
+      GetSensor(model.get(), data.get(), "pos_found"),
+      Pointwise(MjNear(1e-6, 1e-5),
+                vector<mjtNum>{1, -0.02, 0, 0, -0.01, 0, 0, 1, 0, 1, 0}));
+  EXPECT_THAT(GetSensor(model.get(), data.get(), "vel_lin"),
+              ElementsAre(0, 0, 0, 0, 0, 0, 0));
+  EXPECT_THAT(GetSensor(model.get(), data.get(), "acc_force"),
+              ElementsAre(0, 0, 0, 0));
+
+  // mj_fwdVelocity + mj_sensorVel should populate the VEL-stage sensor
+  mj_fwdVelocity(model.get(), data.get());
+  mj_sensorVel(model.get(), data.get());
+  EXPECT_EQ(GetSensor(model.get(), data.get(), "vel_lin")[0], 1);
+  EXPECT_NE(GetSensor(model.get(), data.get(), "vel_lin")[1], 0);
+  EXPECT_THAT(GetSensor(model.get(), data.get(), "acc_force"),
+              ElementsAre(0, 0, 0, 0));
+}
+
+TEST_F(SensorTest, ContactVelocity) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="floor" type="plane" size="1 1 1" condim="6"/>
+      <body name="b" pos="0 0 0.08">
+        <freejoint/>
+        <geom name="sphere" type="sphere" size="0.1" condim="6" friction="0.8 0.1 0.05"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <contact name="vel12" geom1="floor" geom2="sphere" data="linvel angvel"/>
+      <contact name="vel21" geom1="sphere" geom2="floor" data="linvel angvel"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  const mjtNum qvel[6] = {1.2, -0.7, 0.4, 0.5, -1.1, 0.8};
+
+  // with elliptic cone, efc_vel is directly the 6D contact velocity
+  m->opt.cone = mjCONE_ELLIPTIC;
+  mj_resetData(m.get(), d.get());
+  mju_copy(d->qvel, qvel, 6);
+  mj_forward(m.get(), d.get());
+  ASSERT_EQ(d->ncon, 1);
+
+  const mjContact& con = d->contact[0];
+  const mjtNum* efc_vel6 = d->efc_vel + con.efc_address;
+
+  // vel12 (unflipped) should match efc_vel in all 6 components
+  vector vel12 = GetSensor(m.get(), d.get(), "vel12");
+  EXPECT_THAT(vel12, Pointwise(MjNear(1e-12, 1e-5),
+                               vector<mjtNum>(efc_vel6, efc_vel6 + 6)));
+
+  // vel21 (flipped) should negate the z-component (index 2 and 5)
+  vector vel21 = GetSensor(m.get(), d.get(), "vel21");
+  vector<mjtNum> expected_flipped = {vel12[0], vel12[1], -vel12[2],
+                                     vel12[3], vel12[4], -vel12[5]};
+  EXPECT_THAT(vel21, Pointwise(MjNear(1e-12, 1e-5), expected_flipped));
+
+  // pyramidal cone should report the exact same velocity
+  m->opt.cone = mjCONE_PYRAMIDAL;
+  mj_resetData(m.get(), d.get());
+  mju_copy(d->qvel, qvel, 6);
+  mj_forward(m.get(), d.get());
+  EXPECT_THAT(GetSensor(m.get(), d.get(), "vel12"),
+              Pointwise(MjNear(1e-12, 1e-5), vel12));
+
+  // even when condim = 1 (frictionless), sensor still reports full 6D velocity
+  vector vel_condim6 = GetSensor(m.get(), d.get(), "vel12");
+  m->geom_condim[0] = 1;
+  m->geom_condim[1] = 1;
+  mj_resetData(m.get(), d.get());
+  mju_copy(d->qvel, qvel, 6);
+  mj_forward(m.get(), d.get());
+  ASSERT_EQ(d->contact[0].dim, 1);
+  EXPECT_THAT(GetSensor(m.get(), d.get(), "vel12"),
+              Pointwise(MjNear(1e-12, 1e-5), vel_condim6));
+}
+
 TEST_F(SensorTest, CameraProjection) {
   constexpr char xml[] = R"(
   <mujoco>
@@ -997,11 +1263,11 @@ TEST_F(SensorTest, CameraProjection) {
 }
 
 // previous implementation of cam_project to verify the new one
-static void cam_project_old(
-    mjtNum sensordata[2], const mjtNum target_xpos[3],
-    const mjtNum cam_xpos[3], const mjtNum cam_xmat[9],
-    const int cam_res[2], mjtNum cam_fovy,
-    const float cam_intrinsic[4], const float cam_sensorsize[2]) {
+static void cam_project_old(mjtNum sensordata[2], const mjtNum target_xpos[3],
+                            const mjtNum cam_xpos[3], const mjtNum cam_xmat[9],
+                            const int cam_res[2], mjtNum cam_fovy,
+                            const float cam_intrinsic[4],
+                            const float cam_sensorsize[2]) {
   mjtNum fx, fy;
 
   // translation matrix (4x4)
@@ -1020,9 +1286,9 @@ static void cam_project_old(
   rotation[1][1] = 1;
   rotation[2][2] = 1;
   rotation[3][3] = 1;
-  for (int i=0; i < 3; i++) {
-    for (int j=0; j < 3; j++) {
-      rotation[i][j] = cam_xmat[j*3+i];
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      rotation[i][j] = cam_xmat[j * 3 + i];
     }
   }
 
@@ -1036,7 +1302,7 @@ static void cam_project_old(
 
   mjtNum focal[3][4] = {};
   focal[0][0] = -fx;
-  focal[1][1] =  fy;
+  focal[1][1] = fy;
   focal[2][2] = 1.0;
 
   // image matrix (3x3)
@@ -1049,13 +1315,13 @@ static void cam_project_old(
 
   // projection matrix (3x4): product of all 4 matrices
   mjtNum proj[3][4] = {};
-  for (int i=0; i < 3; i++) {
-    for (int j=0; j < 3; j++) {
-      for (int k=0; k < 4; k++) {
-        for (int l=0; l < 4; l++) {
-          for (int n=0; n < 4; n++) {
-            proj[i][n] += image[i][j] * focal[j][k] *
-                          rotation[k][l] * translation[l][n];
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) {
+      for (int k = 0; k < 4; k++) {
+        for (int l = 0; l < 4; l++) {
+          for (int n = 0; n < 4; n++) {
+            proj[i][n] +=
+                image[i][j] * focal[j][k] * rotation[k][l] * translation[l][n];
           }
         }
       }
@@ -1069,8 +1335,8 @@ static void cam_project_old(
   // project world coordinates into pixel space, see:
   // https://en.wikipedia.org/wiki/3D_projection#Mathematical_formula
   mjtNum pixel_coord_hom[3] = {0};
-  for (int i=0; i < 3; i++) {
-    for (int j=0; j < 4; j++) {
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 4; j++) {
       pixel_coord_hom[i] += proj[i][j] * pos_hom[j];
     }
   }
@@ -1139,14 +1405,11 @@ TEST_F(SensorTest, CameraProjectionComparison) {
       int refid = model->sensor_refid[i];
 
       mjtNum expected[2];
-      cam_project_old(expected,
-                      data->site_xpos + 3*objid,
-                      data->cam_xpos + 3*refid,
-                      data->cam_xmat + 9*refid,
-                      model->cam_resolution + 2*refid,
-                      model->cam_fovy[refid],
-                      model->cam_intrinsic + 4*refid,
-                      model->cam_sensorsize + 2*refid);
+      cam_project_old(expected, data->site_xpos + 3 * objid,
+                      data->cam_xpos + 3 * refid, data->cam_xmat + 9 * refid,
+                      model->cam_resolution + 2 * refid, model->cam_fovy[refid],
+                      model->cam_intrinsic + 4 * refid,
+                      model->cam_sensorsize + 2 * refid);
 
       int adr = model->sensor_adr[i];
       EXPECT_NEAR(data->sensordata[adr], expected[0], MjTol(1e-10, 1e-3));
@@ -1194,6 +1457,155 @@ TEST_F(SensorTest, InsideSite) {
     expected[i] = 1.0;
     EXPECT_EQ(AsVector(data->sensordata, model->nsensordata), expected);
   }
+}
+
+TEST_F(SensorTest, InsideSiteMesh) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="box_mesh" vertex="-0.1 -0.1 -0.1  0.1 -0.1 -0.1  0.1 0.1 -0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  0.1 -0.1 0.1  0.1 0.1 0.1  -0.1 0.1 0.1"/>
+    </asset>
+
+    <worldbody>
+      <body pos="0 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom name="query" type="sphere" size=".001"/>
+      </body>
+
+      <site name="mesh_site" type="mesh" mesh="box_mesh" pos="1.0 0 0"/>
+    </worldbody>
+
+    <sensor>
+      <insidesite name="inside" site="mesh_site" objtype="geom" objname="query"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_EQ(model->nsensordata, 1);
+  MjDataPtr data = MakeData(model);
+
+  // Position query inside mesh site
+  data->qpos[0] = 1.0;
+  mj_forward(model.get(), data.get());
+  EXPECT_EQ(data->sensordata[0], 1.0);
+
+  // Position query outside mesh site (to the left)
+  data->qpos[0] = 0.0;
+  mj_forward(model.get(), data.get());
+  EXPECT_EQ(data->sensordata[0], 0.0);
+
+  // Position query outside mesh site (to the right)
+  data->qpos[0] = 2.0;
+  mj_forward(model.get(), data.get());
+  EXPECT_EQ(data->sensordata[0], 0.0);
+}
+
+TEST_F(SensorTest, InsideSiteEnclosed) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="box_site" type="box" size="1.0 1.0 1.0" pos="0 0 0"/>
+
+      <geom name="inner_sphere" type="sphere" size="0.4" pos="0.5 0 0"/>
+      <geom name="protrude_sphere" type="sphere" size="0.4" pos="0.7 0 0"/>
+
+      <site name="inner_site" type="sphere" size="0.5" pos="0 0 0"/>
+      <site name="protrude_site" type="sphere" size="0.5" pos="0.6 0 0"/>
+
+      <body name="body_enclosed" pos="0 0 0">
+        <geom name="bg1" type="sphere" size="0.2" pos="-0.5 0 0"/>
+        <geom name="bg2" type="sphere" size="0.3" pos="0.5 0 0"/>
+      </body>
+
+      <body name="body_protrude" pos="0 0 0">
+        <geom name="bg3" type="sphere" size="0.2" pos="-0.5 0 0"/>
+        <geom name="bg4" type="sphere" size="0.3" pos="0.8 0 0"/>
+      </body>
+
+      <body name="xbody_parent" pos="0 0 0">
+        <geom name="p_geom" type="sphere" size="0.2" pos="0 0 0"/>
+        <body name="xbody_child" pos="0.9 0 0">
+          <geom name="c_geom" type="sphere" size="0.3" pos="0 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+
+    <sensor>
+      <insidesite name="s_inner_sphere"    site="box_site" objtype="geom"   objname="inner_sphere"    enclosed="true"/>
+      <insidesite name="s_protrude_sphere" site="box_site" objtype="geom"   objname="protrude_sphere" enclosed="true"/>
+      <insidesite name="s_inner_site"      site="box_site" objtype="site"   objname="inner_site"      enclosed="true"/>
+      <insidesite name="s_protrude_site"   site="box_site" objtype="site"   objname="protrude_site"   enclosed="true"/>
+      <insidesite name="s_body_enclosed"   site="box_site" objtype="body"   objname="body_enclosed"   enclosed="true"/>
+      <insidesite name="s_body_protrude"   site="box_site" objtype="body"   objname="body_protrude"   enclosed="true"/>
+      <insidesite name="s_xbody"           site="box_site" objtype="xbody"  objname="xbody_parent"    enclosed="true"/>
+    </sensor>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_EQ(model->nsensordata, 7);
+  MjDataPtr data = MakeData(model);
+  mj_forward(model.get(), data.get());
+
+  // inner_sphere: x max = 0.5 + 0.4 = 0.9, box size = 1.0 -> dist = -0.1
+  EXPECT_NEAR(data->sensordata[0], -0.1, 1e-5);
+
+  // protrude_sphere: x max = 0.7 + 0.4 = 1.1, box size = 1.0 -> dist = 0.1
+  EXPECT_NEAR(data->sensordata[1], 0.1, 1e-5);
+
+  // inner_site: radius = 0.5, box size = 1.0 -> dist = -0.5
+  EXPECT_NEAR(data->sensordata[2], -0.5, 1e-5);
+
+  // protrude_site: x max = 0.6 + 0.5 = 1.1, box size = 1.0 -> dist = 0.1
+  EXPECT_NEAR(data->sensordata[3], 0.1, 1e-5);
+
+  // body_enclosed: max(bg1: -0.3, bg2: 0.5+0.3-1.0 = -0.2) = -0.2
+  EXPECT_NEAR(data->sensordata[4], -0.2, 1e-5);
+
+  // body_protrude: max(bg3: -0.3, bg4: 0.8+0.3-1.0 = 0.1) = 0.1
+  EXPECT_NEAR(data->sensordata[5], 0.1, 1e-5);
+
+  // xbody_parent: max(p_geom: -0.8, c_geom: 0.9+0.3-1.0 = 0.2) = 0.2
+  EXPECT_NEAR(data->sensordata[6], 0.2, 1e-5);
+
+  // non-convex geom on body should fail compilation
+  constexpr char bad_xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="box_site" type="box" size="1 1 1"/>
+      <body name="b">
+        <geom name="plane_geom" type="plane" size="1 1 1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <insidesite site="box_site" objtype="body" objname="b" enclosed="true"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr bad_model = LoadModelFromString(bad_xml, error, sizeof(error));
+  EXPECT_THAT(bad_model.get(), IsNull());
+  EXPECT_THAT(error, HasSubstr("compact convex shape"));
+
+  // body with 0 geoms should fail compilation
+  constexpr char empty_body_xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="box_site" type="box" size="1 1 1"/>
+      <body name="empty_b"/>
+    </worldbody>
+    <sensor>
+      <insidesite site="box_site" objtype="body" objname="empty_b" enclosed="true"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr empty_body_model =
+      LoadModelFromString(empty_body_xml, error, sizeof(error));
+  EXPECT_THAT(empty_body_model.get(), IsNull());
+  EXPECT_THAT(error, HasSubstr("must have at least one geom"));
 }
 
 TEST_F(SensorTest, RangefinderCamera) {
@@ -1742,6 +2154,62 @@ TEST_F(SensorTest, AccelerometerAfterStep1) {
   EXPECT_NEAR(data->sensordata[2], 9.81, 1e-2);
 }
 
+// accelerometer and framelinacc on static and mocap bodies read gravity
+TEST_F(SensorTest, AccelerometerStaticAndMocap) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <site name="world"/>
+      <body name="static" pos="1 2 3">
+        <geom size="0.1"/>
+        <site name="static" euler="90 0 0"/>
+        <camera name="static" euler="90 0 0"/>
+      </body>
+      <body name="mocap" mocap="true" pos="-1 0 2">
+        <geom size="0.1"/>
+        <site name="mocap"/>
+      </body>
+      <body pos="0 0 5" sleep="init">
+        <freejoint/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <accelerometer site="world"/>
+      <accelerometer site="static"/>
+      <accelerometer site="mocap"/>
+      <framelinacc objtype="body" objname="static"/>
+      <frameangacc objtype="body" objname="mocap"/>
+    </sensor>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model, NotNull());
+  MjDataPtr data = MakeData(model);
+  mj_forward(model.get(), data.get());
+  EXPECT_LT(data->nbody_awake, model->nbody);
+
+  std::vector<mjtNum> expected = {
+      0, 0,    9.81,  // accelerometer: world
+      0, 9.81, 0,     // accelerometer: static site rotated +90 deg about x
+      0, 0,    9.81,  // accelerometer: mocap
+      0, 0,    9.81,  // framelinacc: static
+      0, 0,    0,     // frameangacc: mocap
+  };
+  EXPECT_THAT(AsVector(data->sensordata, 15),
+              Pointwise(MjNear(1e-12, 1e-5), expected));
+
+  mjtNum acc[6];
+  int cam_id = mj_name2id(model.get(), mjOBJ_CAMERA, "static");
+  mj_objectAcceleration(model.get(), data.get(), mjOBJ_CAMERA, cam_id, acc, 1);
+  EXPECT_THAT(
+      AsVector(acc, 6),
+      Pointwise(MjNear(1e-12, 1e-5), std::vector<mjtNum>{0, 0, 0, 0, 9.81, 0}));
+}
+
 // Test tactile sensor reads non-zero values when contacts occur
 TEST_F(SensorTest, TactileSkipTangents) {
   constexpr char xml[] = R"(
@@ -1770,10 +2238,13 @@ TEST_F(SensorTest, TactileSkipTangents) {
   MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
   ASSERT_THAT(model.get(), NotNull()) << error;
   ASSERT_GT(model->nsensordata, 0) << "No sensor data allocated";
+  EXPECT_EQ(model->sensor_needstage[0], mjSTAGE_VEL);
   MjDataPtr data = MakeData(model);
 
-  // Use mj_forward to compute collisions and sensors at t=0
-  mj_forward(model.get(), data.get());
+  // Compute position and velocity stages only (no mj_sensorAcc needed)
+  mj_fwdPosition(model.get(), data.get());
+  mj_fwdVelocity(model.get(), data.get());
+  mj_sensorVel(model.get(), data.get());
 
   // Verify initial state
   EXPECT_EQ(data->time, 0.0);
@@ -1799,6 +2270,67 @@ TEST_F(SensorTest, TactileSkipTangents) {
     }
   }
   EXPECT_EQ(nonzero_count, 2) << "Expected 2 taxels in contact";
+}
+
+// Test tactile sensor cutoff attribute, engine clamping, and round-trip XML
+// save/load
+TEST_F(SensorTest, TactileCutoff) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag multiccd="enable"/>
+    </option>
+    <asset>
+      <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+    </asset>
+    <worldbody>
+      <body pos="0 0 1">
+        <freejoint/>
+        <geom name="sensor_geom" type="mesh" mesh="sensor_mesh"/>
+      </body>
+      <body>
+        <geom type="box" size=".7 .7 .3"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <tactile geom="sensor_geom" mesh="sensor_mesh" cutoff="0.05"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_GT(model->nsensordata, 0) << "No sensor data allocated";
+  EXPECT_MJTNUM_EQ(model->sensor_cutoff[0], 0.05);
+
+  MjDataPtr data = MakeData(model);
+
+  // Compute collisions and sensors at t=0
+  mj_forward(model.get(), data.get());
+
+  int ntaxel = model->nsensordata / 3;
+  int nonzero_count = 0;
+  for (int i = 0; i < ntaxel; i++) {
+    if (data->sensordata[i] != 0) {
+      nonzero_count++;
+      // Without cutoff, penetration is ~0.2; with cutoff=0.05, it must be
+      // clamped to 0.05
+      EXPECT_NEAR(data->sensordata[i], 0.05, MjTol(1e-6, 1e-4))
+          << "Penetration depth at taxel " << i
+          << " should be clamped to cutoff";
+    }
+  }
+  EXPECT_EQ(nonzero_count, 2) << "Expected 2 taxels in contact";
+
+  // Verify XML round-trip preserves cutoff without schema errors
+  std::string saved_xml = SaveAndReadXml(model.get());
+  EXPECT_THAT(saved_xml, HasSubstr("cutoff=\"0.05\""));
+  EXPECT_THAT(saved_xml, Not(HasSubstr("noise")));
+
+  MjModelPtr reloaded =
+      LoadModelFromString(saved_xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(reloaded.get(), NotNull()) << error;
+  EXPECT_MJTNUM_EQ(reloaded->sensor_cutoff[0], 0.05);
 }
 
 // insidesite uses subtree_com for massless flex parent bodies
@@ -1883,6 +2415,148 @@ TEST_F(SensorTest, TactileMeshIdMismatchedValidator) {
   ASSERT_THAT(m.get(), NotNull()) << error;
 }
 
+// Test that tactile tangent channels correctly project relative velocity
+// when the tactile sensor geom is rotated relative to the world.
+TEST_F(SensorTest, TactileRotatedGeomTangents) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag multiccd="enable"/>
+    </option>
+    <asset>
+      <mesh name="sensor_mesh" builtin="wedge" params="3 3 45 45 0" scale=".2 .2 .2"/>
+    </asset>
+    <worldbody>
+      <body>
+        <geom type="box" size=".25 .25 .25"/>
+        <geom name="sensor_geom" type="mesh" mesh="sensor_mesh" euler="0 90 0"
+              mass="0" contype="0" conaffinity="0"/>
+      </body>
+      <body name="slider" pos="0 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom type="box" size=".3 .3 .3"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <tactile geom="sensor_geom" mesh="sensor_mesh"/>
+    </sensor>
+  </mujoco>
+  )";
+
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // Set sliding velocity along world X
+  d->qvel[0] = 2.0;
+
+  mj_forward(m.get(), d.get());
+
+  int ntaxel = m->mesh_vertnum[0];
+  ASSERT_EQ(ntaxel, 9);
+  ASSERT_EQ(m->nsensordata, 27);
+
+  // At least some taxels should be in contact and register penetration
+  int in_contact = 0;
+  mjtNum total_tangent_slip = 0;
+  for (int j = 0; j < ntaxel; j++) {
+    if (d->sensordata[0 * ntaxel + j] > 0) {
+      in_contact++;
+      total_tangent_slip +=
+          d->sensordata[1 * ntaxel + j] + d->sensordata[2 * ntaxel + j];
+    }
+  }
+  EXPECT_GT(in_contact, 0);
+  EXPECT_GT(total_tangent_slip, 0.0);
+}
+
+// Test that self-geom contacts do not evaluate distance against the sensor
+// itself.
+TEST_F(SensorTest, TactileSelfGeomExclusion) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+    </asset>
+    <worldbody>
+      <body>
+        <geom name="sensor_geom" type="mesh" mesh="sensor_mesh"/>
+      </body>
+    </worldbody>
+    <contact>
+      <pair geom1="sensor_geom" geom2="sensor_geom"/>
+    </contact>
+    <sensor>
+      <tactile geom="sensor_geom" mesh="sensor_mesh"/>
+    </sensor>
+  </mujoco>
+  )";
+
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  mj_forward(m.get(), d.get());
+
+  // With self-geom exclusion, sensor readings must remain 0
+  for (int i = 0; i < m->nsensordata; i++) {
+    EXPECT_EQ(d->sensordata[i], 0.0);
+  }
+}
+
+// Test that rotating bodies in contact produce tangential velocity via surface
+// contact kinematics.
+TEST_F(SensorTest, TactileSpinningContactVelocity) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag multiccd="enable"/>
+    </option>
+    <asset>
+      <mesh name="sensor_mesh" builtin="wedge" params="3 3 45 45 0" scale=".2 .2 .2"/>
+    </asset>
+    <worldbody>
+      <body>
+        <geom type="box" size=".25 .25 .25"/>
+        <geom name="sensor_geom" type="mesh" mesh="sensor_mesh"
+              mass="0" contype="0" conaffinity="0"/>
+      </body>
+      <body name="spinner" pos="0 0 0">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="sphere" size=".5"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <tactile geom="sensor_geom" mesh="sensor_mesh"/>
+    </sensor>
+  </mujoco>
+  )";
+
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // Set angular velocity about Y axis (pure rotation, zero linear velocity at
+  // body origin)
+  d->qvel[0] = 10.0;
+
+  mj_forward(m.get(), d.get());
+
+  int ntaxel = m->mesh_vertnum[0];
+  ASSERT_EQ(ntaxel, 9);
+  ASSERT_EQ(m->nsensordata, 27);
+
+  mjtNum total_tangent_slip = 0;
+  for (int j = 0; j < ntaxel; j++) {
+    total_tangent_slip +=
+        d->sensordata[1 * ntaxel + j] + d->sensordata[2 * ntaxel + j];
+  }
+  EXPECT_GT(total_tangent_slip, 0.0);
+}
+
 // Test that contact and touch sensors work with Flex contacts.
 TEST_F(SensorTest, FlexContactSensors) {
   static constexpr char xml[] = R"(
@@ -1903,6 +2577,7 @@ TEST_F(SensorTest, FlexContactSensors) {
     <sensor>
       <contact name="flex_contact_subtree" subtree1="parent"/>
       <contact name="flex_contact_body" body1="parent"/>
+      <contact name="flex_vel" geom1="floor" subtree2="parent" data="linvel angvel"/>
       <touch name="floor_touch" site="floor_site"/>
     </sensor>
   </mujoco>
@@ -1915,6 +2590,8 @@ TEST_F(SensorTest, FlexContactSensors) {
   ASSERT_THAT(m.get(), NotNull()) << error;
   MjDataPtr d = MakeData(m);
 
+  m->opt.cone = mjCONE_ELLIPTIC;
+  mj_step(m.get(), d.get());
   mj_forward(m.get(), d.get());
 
   // We expect at least one contact between the flex and the floor
@@ -1931,10 +2608,152 @@ TEST_F(SensorTest, FlexContactSensors) {
   EXPECT_EQ(flex_contact_body[0], 0)
       << "Flex contact sensor (body) should not match contacts on child bodies";
 
+  // Check flex contact velocity against solver constraint velocity
+  const mjContact& con = d->contact[0];
+  const mjtNum* efc_vel = d->efc_vel + con.efc_address;
+  vector flex_vel = GetSensor(m.get(), d.get(), "flex_vel");
+  EXPECT_THAT(vector<mjtNum>(flex_vel.begin(), flex_vel.begin() + con.dim),
+              Pointwise(MjNear(1e-12, 1e-5),
+                        vector<mjtNum>(efc_vel, efc_vel + con.dim)));
+
   // Check the touch sensor "floor_touch"
   vector floor_touch = GetSensor(m.get(), d.get(), "floor_touch");
   EXPECT_GT(floor_touch[0], 0.0)
       << "Floor touch sensor did not detect any force";
+}
+
+// sleeping sensor with delay keeps draining its history buffer
+TEST_F(SensorTest, SleepingDelayedSensorDrainsHistory) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.01" gravity="0 0 0">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <body>
+        <joint name="slide" type="slide"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <jointpos joint="slide" delay="0.12" nsample="25"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // hold position at 10
+  for (int step = 0; step < 10; ++step) {
+    data->qpos[0] = 10.0;
+    mj_step(model.get(), data.get());
+  }
+
+  // move to 0 at rest, step until the tree falls asleep
+  data->qpos[0] = 0.0;
+  data->qvel[0] = 0.0;
+  for (int step = 0; step < 15; ++step) {
+    mj_step(model.get(), data.get());
+  }
+  ASSERT_EQ(data->tree_awake[0], 0);
+
+  // advance while asleep: delayed reading must drain to 0, not stay at 10
+  for (int step = 0; step < 15; ++step) {
+    mj_step(model.get(), data.get());
+  }
+  EXPECT_NEAR(data->sensordata[0], 0.0, MjTol(1e-10, 1e-5));
+}
+
+// sleeping sensor with interval keeps sampling
+TEST_F(SensorTest, SleepingIntervalSensorSamples) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.01" gravity="0 0 0">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <body>
+        <joint name="slide" type="slide"/>
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+    <sensor>
+      <jointpos joint="slide" interval="0.3 0" nsample="5"/>
+    </sensor>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // hold position at 10, sampled at t=0
+  for (int step = 0; step < 10; ++step) {
+    data->qpos[0] = 10.0;
+    mj_step(model.get(), data.get());
+  }
+
+  // move to 0 at rest, step until the tree falls asleep
+  data->qpos[0] = 0.0;
+  data->qvel[0] = 0.0;
+  for (int step = 0; step < 15; ++step) {
+    mj_step(model.get(), data.get());
+  }
+  ASSERT_EQ(data->tree_awake[0], 0);
+
+  // advance past the t=0.3 sample while asleep: reading must update to 0
+  for (int step = 0; step < 15; ++step) {
+    mj_step(model.get(), data.get());
+  }
+  EXPECT_EQ(data->tree_awake[0], 0);
+  EXPECT_NEAR(data->sensordata[0], 0.0, MjTol(1e-10, 1e-5));
+}
+
+// potential energy includes joint and tendon springs of sleeping trees
+TEST_F(SensorTest, EnergyPosIncludesSleepingSprings) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 -10">
+      <flag sleep="enable" energy="enable"/>
+    </option>
+    <worldbody>
+      <body name="b1">
+        <joint name="j1" type="slide" axis="0 0 1" stiffness="5" springref="1"/>
+        <geom size="0.1" mass="1"/>
+      </body>
+      <body name="b2" pos="2 0 0">
+        <joint name="j2" type="slide" axis="1 0 0"/>
+        <geom size="0.1" mass="1"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed stiffness="5" springlength="1">
+        <joint joint="j1" coef="1"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // at qpos=0 b1 is in equilibrium: gravity (-10) balanced by joint spring (+5)
+  // and tendon spring (+5), storing 0.5*5*1^2 + 0.5*5*1^2 = 5
+  d->qvel[1] = 1.0;  // keep b2 awake
+  mj_forward(m.get(), d.get());
+  ASSERT_EQ(d->body_awake[1], mjS_AWAKE);
+  EXPECT_NEAR(d->energy[0], 5.0, MjTol(1e-7, 1e-4));
+
+  // step until b1 falls asleep, energy must be unchanged
+  for (int i = 0; i < 20; i++) {
+    mj_step(m.get(), d.get());
+  }
+  ASSERT_EQ(d->body_awake[1], mjS_ASLEEP);
+  ASSERT_EQ(d->body_awake[2], mjS_AWAKE);
+  EXPECT_NEAR(d->energy[0], 5.0, MjTol(1e-7, 1e-4));
 }
 
 }  // namespace

@@ -35,9 +35,6 @@ _d = mjwarp.Data(
 _o = mjwarp.Option(
     **{f.name: None for f in dataclasses.fields(mjwarp.Option) if f.init}
 )
-_s = mjwarp.Statistic(
-    **{f.name: None for f in dataclasses.fields(mjwarp.Statistic) if f.init}
-)
 _c = mjwarp.Contact(
     **{f.name: None for f in dataclasses.fields(mjwarp.Contact) if f.init}
 )
@@ -47,6 +44,7 @@ _e = mjwarp.Constraint(
 _cb = mjwp_types.Callback(
     **{f.name: None for f in dataclasses.fields(mjwp_types.Callback) if f.init}
 )
+
 
 @ffi.format_args_for_warp
 def _render_shim(
@@ -80,23 +78,27 @@ def _render_shim(
     mat_specular: wp.array2d[float],
     mat_texid: wp.array3d[int],
     mat_texrepeat: wp.array2d[wp.vec2],
+    mat_texuniform: wp.array2d[bool],
     mesh_faceadr: wp.array[int],
+    mesh_normal: wp.array[wp.vec3],
+    mesh_normaladr: wp.array[int],
     nlight: int,
     # Data
     cam_xmat: wp.array2d[wp.mat33],
     cam_xpos: wp.array2d[wp.vec3],
     flexvert_xpos: wp.array2d[wp.vec3],
-    geom_xmat: wp.array2d[wp.mat33],
     geom_xpos: wp.array2d[wp.vec3],
+    geom_xquat: wp.array2d[wp.quat],
     light_xdir: wp.array2d[wp.vec3],
     light_xpos: wp.array2d[wp.vec3],
+    _jax_token: wp.array[int],
     # Registry
     rc_id: int,
     rgb: wp.array2d[wp.uint32],
     depth: wp.array2d[wp.float32],
     seg: wp.array2d[wp.vec2i],
+    output_token: wp.array[int],
 ):
-  _m.stat = _s
   _m.opt = _o
   _m.callback = _cb
   _d.efc = _e
@@ -129,13 +131,16 @@ def _render_shim(
   _m.mat_specular = mat_specular
   _m.mat_texid = mat_texid
   _m.mat_texrepeat = mat_texrepeat
+  _m.mat_texuniform = mat_texuniform
   _m.mesh_faceadr = mesh_faceadr
+  _m.mesh_normal = mesh_normal
+  _m.mesh_normaladr = mesh_normaladr
   _m.nlight = nlight
   _d.cam_xmat = cam_xmat
   _d.cam_xpos = cam_xpos
   _d.flexvert_xpos = flexvert_xpos
-  _d.geom_xmat = geom_xmat
   _d.geom_xpos = geom_xpos
+  _d.geom_xquat = geom_xquat
   _d.light_xdir = light_xdir
   _d.light_xpos = light_xpos
   _d.nworld = nworld
@@ -143,6 +148,7 @@ def _render_shim(
   render_context.rgb_data = rgb
   render_context.depth_data = depth
   render_context.seg_data = seg
+  output_token.zero_()
   mjwarp.render(_m, _d, render_context)
 
 
@@ -152,10 +158,11 @@ def _render_jax_impl(m: types.Model, d: types.Data, ctx: RenderContextPytree):
       'rgb': render_ctx.rgb_data_shape,
       'depth': render_ctx.depth_data_shape,
       'seg': render_ctx.seg_data_shape,
+      'output_token': (d.qpos.shape[0],),
   }
   jf = ffi.jax_callable_variadic_tuple(
       _render_shim,
-      num_outputs=3,
+      num_outputs=4,
       output_dims=output_dims,
       vmap_method=None,
       in_out_argnames=set([]),
@@ -164,11 +171,12 @@ def _render_jax_impl(m: types.Model, d: types.Data, ctx: RenderContextPytree):
           'cam_intrinsic',
           'cam_xmat',
           'cam_xpos',
+          'flexvert_xpos',
           'geom_matid',
           'geom_rgba',
           'geom_size',
-          'geom_xmat',
           'geom_xpos',
+          'geom_xquat',
           'light_active',
           'light_ambient',
           'light_attenuation',
@@ -178,15 +186,19 @@ def _render_jax_impl(m: types.Model, d: types.Data, ctx: RenderContextPytree):
           'light_exponent',
           'light_specular',
           'light_type',
+          'light_xdir',
+          'light_xpos',
           'mat_emission',
           'mat_rgba',
           'mat_shininess',
           'mat_specular',
           'mat_texid',
+          'mat_texrepeat',
+          'mat_texuniform',
       ]),
       stage_out_argnames=set([]),
       graph_mode=m.opt._impl.graph_mode,
-      has_side_effect=False,
+      has_side_effect=True,
   )
   out = jf(
       render_ctx.nworld,
@@ -218,15 +230,19 @@ def _render_jax_impl(m: types.Model, d: types.Data, ctx: RenderContextPytree):
       m.mat_specular,
       m.mat_texid,
       m._impl.mat_texrepeat,
+      m._impl.mat_texuniform,
       m.mesh_faceadr,
+      m.mesh_normal,
+      m.mesh_normaladr,
       m.nlight,
       d.cam_xmat,
       d.cam_xpos,
       d._impl.flexvert_xpos,
-      d.geom_xmat,
       d.geom_xpos,
+      d._impl.geom_xquat,
       d._impl.light_xdir,
       d._impl.light_xpos,
+      d._impl._jax_token,
       ctx.key,
   )
   d = d.tree_replace({})
@@ -249,4 +265,4 @@ def render_vmap(
     ctx: RenderContextPytree,
 ):
   out = render(m, d, ctx)
-  return out, [True, True, True]
+  return out, [True, True, True, is_batched[1]._impl._jax_token]

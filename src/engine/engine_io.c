@@ -27,18 +27,20 @@
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjxmacro.h>
 #include "engine/engine_core_smooth.h"
+#include "engine/engine_core_util.h"
 #include "engine/engine_forward.h"
 #include "engine/engine_init.h"
 #include "engine/engine_macro.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_plugin.h"
 #include "engine/engine_sleep.h"
+#include "engine/engine_support.h"
 #include "engine/engine_thread.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
 
-#ifdef ADDRESS_SANITIZER
+#ifdef mjUSEASAN
   #include <sanitizer/asan_interface.h>
   #include <sanitizer/common_interface_defs.h>
 #endif
@@ -52,6 +54,9 @@
 #endif
 
 static const int MAX_ARRAY_SIZE = INT_MAX;
+
+// tree_asleep value for fully awake tree
+static const int kAwake = -(1+mjMINAWAKE);
 
 
 //----------------------------------- static utility functions -------------------------------------
@@ -93,14 +98,14 @@ static int getnptr(void) {
 
 
 // write to memory buffer
-static void bufwrite(const void* src, int num, mjtSize szbuf, void* buf, mjtSize* ptrbuf) {
+static void bufwrite(const void* src, mjtSize num, mjtSize szbuf, void* buf, mjtSize* ptrbuf) {
   // check pointers
   if (!src || !buf || !ptrbuf) {
     mjERROR("NULL pointer passed to bufwrite");
   }
 
   // check size
-  if (*ptrbuf+num > szbuf) {
+  if (num < 0 || szbuf - *ptrbuf < num) {
     mjERROR("attempting to write outside model buffer");
   }
 
@@ -111,14 +116,14 @@ static void bufwrite(const void* src, int num, mjtSize szbuf, void* buf, mjtSize
 
 
 // read from memory buffer
-static void bufread(void* dest, int num, mjtSize szbuf, const void* buf, mjtSize* ptrbuf) {
+static void bufread(void* dest, mjtSize num, mjtSize szbuf, const void* buf, mjtSize* ptrbuf) {
   // check pointers
   if (!dest || !buf || !ptrbuf) {
     mjERROR("NULL pointer passed to bufread");
   }
 
   // check size
-  if (*ptrbuf+num > szbuf) {
+  if (num < 0 || szbuf - *ptrbuf < num) {
     mjERROR("attempting to read outside model buffer");
   }
 
@@ -128,18 +133,21 @@ static void bufread(void* dest, int num, mjtSize szbuf, const void* buf, mjtSize
 }
 
 
-// number of bytes to be skipped to achieve 64-byte alignment
+// alignment of the arrays in the mjModel and mjData buffers
+#define BUFFER_ALIGN 64
+
+
+// number of bytes to be skipped to achieve BUFFER_ALIGN-byte alignment
 static inline unsigned int SKIP(intptr_t offset) {
-  const unsigned int align = 64;
   // compute skipped bytes
-  return (align - (offset % align)) % align;
+  return (BUFFER_ALIGN - (offset % BUFFER_ALIGN)) % BUFFER_ALIGN;
 }
 
 
 //----------------------------------- mjModel construction -----------------------------------------
 
 // set pointers in mjModel buffer
-static void mj_setPtrModel(mjModel* m) {
+void mj_setPtrModel(mjModel* m) {
   char* ptr = (char*)m->buffer;
 
   // prepare symbols needed by xmacro
@@ -154,14 +162,17 @@ static void mj_setPtrModel(mjModel* m) {
   MJMODEL_POINTERS
 #undef X
 
-  // check size
-  ptrdiff_t sz = ptr - (char*)m->buffer;
+  // check size, nbuffer includes the largest possible padding before the first array
+  ptrdiff_t sz = ptr - (char*)m->buffer - SKIP((intptr_t)m->buffer) + BUFFER_ALIGN - 1;
   if (m->nbuffer != sz) {
     mjERROR(
         "mjModel buffer size mismatch, "
         "expected size: %" PRIu64 ",  actual size: %td",
         m->nbuffer, sz);
   }
+
+  // poison unused bytes at the end of the buffer
+  ASAN_POISON_MEMORY_REGION(ptr, PTRDIFF((char*)m->buffer + m->nbuffer, ptr));
 }
 
 
@@ -223,53 +234,61 @@ static void freeModelBuffers(mjModel* m) {
 }
 
 
+// return 1 if the mjModel size at the given struct offset has a valid value, 0 otherwise
+static int validSize(size_t offset, mjtSize size) {
+  switch (offset) {
+    // njmax and nconmax are -1 if they are not specified
+    case offsetof(mjModel, njmax):
+    case offsetof(mjModel, nconmax):
+      return size >= -1 && size < MAX_ARRAY_SIZE;
+
+    // numbers of bytes are not limited to the range of int
+    case offsetof(mjModel, ntexdata):
+    case offsetof(mjModel, ntextdata):
+    case offsetof(mjModel, narena):
+      return size >= 0;
+
+    default:
+      return size >= 0 && size < MAX_ARRAY_SIZE;
+  }
+}
+
+
+// return 1 if the num elements at address adr are within an array of n elements, 0 otherwise
+static int validRange(mjtSize adr, mjtSize num, mjtSize n) {
+  return adr >= 0 && num >= 0 && num <= n && adr <= n - num;
+}
+
+
+// return a*b, -1 if an argument is negative or if the product is larger than maxval
+static mjtSize boundedProduct(mjtSize a, mjtSize b, mjtSize maxval) {
+  if (a < 0 || b < 0 || maxval < 0 || (a > 0 && b > maxval / a)) {
+    return -1;
+  }
+  return a*b;
+}
+
+
 // allocate and initialize mjModel structure
-void mj_makeModel(mjModel** dest,
-    mjtSize nq, mjtSize nv, mjtSize nu, mjtSize na, mjtSize nbody, mjtSize nbvh, mjtSize nbvhstatic,
-    mjtSize nbvhdynamic, mjtSize noct, mjtSize njnt, mjtSize ntree, mjtSize nM, mjtSize nB,
-    mjtSize nC, mjtSize nD, mjtSize ngeom, mjtSize nsite, mjtSize ncam, mjtSize nlight,
-    mjtSize nflex, mjtSize nflexnode, mjtSize nflexvert, mjtSize nflexedge, mjtSize nflexelem,
-    mjtSize nflexelemdata, mjtSize nflexstiffness, mjtSize nflexbending, mjtSize nflexelemedge,
-    mjtSize nflexshelldata, mjtSize nflexevpair, mjtSize nflextexcoord, mjtSize nJfe, mjtSize nJfv,
-    mjtSize nmesh, mjtSize nmeshvert, mjtSize nmeshnormal, mjtSize nmeshtexcoord, mjtSize nmeshface,
-    mjtSize nmeshgraph, mjtSize nmeshpoly, mjtSize nmeshpolyvert, mjtSize nmeshpolymap,
-    mjtSize nskin, mjtSize nskinvert, mjtSize nskintexvert, mjtSize nskinface, mjtSize nskinbone,
-    mjtSize nskinbonevert, mjtSize nhfield, mjtSize nhfielddata, mjtSize ntex, mjtSize ntexdata,
-    mjtSize nmat, mjtSize npair, mjtSize nexclude, mjtSize neq, mjtSize ntendon, mjtSize nJten,
-    mjtSize nwrap, mjtSize nsensor, mjtSize nnumeric, mjtSize nnumericdata, mjtSize ntext,
-    mjtSize ntextdata, mjtSize ntuple, mjtSize ntupledata, mjtSize nkey, mjtSize nmocap,
-    mjtSize nplugin, mjtSize npluginattr, mjtSize nuser_body, mjtSize nuser_jnt, mjtSize nuser_geom,
-    mjtSize nuser_site, mjtSize nuser_cam, mjtSize nuser_tendon, mjtSize nuser_actuator,
-    mjtSize nuser_sensor, mjtSize nnames, mjtSize npaths) {
+void mj_makeModel(mjModel** dest, const mjModel* sizes) {
+  // copy the sizes before *dest is cleared, in case they belong to the same model
+#define X(name) mjtSize name = sizes->name;
+  MJMODEL_SIZES_LAYOUT
+#undef X
+
   intptr_t offset = 0;
   int allocate = *dest ? 0 : 1;
   mjModel* m = NULL;
 
   // CHECK SIZE PARAMETERS
   {
-    // dummy variables for MJMODEL_SIZES set after mjModel construction
-    int nnames_map = 0, nJmom = 0, ngravcomp = 0, nemax = 0, njmax = 0, nconmax=0;
-    int nuserdata=0, nsensordata=0, npluginstate=0, nhistory=0, narena=0, nbuffer=0;
-
-    // sizes must be non-negative and fit in int, except for the byte arrays texdata and textdata
-    #define X(name)                                                                   \
-      if (name < 0) {                                                                 \
-        mju_warning("Invalid model: %s is negative (%lld).", #name, (long long)name); \
-        return;                                                                       \
-      }                                                                               \
-      if (name >= MAX_ARRAY_SIZE &&                                                   \
-          strcmp(#name, "ntexdata") != 0 && strcmp(#name, "ntextdata") != 0) {        \
-        mju_warning("Invalid model: %s is too large. Expected < %d. Got %lld.",       \
-                    #name, MAX_ARRAY_SIZE, (long long)name);                          \
-        return;                                                                       \
+    #define X(name)                                                                       \
+      if (!validSize(offsetof(mjModel, name), name)) {                                    \
+        mju_warning("Invalid model: %s is out of range (%lld).", #name, (long long)name); \
+        return;                                                                           \
       }
-    MJMODEL_SIZES
+    MJMODEL_SIZES_LAYOUT
 #undef X
-
-    // suppress unused variable warnings
-    (void)nnames_map; (void)nJmom; (void)ngravcomp; (void)nemax; (void)njmax; (void)nconmax;
-    (void)nuserdata; (void)nsensordata; (void)npluginstate; (void)nhistory; (void)narena;
-    (void)nbuffer;
   }
 
   // nbody should always be positive
@@ -292,98 +311,22 @@ void mj_makeModel(mjModel** dest,
   memset(m, 0, sizeof(mjModel));
 
   // set size parameters
-  m->nq = nq;
-  m->nv = nv;
-  m->nu = nu;
-  m->na = na;
-  m->nbody = nbody;
-  m->nbvh = nbvh;
-  m->nbvhstatic = nbvhstatic;
-  m->nbvhdynamic = nbvhdynamic;
-  m->noct = noct;
-  m->njnt = njnt;
-  m->ntree = ntree;
-  m->nM = nM;
-  m->nB = nB;
-  m->nC = nC;
-  m->nD = nD;
-  m->ngeom = ngeom;
-  m->nsite = nsite;
-  m->ncam = ncam;
-  m->nlight = nlight;
-  m->nflex = nflex;
-  m->nflexnode = nflexnode;
-  m->nflexvert = nflexvert;
-  m->nflexedge = nflexedge;
-  m->nflexelem = nflexelem;
-  m->nflexelemdata = nflexelemdata;
-  m->nflexstiffness = nflexstiffness;
-  m->nflexbending = nflexbending;
-  m->nflexelemedge = nflexelemedge;
-  m->nflexshelldata = nflexshelldata;
-  m->nflexevpair = nflexevpair;
-  m->nflextexcoord = nflextexcoord;
-  m->nJfe = nJfe;
-  m->nJfv = nJfv;
-  m->nmesh = nmesh;
-  m->nmeshvert = nmeshvert;
-  m->nmeshnormal = nmeshnormal;
-  m->nmeshtexcoord = nmeshtexcoord;
-  m->nmeshface = nmeshface;
-  m->nmeshgraph = nmeshgraph;
-  m->nmeshpoly = nmeshpoly;
-  m->nmeshpolyvert = nmeshpolyvert;
-  m->nmeshpolymap = nmeshpolymap;
-  m->nskin = nskin;
-  m->nskinvert = nskinvert;
-  m->nskintexvert = nskintexvert;
-  m->nskinface = nskinface;
-  m->nskinbone = nskinbone;
-  m->nskinbonevert = nskinbonevert;
-  m->nhfield = nhfield;
-  m->nhfielddata = nhfielddata;
-  m->ntex = ntex;
-  m->ntexdata = ntexdata;
-  m->nmat = nmat;
-  m->npair = npair;
-  m->nexclude = nexclude;
-  m->neq = neq;
-  m->ntendon = ntendon;
-  m->nJten = nJten;
-  m->nwrap = nwrap;
-  m->nsensor = nsensor;
-  m->nnumeric = nnumeric;
-  m->nnumericdata = nnumericdata;
-  m->ntext = ntext;
-  m->ntextdata = ntextdata;
-  m->ntuple = ntuple;
-  m->ntupledata = ntupledata;
-  m->nkey = nkey;
-  m->nmocap = nmocap;
-  m->nplugin = nplugin;
-  m->npluginattr = npluginattr;
-  m->nuser_body = nuser_body;
-  m->nuser_jnt = nuser_jnt;
-  m->nuser_geom = nuser_geom;
-  m->nuser_site = nuser_site;
-  m->nuser_cam = nuser_cam;
-  m->nuser_tendon = nuser_tendon;
-  m->nuser_actuator = nuser_actuator;
-  m->nuser_sensor = nuser_sensor;
-  m->nnames = nnames;
-  long nnames_map = (long)nbody + njnt + ngeom + nsite + ncam + nlight + nflex + nmesh + nskin +
-                    nhfield + ntex + nmat + npair + nexclude + neq + ntendon + nu + nsensor +
-                    nnumeric + ntext + ntuple + nkey + nplugin;
+#define X(name) m->name = name;
+  MJMODEL_SIZES_LAYOUT
+#undef X
+
+  mjtSize nnames_map = nbody + njnt + ngeom + nsite + ncam + nlight + nflex + nmesh + nskin +
+                       nhfield + ntex + nmat + npair + nexclude + neq + ntendon + nactuator +
+                       nsensor + nnumeric + ntext + ntuple + nkey + nplugin;
   if (nnames_map >= INT_MAX / mjLOAD_MULTIPLE) {
     if (allocate) mju_free(m);
     mju_warning("Invalid model: size of nnames_map is larger than INT_MAX");
     return;
   }
   m->nnames_map = mjLOAD_MULTIPLE * nnames_map;
-  m->npaths = npaths;
 
-  // compute buffer size
-  m->nbuffer = 0;
+  // compute buffer size, including padding to align the first array at any buffer address
+  m->nbuffer = BUFFER_ALIGN - 1;
 #define X(type, name, nr, nc)                                                \
   if (!safeAddToBufferSize(&offset, &m->nbuffer, sizeof(type), m->nr, nc)) { \
     if (allocate) mju_free(m);                                               \
@@ -425,21 +368,7 @@ void mj_makeModel(mjModel** dest,
 mjModel* mj_copyModel(mjModel* dest, const mjModel* src) {
   // allocate new model if needed
   if (!dest) {
-    mj_makeModel(
-        &dest, src->nq, src->nv, src->nu, src->na, src->nbody, src->nbvh, src->nbvhstatic,
-        src->nbvhdynamic, src->noct, src->njnt, src->ntree, src->nM, src->nB, src->nC, src->nD,
-        src->ngeom, src->nsite, src->ncam, src->nlight, src->nflex, src->nflexnode, src->nflexvert,
-        src->nflexedge, src->nflexelem, src->nflexelemdata, src->nflexstiffness,
-        src->nflexbending, src->nflexelemedge, src->nflexshelldata, src->nflexevpair,
-        src->nflextexcoord, src->nJfe, src->nJfv, src->nmesh, src->nmeshvert, src->nmeshnormal,
-        src->nmeshtexcoord, src->nmeshface, src->nmeshgraph, src->nmeshpoly, src->nmeshpolyvert,
-        src->nmeshpolymap, src->nskin, src->nskinvert, src->nskintexvert, src->nskinface,
-        src->nskinbone, src->nskinbonevert, src->nhfield, src->nhfielddata, src->ntex,
-        src->ntexdata, src->nmat, src->npair, src->nexclude, src->neq, src->ntendon, src->nJten,
-        src->nwrap, src->nsensor, src->nnumeric, src->nnumericdata, src->ntext, src->ntextdata,
-        src->ntuple, src->ntupledata, src->nkey, src->nmocap, src->nplugin, src->npluginattr,
-        src->nuser_body, src->nuser_jnt, src->nuser_geom, src->nuser_site, src->nuser_cam,
-        src->nuser_tendon, src->nuser_actuator, src->nuser_sensor, src->nnames, src->npaths);
+    mj_makeModel(&dest, src);
   }
   if (!dest) {
     mjERROR("failed to make mjModel. Invalid sizes.");
@@ -502,63 +431,78 @@ void mjv_copyModel(mjModel* dest, const mjModel* src) {
 
 
 // save model to binary file, or memory buffer of szbuf>0
-void mj_saveModel(const mjModel* m, const char* filename, void* buffer, int buffer_sz) {
-  FILE* fp = 0;
+void mj_saveModel(const mjModel* m, const char* filename, void* buffer, mjtSize buffer_sz) {
   mjtSize ptrbuf = 0;
 
   // standard header
   int header[NHEADER] = {ID, sizeof(mjtNum), getnsize(), mj_version(), getnptr()};
 
-  // open file for writing if no buffer
+  // no buffer: serialize to temporary buffer, then write via resource provider
   if (!buffer) {
-    fp = fopen(filename, "wb");
-    if (!fp) {
-      mju_warning("Could not open file '%s'", filename);
+    mjtSize sz = mj_sizeModel(m);
+    void* tmpbuf = mju_malloc(sz);
+    if (!tmpbuf) {
+      mju_warning("Could not allocate buffer for saving model");
       return;
     }
+    mj_saveModel(m, NULL, tmpbuf, sz);
+
+    mjtSize written = mju_writeResource(filename, tmpbuf, sz, NULL, NULL, 0);
+    if (written != sz) {
+      mju_warning("Could not save model to '%s'", filename);
+    }
+    mju_free(tmpbuf);
+    return;
   }
 
   // write standard header, info, options, buffer (omit pointers)
-  if (fp) {
-    fwrite(header, sizeof(int), NHEADER, fp);
-    #define X(name) fwrite(&m->name, sizeof(m->name), 1, fp);
-    MJMODEL_SIZES
+  bufwrite(header, sizeof(header), buffer_sz, buffer, &ptrbuf);
+  #define X(name) bufwrite(&m->name, sizeof(m->name), buffer_sz, buffer, &ptrbuf);
+  MJMODEL_SIZES
+  #undef X
+  bufwrite((void*)&m->opt, sizeof(mjOption), buffer_sz, buffer, &ptrbuf);
+  bufwrite((void*)&m->vis, sizeof(mjVisual), buffer_sz, buffer, &ptrbuf);
+  bufwrite((void*)&m->stat, sizeof(mjStatistic), buffer_sz, buffer, &ptrbuf);
+  bufwrite(&m->flg_gravcomp, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
+  bufwrite(&m->flg_surfacevel, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
+  bufwrite(&m->flg_adhesion, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
+  {
+    MJMODEL_POINTERS_PREAMBLE(m)
+    #define X(type, name, nr, nc)  \
+      bufwrite((void*)m->name, sizeof(type)*(m->nr)*(nc), buffer_sz, buffer, &ptrbuf);
+    MJMODEL_POINTERS
     #undef X
-    fwrite((void*)&m->opt, sizeof(mjOption), 1, fp);
-    fwrite((void*)&m->vis, sizeof(mjVisual), 1, fp);
-    fwrite((void*)&m->stat, sizeof(mjStatistic), 1, fp);
-    {
-      MJMODEL_POINTERS_PREAMBLE(m)
-      #define X(type, name, nr, nc)  \
-        fwrite((void*)m->name, sizeof(type), (m->nr)*(nc), fp);
-      MJMODEL_POINTERS
-      #undef X
-    }
-  } else {
-    bufwrite(header, sizeof(header), buffer_sz, buffer, &ptrbuf);
-    #define X(name) bufwrite(&m->name, sizeof(m->name), buffer_sz, buffer, &ptrbuf);
-    MJMODEL_SIZES
-    #undef X
-    bufwrite((void*)&m->opt, sizeof(mjOption), buffer_sz, buffer, &ptrbuf);
-    bufwrite((void*)&m->vis, sizeof(mjVisual), buffer_sz, buffer, &ptrbuf);
-    bufwrite((void*)&m->stat, sizeof(mjStatistic), buffer_sz, buffer, &ptrbuf);
-    {
-      MJMODEL_POINTERS_PREAMBLE(m)
-      #define X(type, name, nr, nc)  \
-        bufwrite((void*)m->name, sizeof(type)*(m->nr)*(nc), buffer_sz, buffer, &ptrbuf);
-      MJMODEL_POINTERS
-      #undef X
-    }
-  }
-
-  if (fp) {
-    fclose(fp);
   }
 }
 
 
+// copy the sizes in MJMODEL_SIZES_RUNTIME read from a binary model to a model allocated with
+// the other sizes, and check that all sizes match; return null if valid, error message otherwise
+static const char* setRuntimeSizes(mjModel* m, const mjModel* sizes) {
+  // the sizes which do not affect the model buffer are the only ones copied from the file
+#define X(name)                                             \
+  if (!validSize(offsetof(mjModel, name), sizes->name)) {   \
+    return "Corrupted model, " #name " is out of range";    \
+  }                                                         \
+  m->name = sizes->name;
+  MJMODEL_SIZES_RUNTIME
+#undef X
+
+  // the sizes set by mj_makeModel define the layout of the buffer, they are never overwritten:
+  // every size in the model must now match the file, including the computed nnames_map and nbuffer
+#define X(name)                                             \
+  if (m->name != sizes->name) {                             \
+    return "Corrupted model, wrong " #name " field";        \
+  }
+  MJMODEL_SIZES
+#undef X
+
+  return NULL;
+}
+
+
 // load binary MJB model
-mjModel* mj_loadModelBuffer(const void* buffer, int buffer_sz) {
+mjModel* mj_loadModelBuffer(const void* buffer, mjtSize buffer_sz) {
   mjtSize ptrbuf = 0;
   mjModel *m = 0;
 
@@ -606,23 +550,21 @@ mjModel* mj_loadModelBuffer(const void* buffer, int buffer_sz) {
   }
 
   // read mjModel construction fields
-  mjtSize sizes[256];
-  bufread(sizes, sizeof(mjtSize)*nsize, buffer_sz, buffer, &ptrbuf);
+  mjtSize raw_sizes[256];
+  bufread(raw_sizes, sizeof(mjtSize)*nsize, buffer_sz, buffer, &ptrbuf);
+
+  // copy the sizes to an mjModel struct, only its sizes are used
+  mjModel sizes;
+  memset(&sizes, 0, sizeof(mjModel));
+  {
+    int int_idx = 0;
+#define X(name) sizes.name = raw_sizes[int_idx++];
+    MJMODEL_SIZES
+#undef X
+  }
 
   // allocate new mjModel
-  mj_makeModel(&m,
-               sizes[0],  sizes[1],  sizes[2],  sizes[3],  sizes[4],  sizes[5],  sizes[6],
-               sizes[7],  sizes[8],  sizes[9],  sizes[10], sizes[11], sizes[12], sizes[13],
-               sizes[14], sizes[15], sizes[16], sizes[17], sizes[18], sizes[19], sizes[20],
-               sizes[21], sizes[22], sizes[23], sizes[24], sizes[25], sizes[26], sizes[27],
-               sizes[28], sizes[29], sizes[30], sizes[31], sizes[32], sizes[33], sizes[34],
-               sizes[35], sizes[36], sizes[37], sizes[38], sizes[39], sizes[40], sizes[41],
-               sizes[42], sizes[43], sizes[44], sizes[45], sizes[46], sizes[47], sizes[48],
-               sizes[49], sizes[50], sizes[51], sizes[52], sizes[53], sizes[54], sizes[55],
-               sizes[56], sizes[57], sizes[58], sizes[59], sizes[60], sizes[61], sizes[62],
-               sizes[63], sizes[64], sizes[65], sizes[66], sizes[67], sizes[68], sizes[69],
-               sizes[70], sizes[71], sizes[72], sizes[73], sizes[74], sizes[75], sizes[76],
-               sizes[77], sizes[78], sizes[79]);
+  mj_makeModel(&m, &sizes);
 
   // mj_makeModel may fail if the input buffer has invalid sizes
   if (!m) {
@@ -630,34 +572,31 @@ mjModel* mj_loadModelBuffer(const void* buffer, int buffer_sz) {
     return NULL;
   }
 
-  // check buffer size (last mjtSize field is nbuffer)
-  if (m->nbuffer != sizes[nsize-1]) {
-    mju_warning("Corrupted model, wrong nbuffer field");
+  // set the remaining sizes, check all of them against the file
+  const char* sizeError = setRuntimeSizes(m, &sizes);
+  if (sizeError) {
+    mju_warning("%s", sizeError);
     mj_deleteModel(m);
     return NULL;
   }
 
-  // set integer fields
-  {
-    int int_idx = 0;
-    #define X(name) \
-        m->name = sizes[int_idx++];
-    MJMODEL_SIZES
-    #undef X
-  }
-
   // read options and buffer
-  if (ptrbuf + sizeof(mjOption) + sizeof(mjVisual) + sizeof(mjStatistic) > buffer_sz) {
+  if (ptrbuf + sizeof(mjOption) + sizeof(mjVisual) + sizeof(mjStatistic) +
+      sizeof(mjtBool) * 3 > buffer_sz) {
     mju_warning("Truncated model file - ran out of data while reading structs");
+    mj_deleteModel(m);
     return NULL;
   }
   bufread((void*)&m->opt, sizeof(mjOption), buffer_sz, buffer, &ptrbuf);
   bufread((void*)&m->vis, sizeof(mjVisual), buffer_sz, buffer, &ptrbuf);
   bufread((void*)&m->stat, sizeof(mjStatistic), buffer_sz, buffer, &ptrbuf);
+  bufread(&m->flg_gravcomp, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
+  bufread(&m->flg_surfacevel, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
+  bufread(&m->flg_adhesion, sizeof(mjtBool), buffer_sz, buffer, &ptrbuf);
   {
     MJMODEL_POINTERS_PREAMBLE(m)
     #define X(type, name, nr, nc)                                           \
-      if (ptrbuf + sizeof(type) * (m->nr) * (nc) > buffer_sz) {             \
+      if (buffer_sz - ptrbuf < sizeof(type) * (m->nr) * (nc)) {             \
         mju_warning(                                                        \
             "Truncated model file - ran out of data while reading " #name); \
         mj_deleteModel(m);                                                  \
@@ -703,7 +642,8 @@ mjtSize mj_sizeModel(const mjModel* m) {
     + sizeof(mjtSize)*getnsize()
     + sizeof(mjOption)
     + sizeof(mjVisual)
-    + sizeof(mjStatistic));
+    + sizeof(mjStatistic)
+    + sizeof(mjtBool)*3);
 
   MJMODEL_POINTERS_PREAMBLE(m)
 #define X(type, name, nr, nc)         \
@@ -998,14 +938,17 @@ static void mj_setPtrData(const mjModel* m, mjData* d) {
   MJDATA_POINTERS
 #undef X
 
-  // check size
-  ptrdiff_t sz = ptr - (char*)d->buffer;
+  // check size, nbuffer includes the largest possible padding before the first array
+  ptrdiff_t sz = ptr - (char*)d->buffer - SKIP((intptr_t)d->buffer) + BUFFER_ALIGN - 1;
   if (d->nbuffer != sz) {
     mjERROR(
         "mjData buffer size mismatch, "
         "expected size: %" PRIu64 ",  actual size: %td",
         d->nbuffer, sz);
   }
+
+  // poison unused bytes at the end of the buffer
+  ASAN_POISON_MEMORY_REGION(ptr, PTRDIFF((char*)d->buffer + d->nbuffer, ptr));
 
   // zero-initialize arena pointers
 #define X(type, name, nr, nc) d->name = NULL;
@@ -1016,25 +959,45 @@ static void mj_setPtrData(const mjModel* m, mjData* d) {
 }
 
 
-// initialize plugins, copy into d (required for deletion)
-void mj_initPlugin(const mjModel* m, mjData* d) {
+// initialize plugins, copy into d (required for deletion); if an init callback fails, destroy
+// the instances already initialized and return the id of the failed instance, otherwise -1
+int mj_initPlugin(const mjModel* m, mjData* d) {
   d->nplugin = m->nplugin;
   for (int i = 0; i < m->nplugin; ++i) {
     d->plugin[i] = m->plugin[i];
+    d->plugin_data[i] = 0;
     const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[i]);
     if (plugin->init && plugin->init(m, d, i) < 0) {
-      mju_free(d->buffer);
-      mju_free(d->arena);
-      mju_free(d);
-      mjERROR("plugin->init failed for plugin id %d", i);
+      // destroy previously initialized instances
+      for (int j=0; j < i; j++) {
+        const mjpPlugin* prev = mjp_getPluginAtSlot(d->plugin[j]);
+        if (prev->destroy) {
+          prev->destroy(d, j);
+        }
+      }
+      d->nplugin = 0;
+      return i;
     }
+  }
+  return -1;
+}
+
+
+// initialize plugins of mjData allocated by the caller, free it and error on failure
+static void initPluginOrFree(const mjModel* m, mjData* d) {
+  int failed = mj_initPlugin(m, d);
+  if (failed >= 0) {
+    mju_free(d->buffer);
+    mju_free(d->arena);
+    mju_free(d);
+    mjERROR("plugin->init failed for plugin id %d", failed);
   }
 }
 
 
 // free mjData memory without destroying the struct
 static void freeDataBuffers(mjData* d) {
-#ifdef ADDRESS_SANITIZER
+#ifdef mjUSEASAN
     // raise an error if there's a dangling stack frame
     mj_freeStack(d);
 #endif
@@ -1056,10 +1019,12 @@ void mj_makeRawData(mjData** dest, const mjModel* m) {
   intptr_t offset = 0;
   int allocate = *dest ? 0 : 1;
   mjData* d = NULL;
+  uintptr_t save_threadpool = 0;
 
   // allocate mjData
   if (!allocate) {
     d = *dest;
+    save_threadpool = d->threadpool;
     freeDataBuffers(d);
   } else {
     d = (mjData*) mju_malloc(sizeof(mjData));
@@ -1072,8 +1037,8 @@ void mj_makeRawData(mjData** dest, const mjModel* m) {
   // prevent spurious timing print from mj_resetData before _resetData zeroes the struct
   d->timer[mjTIMER_STEP].number = 0;
 
-  // compute buffer size
-  d->nbuffer = 0;
+  // compute buffer size, including padding to align the first array at any buffer address
+  d->nbuffer = BUFFER_ALIGN - 1;
   d->buffer = d->arena = NULL;
 #define X(type, name, nr, nc)                                                \
   if (!safeAddToBufferSize(&offset, &d->nbuffer, sizeof(type), m->nr, nc)) { \
@@ -1106,17 +1071,16 @@ void mj_makeRawData(mjData** dest, const mjModel* m) {
   // set pointers into buffer
   mj_setPtrData(m, d);
 
-  // clear threadpool
-  d->threadpool = 0;
+  // preserve or clear threadpool
+  d->threadpool = save_threadpool;
   d->threadlock = 0;
 
   // clear nplugin (overwritten by _initPlugin)
   d->nplugin = 0;
 
-  // set awake array sizes to default (all awake)
-  d->ntree_awake = m->ntree;
-  d->nbody_awake = d->nparent_awake = m->nbody;
-  d->nv_awake = m->nv;
+  // set all trees awake, treat static bodies as awake: plugin init can call mj_kinematics
+  mju_fillInt(d->tree_asleep, kAwake, m->ntree);
+  mj_updateSleepInit(m, d, /*flg_staticawake*/ 1);
 
   // copy pointer if allocated here
   if (allocate) {
@@ -1130,7 +1094,7 @@ mjData* mj_makeData(const mjModel* m) {
   mjData* d = NULL;
   mj_makeRawData(&d, m);
   if (d) {
-    mj_initPlugin(m, d);
+    initPluginOrFree(m, d);
     mj_resetData(m, d);
   }
   return d;
@@ -1146,7 +1110,7 @@ mjData* mj_copyDataVisual(mjData* dest, const mjModel* m, const mjData* src, int
   // allocate new data if needed
   if (!dest) {
     mj_makeRawData(&dest, m);
-    mj_initPlugin(m, dest);
+    initPluginOrFree(m, dest);
   }
 
   // check sizes
@@ -1165,10 +1129,12 @@ mjData* mj_copyDataVisual(mjData* dest, const mjModel* m, const mjData* src, int
   // save pointers, copy everything, restore pointers
   save_buffer = dest->buffer;
   save_arena = dest->arena;
+  uintptr_t save_threadpool = dest->threadpool;
   *dest = *src;
   dest->buffer = save_buffer;
   dest->arena = save_arena;
-  dest->threadpool = 0;
+  dest->threadpool = save_threadpool;
+  dest->threadlock = 0;
   mj_setPtrData(m, dest);
 
   // save plugin_data, since the X macro copying block below will override it
@@ -1282,20 +1248,82 @@ mjData* mjv_copyData(mjData* dest, const mjModel* m, const mjData* src) {
 }
 
 
-// clear data, set defaults
+// number of position and velocity coordinates for each joint type
+const int nPOS[4] = {7, 4, 1, 1};
+const int nVEL[4] = {6, 3, 1, 1};
+
+
+// initialize plastic state from model spring references
+void mj_resetPlastic(const mjModel* m, mjData* d) {
+  if (!m->nplastic) {
+    return;
+  }
+  if (m->qpos_spring && m->jnt_plasticadr) {
+    for (int j=0; j < m->njnt; j++) {
+      int adr = m->jnt_plasticadr[j];
+      if (adr >= 0) {
+        mju_copy(d->plastic + adr, m->qpos_spring + m->jnt_qposadr[j], nPOS[m->jnt_type[j]]);
+      }
+    }
+  }
+  if (m->tendon_lengthspring && m->tendon_plasticadr) {
+    for (int i=0; i < m->ntendon; i++) {
+      int adr = m->tendon_plasticadr[i];
+      if (adr >= 0) {
+        mju_copy(d->plastic + adr, m->tendon_lengthspring + 2*i, 2);
+      }
+    }
+  }
+  if (m->flex_plasticadr) {
+    for (int f=0; f < m->nflex; f++) {
+      int adr = m->flex_plasticadr[f];
+      if (adr >= 0) {
+        int dim = m->flex_dim[f];
+        int n = 0;
+        if (m->flex_interp[f] > 0) {
+          n = 6 * m->flex_cellnum[3*f+0] * m->flex_cellnum[3*f+1] * m->flex_cellnum[3*f+2];
+        } else if (m->flex_interp[f] < 0) {
+          int cx = m->flex_cellnum[3*f+0];
+          int cy = m->flex_cellnum[3*f+1];
+          int cz = m->flex_cellnum[3*f+2];
+          n = 3 * 2 * (cy*cz + cx*cz + cx*cy);
+        } else if (dim == 1) {
+          n = mj_rodStateSize(m, f);
+        } else {
+          if (m->flex_plasticmode[f] & 2) {
+            n += (dim == 2 ? 3 : 6) * m->flex_elemnum[f];
+          }
+          if (m->flex_plasticmode[f] & 1) {
+            n += m->flex_edgenum[f];
+          }
+        }
+        mju_zero(d->plastic + adr, n);
+        if (d->flex_hessian_valid) {
+          d->flex_hessian_valid[f] = 0;
+        }
+      }
+    }
+  }
+}
+
+
+// clear data, set defaults; must not call mju_error (warn instead), as callers rely on
+// mj_resetData as an infallible recovery path to restore a valid mjData after a trapped error
 static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
-  // error early if history buffers cannot be initialized
+  // warn if history buffers cannot be initialized
   mjtNum dt = m->opt.timestep;
   if (m->nhistory && dt <= 0) {
-    mjERROR("history buffers require positive timestep, got %g", dt);
+    mju_warning("history buffers require positive timestep, got %g", dt);
   }
 
   //------------------------------ save plugin state and data
-  mjtNum* plugin_state;
-  uintptr_t* plugindata;
+  mjtNum* plugin_state = NULL;
+  uintptr_t* plugindata = NULL;
   if (d->nplugin) {
-    plugin_state = mju_malloc(sizeof(mjtNum) * m->npluginstate);
-    memcpy(plugin_state, d->plugin_state, sizeof(mjtNum) * m->npluginstate);
+    if (m->npluginstate) {
+      plugin_state = mju_malloc(sizeof(mjtNum) * m->npluginstate);
+      memcpy(plugin_state, d->plugin_state, sizeof(mjtNum) * m->npluginstate);
+    }
     plugindata = mju_malloc(sizeof(uintptr_t) * m->nplugin);
     memcpy(plugindata, d->plugin_data, sizeof(uintptr_t) * m->nplugin);
   }
@@ -1303,16 +1331,15 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   //------------------------------ clear header
 
   // clear stack pointer
-  if (!d->threadpool) {
-    d->pstack = 0;
-  }
+  d->pstack = 0;
   d->pbase = 0;
+  d->threadlock = 0;
 
   // clear arena pointers
   d->parena = 0;
 
   // poison the entire arena+stack memory region when built with asan
-#ifdef ADDRESS_SANITIZER
+#ifdef mjUSEASAN
   ASAN_POISON_MEMORY_REGION(d->arena, d->narena);
 #endif
 
@@ -1350,6 +1377,14 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   d->nA = 0;
   d->nisland = 0;
   d->nidof = 0;
+  d->efm_active = 0;
+  d->nefmK = 0;
+  d->nefmcon = 0;
+  d->nefmconK = 0;
+  d->nefmT = 0;
+  d->nefmA = 0;
+  d->nefmdof = 0;
+  d->nefmL = 0;
 
   // clear global properties
   d->time = 0;
@@ -1364,7 +1399,7 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   //------------------------------ clear buffer, set defaults
 
   // fill buffer with debug_value (normally 0)
-#ifdef ADDRESS_SANITIZER
+#ifdef mjUSEASAN
   {
     #define X(type, name, nr, nc) memset(d->name, (int)debug_value, sizeof(type)*(m->nr)*(nc));
     MJDATA_POINTERS
@@ -1383,7 +1418,8 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   mju_zero(d->qpos, m->nq);
   mju_zero(d->qvel, m->nv);
   mju_zero(d->act, m->na);
-  mju_zero(d->ctrl, m->nu);
+  mju_zero(d->plastic, m->nplastic);
+  mj_resetCtrl(m, d);
   for (int i=0; i < m->neq; i++) d->eq_active[i] = m->eq_active0[i];
   mju_zero(d->qfrc_applied, m->nv);
   mju_zero(d->xfrc_applied, 6*m->nbody);
@@ -1393,9 +1429,12 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   mju_zero(d->userdata, m->nuserdata);
   mju_zero(d->mocap_pos, 3*m->nmocap);
   mju_zero(d->mocap_quat, 4*m->nmocap);
+  mju_zero(d->flexvert_lambda, m->nflexvert);
+  mju_zeroInt(d->flexvert_conage, m->nflexvert);
+  memset(d->flex_hessian_valid, 0, m->nflex * sizeof(mjtBool));
 
   // initialize ctrl history buffers: timestamps at [-n*dt, ..., -dt]
-  for (int i = 0; i < m->nu; i++) {
+  for (int i = 0; i < m->nactuator; i++) {
     int n = m->actuator_history[2*i];
     if (n > 0) {
       mjtNum* buf = d->history + m->actuator_historyadr[i];
@@ -1406,9 +1445,15 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
         times[j] = -(n-j)*dt;
       }
 
-      // clear values
+      // clear values (or set identity quaternion for quat inputs)
       mjtNum* values = buf + 2 + n;
-      mju_zero(values, n);
+      int dim = m->actuator_ctrlnum[i];
+      mju_zero(values, n*dim);
+      if (m->actuator_gaintype[i] == mjGAIN_SO3 && m->actuator_ctrlspec[i] == mjCHART_QUAT) {
+        for (int j = 0; j < n; j++) {
+          values[4*j] = 1;
+        }
+      }
     }
   }
 
@@ -1422,16 +1467,44 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
       mjtNum* buf = d->history + m->sensor_historyadr[i];
 
       // user slot: last compute time (phase=0 means -period, i.e. first compute at t=0)
-      buf[0] = (period > 0) ? (phase == 0 ? -period : phase) : -dt;
+      mjtNum t0 = (phase == 0) ? -period : phase;
+      buf[0] = (period > 0) ? t0 : -dt;
       buf[1] = n - 1;  // cursor: newest at logical index n-1
 
       mjtNum* times = buf + 2;
       if (period > 0) {
-        // samples spaced at period intervals, rounded up to dt grid
-        mjtNum t0 = (phase == 0) ? -period : phase;
-        for (int j = 0; j < n; j++) {
-          mjtNum continuous_t = t0 - (n-1-j)*period;
-          times[j] = mju_ceil(continuous_t / dt) * dt;
+        if (dt <= 0) {
+          for (int j = 0; j < n; j++) {
+            times[j] = t0 - (n-1-j)*period;
+          }
+        } else if (period <= dt) {
+          // sub-timestep or equal period: exact integer dt grid
+          int offset = (phase == 0) ? n : n - 1;
+          for (int j = 0; j < n; j++) {
+            times[j] = -(offset-j)*dt;
+          }
+        } else {
+          // samples spaced at period intervals, rounded up to dt grid
+          // relative near-integer snap and k >= next_k clamp are floating-point safety nets
+          mjtNum next_k = 0;
+#ifdef mjUSESINGLE
+          const mjtNum reltol = 1e-6f;
+#else
+          const mjtNum reltol = 1e-12;
+#endif
+          for (int j = n - 1; j >= 0; j--) {
+            mjtNum r = (t0 - (n-1-j)*period) / dt;
+            mjtNum r_round = mju_floor(r + 0.5);
+            if (mju_abs(r - r_round) <= reltol * mju_max(1, mju_abs(r))) {
+              r = r_round;
+            }
+            mjtNum k = mju_ceil(r);
+            if (j < n - 1 && k >= next_k) {
+              k = next_k - 1;
+            }
+            times[j] = k * dt;
+            next_k = k;
+          }
         }
       } else {
         // no period: timestamps at [-n*dt, ..., -dt]
@@ -1446,15 +1519,33 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
     }
   }
 
-  // zero out qM, special case because scattering from M skips simple body off-diagonals
-  mju_zero(d->qM, m->nM);
-
   // copy qpos0 from model
   if (m->qpos0) {
     mju_copy(d->qpos, m->qpos0, m->nq);
   }
 
-  static int kAwake = -(1+mjMINAWAKE);  // tree_asleep value for fully awake tree
+  // initialize plastic state from model spring references
+  mj_resetPlastic(m, d);
+
+  // restore pluginstate and plugindata
+  if (d->nplugin) {
+    if (m->npluginstate) {
+      memcpy(d->plugin_state, plugin_state, sizeof(mjtNum) * m->npluginstate);
+      mju_free(plugin_state);
+    }
+    memcpy(d->plugin_data, plugindata, sizeof(uintptr_t) * m->nplugin);
+    mju_free(plugindata);
+
+    // restore the plugin array back into d and reset the instances
+    for (int i = 0; i < m->nplugin; ++i) {
+      d->plugin[i] = m->plugin[i];
+      const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[i]);
+      if (plugin->reset) {
+        plugin->reset(m, &d->plugin_state[m->plugin_stateadr[i]],
+                      (void*)(d->plugin_data[i]), i);
+      }
+    }
+  }
 
   // set all trees to awake
   mju_fillInt(d->tree_asleep, kAwake, m->ntree);
@@ -1490,26 +1581,23 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
 
       int nslept = mj_sleep(m, d);
 
-      // raise error if any failed to sleep
+      // warn if any failed to sleep, leave them awake
       if (nslept != num_asleep_init) {
-        // find root body of the first tree that could not be slept
+        // find root body of the first tree that could not be slept, wake the others
         int root = -1;
         for (int i=0; i < m->ntree; i++) {
           if (m->tree_sleep_policy[i] == mjSLEEP_INIT && d->tree_asleep[i] < 0) {
-            root = m->tree_bodyadr[i];
-            break;
+            if (root < 0) root = m->tree_bodyadr[i];
+            d->tree_asleep[i] = kAwake;
           }
         }
 
-        // free all memory held by d just before aborting
-        mj_deleteData(d);
-
-        // raise error and abort
+        // warn and continue
         const char* hasname = mj_id2name(m, mjOBJ_BODY, root);
         const char* name = hasname ? hasname : "";
-        mjERROR("%d trees were marked as sleep='init' but only %d could be slept.\n"
-                "Body '%s' (id=%d) is the root of the first tree that could not be slept.",
-                num_asleep_init, nslept, name, root);
+        mju_warning("%d trees were marked as sleep='init' but only %d could be slept. "
+                    "Body '%s' (id=%d) is the root of the first tree that could not be slept.",
+                    num_asleep_init, nslept, name, root);
       }
 
       // clear arrays to avoid MSAN errors upon mid-step wake
@@ -1543,24 +1631,6 @@ static void _resetData(const mjModel* m, mjData* d, unsigned char debug_value) {
   // check consistency of sparse matrix representations
   checkDBSparse(m);
 
-  // restore pluginstate and plugindata
-  if (d->nplugin) {
-    memcpy(d->plugin_state, plugin_state, sizeof(mjtNum) * m->npluginstate);
-    mju_free(plugin_state);
-    memcpy(d->plugin_data, plugindata, sizeof(uintptr_t) * m->nplugin);
-    mju_free(plugindata);
-
-    // restore the plugin array back into d and reset the instances
-    for (int i = 0; i < m->nplugin; ++i) {
-      d->plugin[i] = m->plugin[i];
-      const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[i]);
-      if (plugin->reset) {
-        plugin->reset(m, &d->plugin_state[m->plugin_stateadr[i]],
-                      (void*)(d->plugin_data[i]), i);
-      }
-    }
-  }
-
   // copy signature from model
   d->signature = m->signature;
 }
@@ -1582,32 +1652,39 @@ static void mj_logTimingDiagnostics(const mjData* d) {
   int pos = 0;
   mjtNum components = 0;
 
+#define MJ_APPEND_TIMING(...) \
+  do { \
+    if (pos < (int)sizeof(buf) - 1) { \
+      int n = snprintf(buf + pos, sizeof(buf) - pos, __VA_ARGS__); \
+      if (n > 0) { \
+        pos = mjMIN((int)sizeof(buf) - 1, pos + n); \
+      } \
+    } \
+  } while (0)
+
   for (int i = mjTIMER_POSITION; i <= mjTIMER_ADVANCE; i++) {
     if (d->timer[i].number > 0) {
       mjtNum istep = d->timer[i].duration / d->timer[i].number;
       components += istep;
-      pos += snprintf(buf + pos, sizeof(buf) - pos,
-                      "%s  %-15s %8.1f  (%5.1f%%)",
-                      pos > 0 ? "\n" : "",
-                      mjTIMERSTRING[i], istep * 1000, 100 * istep / tstep);
+      MJ_APPEND_TIMING("%s  %-15s %8.1f  (%5.1f%%)",
+                       pos > 0 ? "\n" : "",
+                       mjTIMERSTRING[i], istep * 1000, 100 * istep / tstep);
 
       // position sub-breakdown
       if (i == mjTIMER_POSITION) {
         for (int p = mjTIMER_POS_KINEMATICS; p <= mjTIMER_POS_PROJECT; p++) {
           if (d->timer[p].number > 0) {
             mjtNum pstep = d->timer[p].duration / d->timer[p].number;
-            pos += snprintf(buf + pos, sizeof(buf) - pos,
-                            "\n    %-13s %8.1f  (%5.1f%%)",
-                            mjTIMERSTRING[p] + 4, pstep * 1000, 100 * pstep / tstep);
+            MJ_APPEND_TIMING("\n    %-13s %8.1f  (%5.1f%%)",
+                             mjTIMERSTRING[p] + 4, pstep * 1000, 100 * pstep / tstep);
 
             // collision sub-breakdown
             if (p == mjTIMER_POS_COLLISION) {
               for (int c = mjTIMER_COL_BROAD; c <= mjTIMER_COL_NARROW; c++) {
                 if (d->timer[c].number > 0) {
                   mjtNum cstep = d->timer[c].duration / d->timer[c].number;
-                  pos += snprintf(buf + pos, sizeof(buf) - pos,
-                                  "\n      %-11s %8.1f  (%5.1f%%)",
-                                  mjTIMERSTRING[c] + 4, cstep * 1000, 100 * cstep / tstep);
+                  MJ_APPEND_TIMING("\n      %-11s %8.1f  (%5.1f%%)",
+                                   mjTIMERSTRING[c] + 4, cstep * 1000, 100 * cstep / tstep);
                 }
               }
             }
@@ -1618,20 +1695,31 @@ static void mj_logTimingDiagnostics(const mjData* d) {
   }
 
   mjtNum other = tstep - components;
-  pos += snprintf(buf + pos, sizeof(buf) - pos,
-                  "%s  %-15s %8.1f  (%5.1f%%)",
-                  pos > 0 ? "\n" : "",
-                  "other", other * 1000, 100 * other / tstep);
+  MJ_APPEND_TIMING("%s  %-15s %8.1f  (%5.1f%%)",
+                   pos > 0 ? "\n" : "",
+                   "other", other * 1000, 100 * other / tstep);
 
-  pos += snprintf(buf + pos, sizeof(buf) - pos,
-                  "%s  %-15s %8.1f",
-                  pos > 0 ? "\n" : "",
-                  "total", tstep * 1000);
+  MJ_APPEND_TIMING("%s  %-15s %8.1f",
+                   pos > 0 ? "\n" : "",
+                   "total", tstep * 1000);
+
+#undef MJ_APPEND_TIMING
 
   mjLogMessage msg = {.level = mjLOG_INFO, .topic = mjTOPIC_TIME_STP, .body = buf};
   snprintf(msg.subject, sizeof(msg.subject),
            "average time per step (%d steps, units: \u00B5s)", nstep);
   mju_message(&msg);
+}
+
+
+// set ctrl to neutral values: zero, except quaternion inputs which reset to the identity
+void mj_resetCtrl(const mjModel* m, mjData* d) {
+  mju_zero(d->ctrl, m->nu);
+  for (int i=0; i < m->nactuator; i++) {
+    if (m->actuator_gaintype[i] == mjGAIN_SO3 && m->actuator_ctrlspec[i] == mjCHART_QUAT) {
+      d->ctrl[m->actuator_ctrladr[i]] = 1;
+    }
+  }
 }
 
 
@@ -1653,17 +1741,24 @@ void mj_resetDataDebug(const mjModel* m, mjData* d, unsigned char debug_value) {
 
 // Reset data. If 0 <= key < nkey, set fields from specified keyframe.
 void mj_resetDataKeyframe(const mjModel* m, mjData* d, int key) {
+  // emit step timing diagnostics before timers are cleared
+  mj_logTimingDiagnostics(d);
+
   _resetData(m, d, 0);
 
   // copy keyframe data if key is valid
   if (key >= 0 && key < m->nkey) {
     d->time = m->key_time[key];
+
+    // sleep='init' trees with displaced key_qpos or nonzero key_qvel are left for
+    // mj_kinematics and mj_wake to wake on the next forward pass
     mju_copy(d->qpos, m->key_qpos+key*m->nq, m->nq);
     mju_copy(d->qvel, m->key_qvel+key*m->nv, m->nv);
     mju_copy(d->act,  m->key_act+ key*m->na, m->na);
     mju_copy(d->mocap_pos,  m->key_mpos+key*3*m->nmocap, 3*m->nmocap);
     mju_copy(d->mocap_quat, m->key_mquat+key*4*m->nmocap, 4*m->nmocap);
     mju_copy(d->ctrl, m->key_ctrl+key*m->nu, m->nu);
+    mju_copy(d->plastic, m->key_plastic+key*m->nplastic, m->nplastic);
   }
 }
 
@@ -1678,21 +1773,19 @@ void mj_deleteData(mjData* d) {
 }
 
 
-// number of position and velocity coordinates for each joint type
-const int nPOS[4] = {7, 4, 1, 1};
-const int nVEL[4] = {6, 3, 1, 1};
+// return the number of values written by sensor i, -1 if its type or its object type is invalid;
+// assumes that sensor_objid was validated and that the sensor is not a plugin
+static mjtSize sensorSize(const mjModel* m, int i) {
+  int objtype = m->sensor_objtype[i];
+  int objid = m->sensor_objid[i];
+  int dataspec = m->sensor_intprm[i*mjNSENS];
 
-static int sensorSize(mjtSensor sensor_type, int sensor_dim) {
-  switch (sensor_type) {
+  switch ((mjtSensor) m->sensor_type[i]) {
   case mjSENS_TOUCH:
-  case mjSENS_RANGEFINDER:
   case mjSENS_JOINTPOS:
   case mjSENS_JOINTVEL:
   case mjSENS_TENDONPOS:
   case mjSENS_TENDONVEL:
-  case mjSENS_ACTUATORPOS:
-  case mjSENS_ACTUATORVEL:
-  case mjSENS_ACTUATORFRC:
   case mjSENS_JOINTACTFRC:
   case mjSENS_TENDONACTFRC:
   case mjSENS_JOINTLIMITPOS:
@@ -1739,10 +1832,48 @@ static int sensorSize(mjtSensor sensor_type, int sensor_dim) {
   case mjSENS_FRAMEQUAT:
     return 4;
 
-  case mjSENS_CONTACT:
+  case mjSENS_ACTUATORPOS:
+  case mjSENS_ACTUATORVEL:
+  case mjSENS_ACTUATORFRC:
+    // one value per output of the actuator
+    return (objtype == mjOBJ_ACTUATOR) ? m->actuator_outnum[objid] : -1;
+
+  case mjSENS_RANGEFINDER:
+    // one ray for a site, one ray per pixel for a camera
+    if (dataspec <= 0 || dataspec >= (1 << mjNRAYDATA)) {
+      return -1;
+    }
+    if (objtype == mjOBJ_SITE) {
+      return mju_raydataSize(dataspec);
+    } else if (objtype == mjOBJ_CAMERA) {
+      // 3 values per pixel are allocated on the stack, their number must fit in an int,
+      // as must the number of values of the sensor
+      mjtSize npixel = boundedProduct(m->cam_resolution[2*objid], m->cam_resolution[2*objid+1],
+                                      INT_MAX / 3);
+      return boundedProduct(npixel, mju_raydataSize(dataspec), INT_MAX);
+    }
+    return -1;
+
+  case mjSENS_CONTACT: {
+    // a number of slots, each with the fields in the data specification: at least one
+    int nslot = m->sensor_intprm[i*mjNSENS+2];
+    if (dataspec <= 0 || dataspec >= (1 << mjNCONDATA) || nslot <= 0) {
+      return -1;
+    }
+    return boundedProduct(nslot, mju_condataSize(dataspec), INT_MAX);
+  }
+
   case mjSENS_TACTILE:
+    // 3 values per vertex of the mesh, with a geom reference
+    if (objtype != mjOBJ_MESH || m->sensor_reftype[i] != mjOBJ_GEOM ||
+        m->sensor_refid[i] < 0 || m->mesh_vertnum[objid] <= 0) {
+      return -1;
+    }
+    return 3*(mjtSize)m->mesh_vertnum[objid];
+
   case mjSENS_USER:
-    return sensor_dim;
+    // the size is defined by sensor_dim
+    return m->sensor_dim[i];
 
   case mjSENS_PLUGIN:
     return -1;
@@ -1799,7 +1930,7 @@ static int numObjects(const mjModel* m, mjtObj objtype) {
   case mjOBJ_TENDON:
     return m->ntendon;
   case mjOBJ_ACTUATOR:
-    return m->nu;
+    return m->nactuator;
   case mjOBJ_SENSOR:
     return m->nsensor;
   case mjOBJ_NUMERIC:
@@ -1816,6 +1947,858 @@ static int numObjects(const mjModel* m, mjtObj objtype) {
     return -2;
   }
   return -2;
+}
+
+
+// validate CSR sparse matrix structure; return 0 if valid, error code otherwise
+//   1: rownnz out of bounds
+//   2: rowadr out of bounds
+//   3: colind out of bounds or unsorted
+static int validateSparse(int nrows, int ncols, mjtSize nnz,
+                          const int* rownnz, const int* rowadr, const int* colind,
+                          int strict) {
+  for (int r=0; r < nrows; r++) {
+    int nnz_r = rownnz[r];
+    if (nnz_r < 0 || nnz_r > ncols) {
+      return 1;
+    }
+    int adr_r = rowadr[r];
+    if (!validRange(adr_r, nnz_r, nnz)) {
+      return 2;
+    }
+    for (int k=0; k < nnz_r; k++) {
+      int col = colind[adr_r+k];
+      if (col < 0 || col >= ncols) {
+        return 3;
+      }
+      if (k > 0) {
+        int prev = colind[adr_r+k-1];
+        if (strict ? (col <= prev) : (col < prev)) {
+          return 3;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+
+// validate a history buffer with nsample samples of dimension dim at address adr,
+// return null if valid, error message otherwise
+static const char* validateHistory(int nsample, int dim, int adr, mjtSize nhistory) {
+  if (nsample < 0) {
+    return "Invalid model: negative number of history samples.";
+  }
+
+  // layout is [user, cursor, times(nsample), values(nsample*dim)]
+  if (nsample > 0 && !validRange(adr, 2 + (mjtSize)nsample + (mjtSize)nsample*dim, nhistory)) {
+    return "Invalid model: history address out of bounds.";
+  }
+  return NULL;
+}
+
+
+// return an upper bound on the number of non-zeros written to actuator_moment by mj_transmission,
+// -1 if a transmission or the output rows of an actuator are invalid: each actuator has as many
+// output rows as its transmission writes, with no gaps between actuators;
+// assumes that the other references of the model were already validated
+static mjtSize momentSize(const mjModel* m) {
+  int nv = m->nv;
+  mjtSize count = 0, outadr = 0;
+  int valid = 1;
+
+  for (int i=0; valid && i < m->nactuator; i++) {
+    int id = m->actuator_trnid[2*i];
+    int refid = m->actuator_trnid[2*i+1];
+    int trntype = m->actuator_trntype[i];
+
+    // rows are written in actuator order, each row starts where the previous one ends
+    int nrow = (trntype == mjTRN_SO3) ? 3 : 1;
+    if (m->actuator_outadr[i] != outadr || m->actuator_outnum[i] != nrow) {
+      valid = 0;
+      break;
+    }
+    outadr += m->actuator_outnum[i];
+
+    int b1 = 0, b2 = 0;
+    switch ((mjtTrn) trntype) {
+    case mjTRN_JOINT:
+    case mjTRN_JOINTINPARENT:
+      count += nVEL[m->jnt_type[id]];
+      break;
+
+    case mjTRN_SLIDERCRANK:
+      b1 = m->site_bodyid[id];
+      b2 = m->site_bodyid[refid];
+      valid = (b1 >= 0 && b2 >= 0);
+      count += valid ? mj_mergeChain(m, NULL, b1, b2, /*flg_skipcommon=*/0) : 0;
+      break;
+
+    case mjTRN_TENDON:
+      count += m->ten_J_rownnz[id];
+      break;
+
+    case mjTRN_SO3:
+      // ball joint: 3 identity rows; site and refsite: 3 dense rows
+      count += (refid == -1) ? 3 : 3*(mjtSize)nv;
+      break;
+
+    case mjTRN_SITE:
+      b1 = m->site_bodyid[id];
+      b2 = (refid >= 0) ? m->site_bodyid[refid] : 0;
+      valid = (b1 >= 0 && b2 >= 0);
+      count += valid ? mj_mergeChain(m, NULL, b1, b2, /*flg_skipcommon=*/1) : 0;
+      break;
+
+    case mjTRN_BODY:
+      count += nv;
+      break;
+
+    default:
+      valid = 0;
+    }
+  }
+
+  // the rows of the actuators cover all of the outputs
+  if (outadr != m->nout) {
+    valid = 0;
+  }
+
+  return valid ? count : -1;
+}
+
+
+// validate the layout of joints and dofs in the bodies, and of dofs and bodies in the trees;
+// the engine walks these without checks, e.g. a body has a buffer for 6 dofs in mj_comVel
+static const char* validateTreeLayout(const mjModel* m) {
+  // joints and dofs are numbered in body order, the dofs of a body are those of its joints
+  int dofadr = 0, jntadr = 0;
+  for (int i=0; i < m->nbody; i++) {
+    int dofnum = m->body_dofnum[i];
+    int jntnum = m->body_jntnum[i];
+    if (dofnum > 6) {
+      return "Invalid model: body has more than 6 dofs.";
+    }
+    if ((dofnum > 0 && m->body_dofadr[i] != dofadr) || (jntnum > 0 && m->body_jntadr[i] != jntadr)) {
+      return "Invalid model: body_jntadr or body_dofadr is not in body order.";
+    }
+
+    int ndof = 0;
+    for (int j=jntadr; j < jntadr+jntnum; j++) {
+      int type = m->jnt_type[j];
+      if (m->jnt_bodyid[j] != i || m->jnt_dofadr[j] != dofadr+ndof) {
+        return "Invalid model: jnt_bodyid or jnt_dofadr does not match the body.";
+      }
+      if (type == mjJNT_FREE && jntnum != 1) {
+        return "Invalid model: free joint is not the only joint of its body.";
+      }
+      if (ndof + nVEL[type] > dofnum) {
+        return "Invalid model: body_dofnum does not match the joints of the body.";
+      }
+      for (int k=0; k < nVEL[type]; k++) {
+        if (m->dof_jntid[dofadr+ndof+k] != j || m->dof_bodyid[dofadr+ndof+k] != i) {
+          return "Invalid model: dof_jntid or dof_bodyid does not match the joint.";
+        }
+      }
+      ndof += nVEL[type];
+    }
+    if (ndof != dofnum) {
+      return "Invalid model: body_dofnum does not match the joints of the body.";
+    }
+    dofadr += dofnum;
+    jntadr += jntnum;
+  }
+  if (dofadr != m->nv || jntadr != m->njnt) {
+    return "Invalid model: joints or dofs which do not belong to a body.";
+  }
+
+  // a tree starts at each dof without a parent, its dofs are contiguous
+  int ntree = 0;
+  for (int i=0; i < m->nv; i++) {
+    if (m->dof_parentid[i] == -1) {
+      if (ntree >= m->ntree || m->tree_dofadr[ntree] != i) {
+        return "Invalid model: tree_dofadr does not match the dofs.";
+      }
+      ntree++;
+    }
+    if (m->dof_treeid[i] != ntree-1) {
+      return "Invalid model: dof_treeid does not match the dofs.";
+    }
+  }
+  if (ntree != m->ntree) {
+    return "Invalid model: ntree does not match the dofs.";
+  }
+  for (int i=0; i < ntree; i++) {
+    int end = (i+1 < ntree) ? m->tree_dofadr[i+1] : m->nv;
+    if (m->tree_dofnum[i] != end - m->tree_dofadr[i]) {
+      return "Invalid model: tree_dofnum does not match the dofs.";
+    }
+  }
+
+  // a body is in the tree of the dofs of its weld body, the bodies of a tree are in tree order
+  int tree = -1, bodynum = 0;
+  for (int i=0; i < m->nbody; i++) {
+    int weldid = m->body_weldid[i];
+    int treeid = m->body_dofnum[weldid] ? m->dof_treeid[m->body_dofadr[weldid]] : -1;
+    if (m->body_treeid[i] != treeid) {
+      return "Invalid model: body_treeid does not match the dofs.";
+    }
+    if (treeid == -1) {
+      continue;
+    }
+    if (treeid != tree) {
+      if (treeid != tree+1 || m->tree_bodyadr[treeid] != i) {
+        return "Invalid model: tree_bodyadr does not match the bodies.";
+      }
+      if (tree >= 0 && m->tree_bodynum[tree] != bodynum) {
+        return "Invalid model: tree_bodynum does not match the bodies.";
+      }
+      tree = treeid;
+      bodynum = 0;
+    }
+
+    // the bodies of a tree are contiguous, a static body cannot be between them
+    if (m->tree_bodyadr[tree] + bodynum != i) {
+      return "Invalid model: bodies of a tree are not contiguous.";
+    }
+    bodynum++;
+  }
+  if (tree != ntree-1 || (tree >= 0 && m->tree_bodynum[tree] != bodynum)) {
+    return "Invalid model: tree_bodynum does not match the bodies.";
+  }
+
+  return NULL;
+}
+
+
+// return 1 if the objects of sensor i have the types that its sensor type reads, 0 otherwise;
+// the ids of the objects are validated against these types, assumes they were already validated
+static int validSensorObjects(const mjModel* m, int i) {
+  int objtype = m->sensor_objtype[i];
+  int reftype = m->sensor_reftype[i];
+  int objid = m->sensor_objid[i];
+
+  // objects with a spatial frame
+  int objframe = (objtype == mjOBJ_BODY || objtype == mjOBJ_XBODY || objtype == mjOBJ_GEOM ||
+                  objtype == mjOBJ_SITE || objtype == mjOBJ_CAMERA);
+  int refframe = (reftype == mjOBJ_BODY || reftype == mjOBJ_XBODY || reftype == mjOBJ_GEOM ||
+                  reftype == mjOBJ_SITE || reftype == mjOBJ_CAMERA);
+
+  // an object has an id if and only if it has a type, a reference object has a spatial frame
+  if ((objtype == mjOBJ_UNKNOWN) != (objid == -1) ||
+      (reftype == mjOBJ_UNKNOWN) != (m->sensor_refid[i] == -1) ||
+      (reftype != mjOBJ_UNKNOWN && !refframe)) {
+    return 0;
+  }
+
+  switch ((mjtSensor) m->sensor_type[i]) {
+  case mjSENS_TOUCH:
+  case mjSENS_ACCELEROMETER:
+  case mjSENS_VELOCIMETER:
+  case mjSENS_GYRO:
+  case mjSENS_FORCE:
+  case mjSENS_TORQUE:
+  case mjSENS_MAGNETOMETER:
+    return objtype == mjOBJ_SITE;
+
+  case mjSENS_CAMPROJECTION:
+    return objtype == mjOBJ_SITE && reftype == mjOBJ_CAMERA;
+
+  case mjSENS_RANGEFINDER:
+    return objtype == mjOBJ_SITE || objtype == mjOBJ_CAMERA;
+
+  case mjSENS_JOINTPOS:
+  case mjSENS_JOINTVEL:
+  case mjSENS_JOINTACTFRC:
+  case mjSENS_JOINTLIMITPOS:
+  case mjSENS_JOINTLIMITVEL:
+  case mjSENS_JOINTLIMITFRC:
+    return objtype == mjOBJ_JOINT;
+
+  case mjSENS_BALLQUAT:
+  case mjSENS_BALLANGVEL:
+    return objtype == mjOBJ_JOINT && m->jnt_type[objid] == mjJNT_BALL;
+
+  case mjSENS_TENDONPOS:
+  case mjSENS_TENDONVEL:
+  case mjSENS_TENDONACTFRC:
+  case mjSENS_TENDONLIMITPOS:
+  case mjSENS_TENDONLIMITVEL:
+  case mjSENS_TENDONLIMITFRC:
+    return objtype == mjOBJ_TENDON;
+
+  case mjSENS_ACTUATORPOS:
+  case mjSENS_ACTUATORVEL:
+  case mjSENS_ACTUATORFRC:
+    return objtype == mjOBJ_ACTUATOR;
+
+  case mjSENS_FRAMEPOS:
+  case mjSENS_FRAMEQUAT:
+  case mjSENS_FRAMEXAXIS:
+  case mjSENS_FRAMEYAXIS:
+  case mjSENS_FRAMEZAXIS:
+  case mjSENS_FRAMELINVEL:
+  case mjSENS_FRAMEANGVEL:
+  case mjSENS_FRAMELINACC:
+  case mjSENS_FRAMEANGACC:
+    return objframe;
+
+  case mjSENS_SUBTREECOM:
+  case mjSENS_SUBTREELINVEL:
+  case mjSENS_SUBTREEANGMOM:
+    return objtype == mjOBJ_BODY;
+
+  case mjSENS_INSIDESITE:
+    return objframe && reftype == mjOBJ_SITE;
+
+  case mjSENS_GEOMDIST:
+  case mjSENS_GEOMNORMAL:
+  case mjSENS_GEOMFROMTO:
+    return (objtype == mjOBJ_BODY || objtype == mjOBJ_GEOM) &&
+           (reftype == mjOBJ_BODY || reftype == mjOBJ_GEOM);
+
+  case mjSENS_CONTACT:
+    return (objtype == mjOBJ_UNKNOWN || objtype == mjOBJ_SITE || objtype == mjOBJ_BODY ||
+            objtype == mjOBJ_XBODY || objtype == mjOBJ_GEOM) &&
+           (reftype == mjOBJ_UNKNOWN || reftype == mjOBJ_BODY || reftype == mjOBJ_XBODY ||
+            reftype == mjOBJ_GEOM);
+
+  case mjSENS_TACTILE:
+    return objtype == mjOBJ_MESH && reftype == mjOBJ_GEOM;
+
+  case mjSENS_E_POTENTIAL:
+  case mjSENS_E_KINETIC:
+  case mjSENS_CLOCK:
+  case mjSENS_USER:
+  case mjSENS_PLUGIN:
+    // objects are not used
+    return 1;
+  }
+
+  // unknown sensor type, rejected with its size
+  return 1;
+}
+
+
+// validate the character buffers and the hash map of the names
+static const char* validateStrings(const mjModel* m) {
+  // strings are read up to their terminator, the last one must be in the buffer
+  if (m->nnames > 0 && m->names[m->nnames-1]) {
+    return "Invalid model: names is not terminated.";
+  }
+  if (m->npaths > 0 && m->paths[m->npaths-1]) {
+    return "Invalid model: paths is not terminated.";
+  }
+  for (int i=0; i < m->ntext; i++) {
+    if (m->text_size[i] < 1 || m->text_data[(mjtSize)m->text_adr[i] + m->text_size[i] - 1]) {
+      return "Invalid model: text_data is not terminated.";
+    }
+  }
+
+  // names_map has a section of mjLOAD_MULTIPLE*n slots per object type, in the order below;
+  // a slot is the id of an object or -1, a lookup ends at the first empty slot
+  mjtSize num[] = {
+    m->nbody, m->njnt, m->ngeom, m->nsite, m->ncam, m->nlight, m->nflex, m->nmesh, m->nskin,
+    m->nhfield, m->ntex, m->nmat, m->npair, m->nexclude, m->neq, m->ntendon, m->nactuator,
+    m->nsensor, m->nnumeric, m->ntext, m->ntuple, m->nkey, m->nplugin
+  };
+  mjtSize adr = 0;
+  for (int s=0; s < sizeof(num)/sizeof(num[0]); s++) {
+    mjtSize nslot = mjLOAD_MULTIPLE*num[s];
+    if (!validRange(adr, nslot, m->nnames_map)) {
+      return "Invalid model: names_map is too small.";
+    }
+    int nempty = 0;
+    for (mjtSize k=0; k < nslot; k++) {
+      int id = m->names_map[adr+k];
+      if (id < -1 || id >= num[s]) {
+        return "Invalid model: names_map out of bounds.";
+      }
+      nempty += (id == -1);
+    }
+    if (nslot > 0 && !nempty) {
+      return "Invalid model: names_map has no empty slot.";
+    }
+    adr += nslot;
+  }
+
+  return NULL;
+}
+
+
+// validate the plugin instances
+static const char* validatePlugins(const mjModel* m) {
+  for (int i=0; i < m->nplugin; i++) {
+    // the plugin is dereferenced without checks, e.g. in mj_makeData
+    const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[i]);
+    if (!plugin) {
+      return "Invalid model: plugin is not registered.";
+    }
+
+    // attributes are found by counting terminators, they must all be in the buffer
+    int nattribute = mjMAX(1, plugin->nattribute);
+    int nterminator = 0;
+    for (mjtSize k=m->plugin_attradr[i]; k < m->npluginattr && nterminator < nattribute; k++) {
+      nterminator += (m->plugin_attr[k] == 0);
+    }
+    if (nterminator < nattribute) {
+      return "Invalid model: plugin_attr is not terminated.";
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate the paths of the tendons
+static const char* validateTendons(const mjModel* m) {
+  for (int i=0; i < m->ntendon; i++) {
+    int type = m->tendon_type[i];
+    int num = m->tendon_num[i];
+    const int* wraptype = m->wrap_type + m->tendon_adr[i];
+    const mjtNum* wrapprm = m->wrap_prm + m->tendon_adr[i];
+    const int* wrapobjid = m->wrap_objid + m->tendon_adr[i];
+
+    if (type != mjTENDON_FIXED && type != mjTENDON_SPATIAL) {
+      return "Invalid model: tendon_type out of bounds.";
+    }
+
+    // the path is read without checking its length
+    if (num < 1 || (type == mjTENDON_SPATIAL && num < 2)) {
+      return "Invalid model: tendon_num is too small.";
+    }
+
+    for (int j=0; j < num; j++) {
+      // fixed tendon: every object is used as a joint
+      if (type == mjTENDON_FIXED) {
+        if (wraptype[j] != mjWRAP_JOINT) {
+          return "Invalid model: wrap_type of a fixed tendon is not a joint.";
+        }
+        continue;
+      }
+
+      // spatial tendon: sites and pulleys, a wrapping geom is read together with the sites
+      // before and after it and with an optional side site, whose id is its parameter;
+      // consecutive sphere and cylinder geoms form a chain, read up to the sites around it, which
+      // may start with a spool
+      switch ((mjtWrap) wraptype[j]) {
+      case mjWRAP_SITE:
+      case mjWRAP_PULLEY:
+        break;
+
+      case mjWRAP_SPOOL:
+        if (j < num-1 && wraptype[j+1] == mjWRAP_SPHERE) {
+          return "Invalid model: spool wrap followed by a sphere, idlers must be cylinders.";
+        }
+        if (j == 0 || j == num-1 || wraptype[j-1] != mjWRAP_SITE ||
+            (wraptype[j+1] != mjWRAP_SITE && wraptype[j+1] != mjWRAP_CYLINDER)) {
+          return "Invalid model: wrapping geom is not between two sites.";
+        }
+        // the anchor site before a spool must be in the body of the drum
+        if (m->site_bodyid[wrapobjid[j-1]] != m->geom_bodyid[wrapobjid[j]]) {
+          return "Invalid model: anchor site of a spool wrap is not in the drum body.";
+        }
+        // the parameter is the winding angle in qpos0, any finite value
+        if (mju_isBad(wrapprm[j])) {
+          return "Invalid model: winding of a spool wrap out of bounds.";
+        }
+        for (int k=j+1; k < num && wraptype[k] == mjWRAP_CYLINDER; k++) {
+          if (wrapobjid[k] == wrapobjid[j]) {
+            return "Invalid model: geom repeated in a wrapping chain.";
+          }
+        }
+        break;
+
+      case mjWRAP_SPHERE:
+      case mjWRAP_CYLINDER: {
+        int prevgeom = j > 0 && (wraptype[j-1] == mjWRAP_SPHERE ||
+                                 wraptype[j-1] == mjWRAP_CYLINDER ||
+                                 wraptype[j-1] == mjWRAP_SPOOL);
+        int nextgeom = j < num-1 &&
+                       (wraptype[j+1] == mjWRAP_SPHERE || wraptype[j+1] == mjWRAP_CYLINDER);
+        if (j == 0 || j == num-1 || (!prevgeom && wraptype[j-1] != mjWRAP_SITE) ||
+            (!nextgeom && wraptype[j+1] != mjWRAP_SITE)) {
+          return "Invalid model: wrapping geom is not between two sites.";
+        }
+        // the id is rounded by the engine, the range is checked first to reject NaN
+        if (!(wrapprm[j] >= -1 && wrapprm[j] < m->nsite) || mju_round(wrapprm[j]) >= m->nsite) {
+          return "Invalid model: side site of a wrapping geom out of bounds.";
+        }
+        // a chain is made of cylinders with side sites, each geom appears once
+        if ((prevgeom || nextgeom) &&
+            (wraptype[j] != mjWRAP_CYLINDER || mju_round(wrapprm[j]) < 0)) {
+          return "Invalid model: geom in a wrapping chain is not a cylinder with a side site.";
+        }
+        for (int k=j+1; k < num && (wraptype[k] == mjWRAP_SPHERE || wraptype[k] == mjWRAP_CYLINDER);
+             k++) {
+          if (wrapobjid[k] == wrapobjid[j]) {
+            return "Invalid model: geom repeated in a wrapping chain.";
+          }
+        }
+        break;
+      }
+
+      default:
+        return "Invalid model: wrap_type of a spatial tendon out of bounds.";
+      }
+    }
+
+    // trees of the tendon, used to wake them up
+    int treenum = m->tendon_treenum[i];
+    if (treenum < 0 || (treenum >= 1 && m->tendon_treeid[2*i] < 0) ||
+        (treenum >= 2 && m->tendon_treeid[2*i+1] < 0)) {
+      return "Invalid model: tendon_treeid does not match tendon_treenum.";
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate the controls and activations read and written by the actuators;
+// assumes that their transmissions and address ranges were already validated
+static const char* validateActuators(const mjModel* m) {
+  for (int i=0; i < m->nactuator; i++) {
+    const mjtNum* dynprm = m->actuator_dynprm + mjNDYN*i;
+    const mjtNum* gainprm = m->actuator_gainprm + mjNGAIN*i;
+    int trntype = m->actuator_trntype[i];
+    int dyntype = m->actuator_dyntype[i];
+    int gaintype = m->actuator_gaintype[i];
+    int biastype = m->actuator_biastype[i];
+    int ctrlspec = m->actuator_ctrlspec[i];
+    int ctrlnum = m->actuator_ctrlnum[i];
+    int actnum = m->actuator_actnum[i];
+
+    // joint target of an SO3 transmission: 4 positions and 3 dofs are used
+    if (trntype == mjTRN_SO3 && m->actuator_trnid[2*i+1] == -1 &&
+        m->jnt_type[m->actuator_trnid[2*i]] != mjJNT_BALL) {
+      return "Invalid model: joint of an SO3 transmission is not a ball joint.";
+    }
+
+    // activations written and controls read by the dynamics; the activations are counted from
+    // the last one of the actuator, the controls from its first one, which can be out of bounds
+    // if the actuator has no controls
+    switch ((mjtDyn) dyntype) {
+    case mjDYN_INTEGRATOR:
+      // one activation per control
+      if (actnum < 1 || actnum < ctrlnum) {
+        return "Invalid model: actuator_actnum is too small for an integrator.";
+      }
+      break;
+
+    case mjDYN_FILTER:
+    case mjDYN_FILTEREXACT:
+    case mjDYN_MUSCLE:
+      if (actnum < 1) {
+        return "Invalid model: actuator_actnum is too small for the dynamics.";
+      }
+      if (ctrlnum < 1) {
+        return "Invalid model: actuator_ctrlnum is too small for the dynamics.";
+      }
+      break;
+
+    case mjDYN_PID:
+      if (actnum < (dynprm[1] > 0) + (gainprm[0] > 0)) {
+        return "Invalid model: actuator_actnum is too small for a PID controller.";
+      }
+      if ((dynprm[1] > 0 || gainprm[0] > 0) && ctrlnum < 1) {
+        return "Invalid model: actuator_ctrlnum is too small for a PID controller.";
+      }
+      break;
+
+    case mjDYN_DCMOTOR:
+      if ((dynprm[7] > 0 || gainprm[5] > 0) && ctrlnum < 1) {
+        return "Invalid model: actuator_ctrlnum is too small for a DC motor.";
+      }
+      break;
+
+    default:
+      break;
+    }
+
+    // DC motor states: read by the dynamics, gain and bias according to mj_dcmotorSlots
+    int is_dcmotor = (dyntype == mjDYN_DCMOTOR || gaintype == mjGAIN_DCMOTOR ||
+                      biastype == mjBIAS_DCMOTOR);
+    if (is_dcmotor && m->actuator_plugin[i] < 0 &&
+        mj_dcmotorSlots(dynprm, gainprm).num_slots != actnum) {
+      return "Invalid model: actuator_actnum does not match the states of a DC motor.";
+    }
+
+    // SO3 servo: 3 outputs; without dynamics the target is read from 4 or 3 controls,
+    // with dynamics it is an exponential map in 3 activations
+    if (gaintype == mjGAIN_SO3) {
+      if (trntype != mjTRN_SO3) {
+        return "Invalid model: SO3 gain without an SO3 transmission.";
+      }
+      if (dyntype == mjDYN_NONE ? ctrlnum < (ctrlspec == mjCHART_QUAT ? 4 : 3)
+                                : (actnum < 3 || ctrlspec == mjCHART_QUAT)) {
+        return "Invalid model: SO3 gain with too few controls or activations.";
+      }
+    }
+
+    // servo inputs: one control per input in the specification, at most 4 for a DC motor
+    if (gaintype == mjGAIN_PID || is_dcmotor) {
+      int ninput = 0;
+      for (int bit=mjINPUT_POS; bit <= mjINPUT_VOLTAGE; bit <<= 1) {
+        ninput += (ctrlspec & bit) != 0;
+      }
+      if (ctrlnum < ninput || (is_dcmotor && ctrlnum > 4)) {
+        return "Invalid model: actuator_ctrlnum does not match actuator_ctrlspec.";
+      }
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate num nodes of a bounding volume hierarchy at address adr, whose leaves have ids
+// smaller than nleaf; return 1 if valid, 0 otherwise
+static int validBvh(const mjModel* m, int adr, int num, int nleaf) {
+  // the root is read without checking the number of nodes
+  if (num == 0) {
+    return adr == -1;
+  }
+
+  for (int i=0; i < num; i++) {
+    const int* child = m->bvh_child + 2*((mjtSize)adr + i);
+    int nodeid = m->bvh_nodeid[adr+i];
+
+    // leaf: no children, the id of its element
+    if (child[0] == -1 && child[1] == -1) {
+      if (nodeid < 0 || nodeid >= nleaf) {
+        return 0;
+      }
+      continue;
+    }
+
+    // internal node: no id, two children which are both used without checks; they are local
+    // and after their parent, the traversal stays in the tree and terminates
+    if (nodeid != -1) {
+      return 0;
+    }
+    for (int k=0; k < 2; k++) {
+      if (child[k] <= i || child[k] >= num) {
+        return 0;
+      }
+    }
+  }
+
+  return 1;
+}
+
+
+// validate the bounding volume hierarchies of bodies, meshes and flexes
+static const char* validateBvh(const mjModel* m) {
+  // static trees come first, bvh_aabb has no room for the others
+  for (int i=0; i < m->nbody; i++) {
+    if (!validBvh(m, m->body_bvhadr[i], m->body_bvhnum[i], m->ngeom) ||
+        (m->body_bvhnum[i] > 0 && !validRange(m->body_bvhadr[i], m->body_bvhnum[i], m->nbvhstatic))) {
+      return "Invalid model: bounding volume hierarchy of a body out of bounds.";
+    }
+  }
+  for (int i=0; i < m->nmesh; i++) {
+    if (!validBvh(m, m->mesh_bvhadr[i], m->mesh_bvhnum[i], m->mesh_facenum[i]) ||
+        (m->mesh_bvhnum[i] > 0 && !validRange(m->mesh_bvhadr[i], m->mesh_bvhnum[i], m->nbvhstatic))) {
+      return "Invalid model: bounding volume hierarchy of a mesh out of bounds.";
+    }
+  }
+
+  // dynamic trees: their boxes are in mjData, indexed from nbvhstatic
+  for (int i=0; i < m->nflex; i++) {
+    if (!validBvh(m, m->flex_bvhadr[i], m->flex_bvhnum[i], m->flex_elemnum[i]) ||
+        (m->flex_bvhnum[i] > 0 &&
+         !validRange(m->flex_bvhadr[i] - m->nbvhstatic, m->flex_bvhnum[i], m->nbvhdynamic))) {
+      return "Invalid model: bounding volume hierarchy of a flex out of bounds.";
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate the convex hull graphs and the octrees of the meshes
+static const char* validateMeshes(const mjModel* m) {
+  for (int i=0; i < m->nmesh; i++) {
+    // graph: numvert, numface, vert_edgeadr(numvert), vert_globalid(numvert),
+    //        edge_localid(numvert+3*numface), face_globalid(3*numface)
+    mjtSize adr = m->mesh_graphadr[i];
+    if (adr >= 0) {
+      if (!validRange(adr, 2, m->nmeshgraph)) {
+        return "Invalid model: mesh_graph out of bounds.";
+      }
+      const int* graph = m->mesh_graph + adr;
+      mjtSize numvert = graph[0], numface = graph[1];
+      mjtSize numedge = numvert + 3*numface;
+      if (numvert < 1 || numface < 0 ||
+          !validRange(adr, 2 + 3*numvert + 6*numface, m->nmeshgraph)) {
+        return "Invalid model: mesh_graph out of bounds.";
+      }
+      const int* vert_edgeadr = graph + 2;
+      const int* vert_globalid = vert_edgeadr + numvert;
+      const int* edge_localid = vert_globalid + numvert;
+      const int* face_globalid = edge_localid + numedge;
+      for (mjtSize j=0; j < numvert; j++) {
+        if (vert_edgeadr[j] < 0 || vert_edgeadr[j] >= numedge ||
+            vert_globalid[j] < 0 || vert_globalid[j] >= m->mesh_vertnum[i]) {
+          return "Invalid model: mesh_graph vertex out of bounds.";
+        }
+      }
+
+      // the edges of a vertex are read up to a negative id, the last one must be in the graph
+      for (mjtSize j=0; j < numedge; j++) {
+        if (edge_localid[j] < -1 || edge_localid[j] >= numvert) {
+          return "Invalid model: mesh_graph edge out of bounds.";
+        }
+      }
+      if (edge_localid[numedge-1] != -1) {
+        return "Invalid model: mesh_graph edges are not terminated.";
+      }
+      for (mjtSize j=0; j < 3*numface; j++) {
+        if (face_globalid[j] < 0 || face_globalid[j] >= m->mesh_vertnum[i]) {
+          return "Invalid model: mesh_graph face out of bounds.";
+        }
+      }
+
+      // extreme vertices, used to start the search in the graph
+      for (int j=0; j < 27; j++) {
+        if (m->mesh_extrema[27*(mjtSize)i+j] < 0 || m->mesh_extrema[27*(mjtSize)i+j] >= numvert) {
+          return "Invalid model: mesh_extrema out of bounds.";
+        }
+      }
+    }
+
+    // octree: the root is read without checking the number of nodes; a node is a leaf or has
+    // 8 local children after it, the traversal stays in the tree and terminates
+    int octadr = m->mesh_octadr[i];
+    int octnum = m->mesh_octnum[i];
+    if (octnum == 0 && octadr != -1) {
+      return "Invalid model: mesh_octadr of a mesh without octree is not -1.";
+    }
+    for (int j=0; j < octnum; j++) {
+      const int* child = m->oct_child + 8*((mjtSize)octadr + j);
+      int nleaf = 0;
+      for (int k=0; k < 8; k++) {
+        nleaf += (child[k] == -1);
+        if (child[k] != -1 && (child[k] <= j || child[k] >= octnum)) {
+          return "Invalid model: oct_child out of bounds.";
+        }
+      }
+      if (nleaf != 0 && nleaf != 8) {
+        return "Invalid model: oct_child out of bounds.";
+      }
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate the indices of the skins, which are local to the vertices of each skin
+static const char* validateSkins(const mjModel* m) {
+  for (int i=0; i < m->nskin; i++) {
+    int vertnum = m->skin_vertnum[i];
+    mjtSize faceadr = m->skin_faceadr[i];
+    for (mjtSize j=3*faceadr; j < 3*(faceadr + m->skin_facenum[i]); j++) {
+      if (m->skin_face[j] < 0 || m->skin_face[j] >= vertnum) {
+        return "Invalid model: skin_face out of bounds.";
+      }
+    }
+    for (int b=m->skin_boneadr[i]; b < m->skin_boneadr[i] + m->skin_bonenum[i]; b++) {
+      int adr = m->skin_bonevertadr[b];
+      for (int j=adr; j < adr + m->skin_bonevertnum[b]; j++) {
+        if (m->skin_bonevertid[j] >= vertnum) {
+          return "Invalid model: skin_bonevertid out of bounds.";
+        }
+      }
+    }
+  }
+
+  return NULL;
+}
+
+
+// validate the indices of the flexes, which are local to the vertices and edges of each flex
+static const char* validateFlexes(const mjModel* m) {
+  for (int f=0; f < m->nflex; f++) {
+    int dim = m->flex_dim[f];
+    int vertnum = m->flex_vertnum[f];
+    int edgenum = m->flex_edgenum[f];
+    int elemnum = m->flex_elemnum[f];
+
+    // the dimension defines the number of vertices and edges per element
+    if (dim < 1 || dim > 3) {
+      return "Invalid model: flex_dim out of bounds.";
+    }
+    if (m->flex_interp[f] < -2 || m->flex_interp[f] > 2) {
+      return "Invalid model: flex_interp out of bounds.";
+    }
+
+    // vertices of the elements, and their texture coordinates
+    mjtSize elemdataadr = m->flex_elemdataadr[f];
+    if (!validRange(elemdataadr, (mjtSize)elemnum*(dim+1), m->nflexelemdata)) {
+      return "Invalid model: flex_elemdataadr out of bounds.";
+    }
+    mjtSize texcoordadr = m->flex_texcoordadr[f];
+    for (mjtSize j=elemdataadr; j < elemdataadr + (mjtSize)elemnum*(dim+1); j++) {
+      if (m->flex_elem[j] >= vertnum) {
+        return "Invalid model: flex_elem out of bounds.";
+      }
+      int texcoord = m->flex_elemtexcoord[j];
+      if (texcoord < 0 || (texcoordadr >= 0 ? texcoordadr + texcoord >= m->nflextexcoord
+                                            : texcoord >= vertnum)) {
+        return "Invalid model: flex_elemtexcoord out of bounds.";
+      }
+    }
+
+    // vertices of the edges, and of their flaps: -1 if there is none
+    for (mjtSize e=m->flex_edgeadr[f]; e < (mjtSize)m->flex_edgeadr[f] + edgenum; e++) {
+      for (int k=0; k < 2; k++) {
+        if (m->flex_edge[2*e+k] >= vertnum) {
+          return "Invalid model: flex_edge out of bounds.";
+        }
+        if (m->flex_edgeflap[2*e+k] < -1 || m->flex_edgeflap[2*e+k] >= vertnum) {
+          return "Invalid model: flex_edgeflap out of bounds.";
+        }
+      }
+    }
+
+    // edges of the elements
+    int nelemedge = (dim == 1) ? 1 : (dim == 2) ? 3 : 6;
+    mjtSize elemedgeadr = m->flex_elemedgeadr[f];
+    if (!validRange(elemedgeadr, (mjtSize)elemnum*nelemedge, m->nflexelemedge)) {
+      return "Invalid model: flex_elemedgeadr out of bounds.";
+    }
+    for (mjtSize j=elemedgeadr; j < elemedgeadr + (mjtSize)elemnum*nelemedge; j++) {
+      if (m->flex_elemedge[j] >= edgenum) {
+        return "Invalid model: flex_elemedge out of bounds.";
+      }
+    }
+
+    // vertices of the shell fragments
+    int shellnum = m->flex_shellnum[f];
+    mjtSize shelldataadr = m->flex_shelldataadr[f];
+    if (shellnum < 0 ||
+        (shellnum > 0 && !validRange(shelldataadr, (mjtSize)shellnum*dim, m->nflexshelldata))) {
+      return "Invalid model: flex_shelldataadr out of bounds.";
+    }
+    for (mjtSize j=0; j < (mjtSize)shellnum*dim; j++) {
+      if (m->flex_shell[shelldataadr+j] >= vertnum) {
+        return "Invalid model: flex_shell out of bounds.";
+      }
+    }
+
+    // bodies of the vertices: only the vertices of an interpolated flex have none
+    if (!m->flex_interp[f]) {
+      for (int v=m->flex_vertadr[f]; v < m->flex_vertadr[f] + vertnum; v++) {
+        if (m->flex_vertbodyid[v] < 0) {
+          return "Invalid model: flex_vertbodyid is negative.";
+        }
+      }
+    }
+  }
+
+  return NULL;
 }
 
 
@@ -1865,11 +2848,12 @@ const char* mj_validateReferences(const mjModel* m) {
   X(flex_vertadr,       nflex,          nflexvert     , m->flex_vertnum        ) \
   X(flex_edgeadr,       nflex,          nflexedge     , m->flex_edgenum        ) \
   X(flex_elemadr,       nflex,          nflexelem     , m->flex_elemnum        ) \
-  X(flex_evpairadr,     nflex,          nflexevpair   , m->flex_evpairnum      ) \
+  X(flex_matid,         nflexelem,      nmat          , 0                      ) \
   X(flex_texcoordadr,   nflex,          nflextexcoord , 0                      ) \
   X(flex_elemdataadr,   nflex,          nflexelemdata , 0                      ) \
   X(flex_elemedgeadr,   nflex,          nflexelemedge , 0                      ) \
   X(flex_shelldataadr,  nflex,          nflexshelldata, 0                      ) \
+  X(flex_celladr,       nflex,          nflexcell     , 0                      ) \
   X(flex_edge,          nflexedge*2,    nflexvert     , 0                      ) \
   X(flex_elem,          nflexelemdata,  nflexvert     , 0                      ) \
   X(flex_elemedge,      nflexelemedge,  nflexedge     , 0                      ) \
@@ -1885,8 +2869,10 @@ const char* mj_validateReferences(const mjModel* m) {
   X(skin_bonevertid,    nskinbonevert,  nskinvert     , 0                      ) \
   X(pair_geom1,         npair,          ngeom         , 0                      ) \
   X(pair_geom2,         npair,          ngeom         , 0                      ) \
-  X(actuator_plugin,    nu,             nplugin       , 0                      ) \
-  X(actuator_actadr,    nu,             na            , m->actuator_actnum     ) \
+  X(actuator_plugin,    nactuator,      nplugin       , 0                      ) \
+  X(actuator_actadr,    nactuator,      na            , m->actuator_actnum     ) \
+  X(actuator_ctrladr,   nactuator,      nu            , m->actuator_ctrlnum    ) \
+  X(actuator_outadr,    nactuator,      nout          , m->actuator_outnum     ) \
   X(sensor_plugin,      nsensor,        nplugin       , 0                      ) \
   X(plugin_stateadr,    nplugin,        npluginstate  , m->plugin_statenum     ) \
   X(plugin_attradr,     nplugin,        npluginattr   , 0                      ) \
@@ -1911,7 +2897,7 @@ const char* mj_validateReferences(const mjModel* m) {
   X(name_excludeadr,    nexclude,       nnames        , 0                      ) \
   X(name_eqadr,         neq,            nnames        , 0                      ) \
   X(name_tendonadr,     ntendon,        nnames        , 0                      ) \
-  X(name_actuatoradr,   nu,             nnames        , 0                      ) \
+  X(name_actuatoradr,   nactuator,      nnames        , 0                      ) \
   X(name_sensoradr,     nsensor,        nnames        , 0                      ) \
   X(name_numericadr,    nnumeric,       nnames        , 0                      ) \
   X(name_textadr,       ntext,          nnames        , 0                      ) \
@@ -1920,21 +2906,33 @@ const char* mj_validateReferences(const mjModel* m) {
   X(hfield_pathadr,     nhfield,        npaths        , 0                      ) \
   X(mesh_pathadr,       nmesh,          npaths        , 0                      ) \
   X(skin_pathadr,       nskin,          npaths        , 0                      ) \
-  X(tex_pathadr,        ntex,           npaths        , 0                      )
+  X(tex_pathadr,        ntex,           npaths        , 0                      ) \
+  X(tex_contenttypeadr, ntex,           npaths        , 0                      ) \
+  X(body_treeid,        nbody,          ntree         , 0                      ) \
+  X(dof_treeid,         nv,             ntree         , 0                      ) \
+  X(geom_plugin,        ngeom,          nplugin       , 0                      ) \
+  X(light_texid,        nlight,         ntex          , 0                      ) \
+  X(mat_texid,          nmat*mjNTEXROLE, ntex         , 0                      ) \
+  X(flex_nodeadr,       nflex,          nflexnode     , m->flex_nodenum        ) \
+  X(flex_nodebodyid,    nflexnode,      nbody         , 0                      ) \
+  X(flex_vertbodyid,    nflexvert,      nbody         , 0                      ) \
+  X(flex_stiffnessadr,  nflex,          nflexstiffness, 0                      ) \
+  X(flex_bendingadr,    nflex,          nflexbending  , 0                      ) \
+  X(mesh_octadr,        nmesh,          noct          , m->mesh_octnum         ) \
+  X(name_flexadr,       nflex,          nnames        , 0                      ) \
+  X(name_pluginadr,     nplugin,        nnames        , 0                      )
 
   #define X(adrarray, nadrs, ntarget, numarray) {             \
     int *nums = (numarray);                                   \
-    for (int i=0; i<m->nadrs; i++) {                          \
-      int adrsmin = m->adrarray[i];                           \
+    for (mjtSize i=0; i<m->nadrs; i++) {                      \
+      int adr = m->adrarray[i];                               \
       int num = (nums ? nums[i] : 1);                         \
       if (num < 0) {                                          \
         return "Invalid model: " #numarray " is negative.";   \
       }                                                       \
-      if (num > MAX_ARRAY_SIZE) {                             \
-        return "Invalid model: " #numarray " is too large.";  \
-      }                                                       \
-      int adrsmax = m->adrarray[i] + num;                     \
-      if (adrsmax > m->ntarget || adrsmin < -1) {             \
+      /* -1: no reference, or an empty range */               \
+      if (adr == -1 ? (nums && num > 0)                       \
+                    : !validRange(adr, num, m->ntarget)) {    \
         return "Invalid model: " #adrarray " out of bounds."; \
       }                                                       \
     }                                                         \
@@ -1944,68 +2942,411 @@ const char* mj_validateReferences(const mjModel* m) {
   #undef X
 #undef MJMODEL_REFERENCES
 
+  // references which always point to an element and are used as indices without further checks,
+  // unlike the optional references above they cannot be -1
+  #define X(array, n)                                        \
+    for (mjtSize i=0; i < m->n; i++) {                       \
+      if (m->array[i] < 0) {                                 \
+        return "Invalid model: " #array " is negative.";     \
+      }                                                      \
+    }
+  X(jnt_bodyid,        njnt)
+  X(dof_jntid,         nv)
+  X(dof_treeid,        nv)
+  X(geom_bodyid,       ngeom)
+  X(site_bodyid,       nsite)
+  X(cam_bodyid,        ncam)
+  X(light_bodyid,      nlight)
+  X(flex_edge,         nflexedge*2)
+  X(flex_elem,         nflexelemdata)
+  X(flex_elemedge,     nflexelemedge)
+  X(flex_shell,        nflexshelldata)
+  X(flex_elemdataadr,  nflex)
+  X(flex_elemedgeadr,  nflex)
+  X(flex_nodebodyid,   nflexnode)
+  X(skin_bonebodyid,   nskinbone)
+  X(skin_bonevertid,   nskinbonevert)
+  X(pair_geom1,        npair)
+  X(pair_geom2,        npair)
+  X(plugin_attradr,    nplugin)
+  X(name_bodyadr,      nbody)
+  X(name_jntadr,       njnt)
+  X(name_geomadr,      ngeom)
+  X(name_siteadr,      nsite)
+  X(name_camadr,       ncam)
+  X(name_lightadr,     nlight)
+  X(name_flexadr,      nflex)
+  X(name_meshadr,      nmesh)
+  X(name_skinadr,      nskin)
+  X(name_hfieldadr,    nhfield)
+  X(name_texadr,       ntex)
+  X(name_matadr,       nmat)
+  X(name_pairadr,      npair)
+  X(name_excludeadr,   nexclude)
+  X(name_eqadr,        neq)
+  X(name_tendonadr,    ntendon)
+  X(name_actuatoradr,  nactuator)
+  X(name_sensoradr,    nsensor)
+  X(name_numericadr,   nnumeric)
+  X(name_textadr,      ntext)
+  X(name_tupleadr,     ntuple)
+  X(name_keyadr,       nkey)
+  X(name_pluginadr,    nplugin)
+  #undef X
+
+  #define VALIDATE_SPARSE(prefix, nrows, ncols, nnz, strict)           \
+    switch (validateSparse(nrows, ncols, nnz,                          \
+                           m->prefix##_rownnz, m->prefix##_rowadr,     \
+                           m->prefix##_colind, strict)) {              \
+    case 1: return "Invalid model: " #prefix "_rownnz out of bounds."; \
+    case 2: return "Invalid model: " #prefix "_rowadr out of bounds."; \
+    case 3: return "Invalid model: " #prefix "_colind out of bounds."; \
+    }
+
+  VALIDATE_SPARSE(M,          m->nv,          m->nv,       m->nC,     1);
+  VALIDATE_SPARSE(D,          m->nv,          m->nv,       m->nD,     1);
+  VALIDATE_SPARSE(B,          m->nbody,       m->nv,       m->nB,     1);
+  VALIDATE_SPARSE(ten_J,      m->ntendon,     m->nv,       m->nJten,  0);
+  VALIDATE_SPARSE(flexedge_J, m->nflexedge,   m->nv,       m->nJfe,   1);
+  VALIDATE_SPARSE(efm0_L,     m->nefm0dof,    m->nefm0dof, m->nefm0L, 1);
+  #undef VALIDATE_SPARSE
+
   // special logic that doesn't fit in the macro:
   for (int i=0; i < m->nbody; i++) {
-    if (i > 0 && m->body_parentid[i] >= i) {
+    if ((i > 0 && m->body_parentid[i] >= i) || m->body_parentid[i] < 0) {
       return "Invalid model: bad body_parentid.";
     }
-    if (m->body_rootid[i] > i) {
+    if (m->body_rootid[i] > i || m->body_rootid[i] < 0) {
       return "Invalid model: bad body_rootid.";
     }
-    if (m->body_weldid[i] > i) {
+    if (m->body_weldid[i] > i || m->body_weldid[i] < 0) {
       return "Invalid model: bad body_weldid.";
+    }
+
+    // the last dof of a body is body_dofadr + body_dofnum - 1, computed without checking
+    // body_dofnum: it is negative for a body without dofs only if its address is -1
+    if (m->body_dofnum[i] == 0 && m->body_dofadr[i] != -1) {
+      return "Invalid model: body_dofadr of a body without dofs is not -1.";
+    }
+    if (i == 0 && m->body_dofnum[i] != 0) {
+      return "Invalid model: world body has dofs.";
+    }
+    if (i == 0) {
+      if (m->B_rownnz[0] != m->nv || (m->nv > 0 && m->B_rowadr[0] != 0)) {
+        return "Invalid model: B_rownnz out of bounds.";
+      }
+    } else {
+      int np = m->body_parentid[i];
+      int c = 0, cp = 0;
+      while (c < m->B_rownnz[i] && cp < m->B_rownnz[np]) {
+        int col = m->B_colind[m->B_rowadr[i]+c];
+        int colp = m->B_colind[m->B_rowadr[np]+cp];
+        if (col == colp) {
+          c++;
+          cp++;
+        } else if (col > colp) {
+          cp++;
+        } else {
+          break;
+        }
+      }
+      if (c < m->B_rownnz[i]) {
+        return "Invalid model: B_colind out of bounds.";
+      }
+
+      mjtSize ndof = 0;
+      int np_weld = m->body_weldid[np];
+      while (np_weld > 0) {
+        ndof += m->body_dofnum[np_weld];
+        np_weld = m->body_weldid[m->body_parentid[np_weld]];
+      }
+      if (ndof > m->B_rownnz[i] || ndof > m->B_rownnz[np]) {
+        return "Invalid model: B_rownnz out of bounds.";
+      }
     }
   }
   for (int i=0; i < m->njnt; i++) {
     if (m->jnt_type[i] >= 4 || m->jnt_type[i] < 0) {
       return "Invalid model: jnt_type out of bounds.";
     }
-    int jnt_qposadr = m->jnt_qposadr[i] + nPOS[m->jnt_type[i]];
-    if (jnt_qposadr > m->nq || m->jnt_qposadr[i] < 0) {
+    if (!validRange(m->jnt_qposadr[i], nPOS[m->jnt_type[i]], m->nq)) {
       return "Invalid model: jnt_qposadr out of bounds.";
     }
-    int jnt_dofadr = m->jnt_dofadr[i] + nVEL[m->jnt_type[i]];
-    if (jnt_dofadr > m->nv || m->jnt_dofadr[i] < 0) {
+    if (!validRange(m->jnt_dofadr[i], nVEL[m->jnt_type[i]], m->nv)) {
       return "Invalid model: jnt_dofadr out of bounds.";
     }
+    if (m->jnt_plasticadr[i] != -1 &&
+        !validRange(m->jnt_plasticadr[i], nPOS[m->jnt_type[i]], m->nplastic)) {
+      return "Invalid model: jnt_plasticadr out of bounds.";
+    }
   }
+  for (int i=0; i < m->ntendon; i++) {
+    if (m->tendon_plasticadr[i] != -1 && !validRange(m->tendon_plasticadr[i], 2, m->nplastic)) {
+      return "Invalid model: tendon_plasticadr out of bounds.";
+    }
+  }
+  mjtSize nM_post = 0;
   for (int i=0; i < m->nv; i++) {
     if (m->dof_parentid[i] >= i) {
       return "Invalid model: bad dof_parentid.";
     }
+    int bodyid = m->dof_bodyid[i];
+    if (bodyid < 0 || bodyid >= m->nbody) {
+      return "Invalid model: dof_bodyid out of bounds.";
+    }
+    if (m->dof_Madr[i] != nM_post) {
+      return "Invalid model: dof_Madr out of bounds.";
+    }
+    int nanc = 0;
+    for (int j=i; j >= 0; j = m->dof_parentid[j]) {
+      nanc++;
+    }
+    nM_post += nanc;
+
+    int expected_nnz = m->dof_simplenum[i] ? 1 : nanc;
+    if (m->M_rownnz[i] != expected_nnz) {
+      return "Invalid model: M_rownnz out of bounds.";
+    }
+    int adr = m->M_rowadr[i];
+    int k = expected_nnz - 1;
+    for (int j=i; k >= 0; j = m->dof_parentid[j], k--) {
+      if (m->M_colind[adr+k] != j) {
+        return "Invalid model: M_colind out of bounds.";
+      }
+    }
+
+    if (m->D_diag[i] != nanc - 1 || m->D_diag[i] >= m->D_rownnz[i] ||
+        m->D_colind[m->D_rowadr[i]+m->D_diag[i]] != i) {
+      return "Invalid model: D_diag out of bounds.";
+    }
+
+    if (m->D_rownnz[i] != m->B_rownnz[bodyid]) {
+      return "Invalid model: D_rownnz out of bounds.";
+    }
+    for (int c=0; c < m->D_rownnz[i]; c++) {
+      if (m->D_colind[m->D_rowadr[i]+c] != m->B_colind[m->B_rowadr[bodyid]+c]) {
+        return "Invalid model: D_colind out of bounds.";
+      }
+    }
+  }
+  if (nM_post != m->nM) {
+    return "Invalid model: dof_Madr out of bounds.";
+  }
+  for (int i=0; i < m->nC; i++) {
+    if (m->mapM2M[i] < 0 || m->mapM2M[i] >= m->nM) {
+      return "Invalid model: mapM2M out of bounds.";
+    }
+    if (m->mapD2M[i] < 0 || m->mapD2M[i] >= m->nD) {
+      return "Invalid model: mapD2M out of bounds.";
+    }
+  }
+  for (int i=0; i < m->nD; i++) {
+    if (m->mapM2D[i] < -1 || m->mapM2D[i] >= m->nC) {
+      return "Invalid model: mapM2D out of bounds.";
+    }
+  }
+  for (int i=0; i < m->nefm0dof; i++) {
+    if (m->efm0_dofid[i] < 0 || m->efm0_dofid[i] >= m->nv) {
+      return "Invalid model: efm0_dofid out of bounds.";
+    }
+  }
+  for (int i=0; i < m->nefmCvert; i++) {
+    if (m->efmC_perm[i] < -1 || m->efmC_perm[i] >= m->nv) {
+      return "Invalid model: efmC_perm out of bounds.";
+    }
+  }
+  for (int f=0; f < m->nflex; f++) {
+    int condim = m->flex_condim[f];
+    if (condim != 1 && condim != 3 && condim != 4 && condim != 6) {
+      return "Invalid model: flex_condim out of bounds.";
+    }
+    // number of cells of an interpolated flex, computed without overflow
+    const int* cellnum = m->flex_cellnum + 3*f;
+    mjtSize ncellsize = boundedProduct(boundedProduct(cellnum[0], cellnum[1], INT_MAX),
+                                       cellnum[2], INT_MAX);
+    if (m->flex_interp[f] ? !validRange(m->flex_celladr[f], ncellsize, m->nflexcell)
+                          : (m->flex_celladr[f] != -1)) {
+      return "Invalid model: flex_celladr out of bounds.";
+    }
+    int ncell = m->flex_interp[f] ? (int)ncellsize : 0;
+    for (int v=0; v < m->flex_vertnum[f]; v++) {
+      int c = m->flex_vertcell[m->flex_vertadr[f] + v];
+      if (m->flex_interp[f] ? (c < 0 || c >= ncell) : (c != -1)) {
+        return "Invalid model: flex_vertcell out of bounds.";
+      }
+    }
+    int dim = m->flex_dim[f];
+    mjtSize nplastic = 0;
+    if (m->flex_interp[f] > 0) {
+      nplastic = 6 * (mjtSize)ncell;
+    } else if (m->flex_interp[f] < 0) {
+      // faces of the grid of cells, computed without overflow
+      mjtSize nyz = boundedProduct(cellnum[1], cellnum[2], INT_MAX);
+      mjtSize nxz = boundedProduct(cellnum[0], cellnum[2], INT_MAX);
+      mjtSize nxy = boundedProduct(cellnum[0], cellnum[1], INT_MAX);
+      if (nyz < 0 || nxz < 0 || nxy < 0) {
+        return "Invalid model: flex_cellnum out of bounds.";
+      }
+      nplastic = 3 * 2 * (nyz + nxz + nxy);
+    } else if (dim == 1) {
+      if (m->flex_plasticadr[f] >= 0 && m->flex_bendingadr[f] >= 0) {
+        mjtNum nhinge = m->flex_bending[m->flex_bendingadr[f]];
+        if (!(nhinge >= 0 && nhinge < (1 << 28))) {
+          return "Invalid model: rod hinge count out of bounds.";
+        }
+        nplastic = mj_rodStateSize(m, f);
+      }
+    } else {
+      nplastic = (m->flex_plasticmode[f] & 2) ? (dim == 2 ? 3 : 6) * (mjtSize)m->flex_elemnum[f] : 0;
+      if (m->flex_plasticmode[f] & 1) {
+        nplastic += m->flex_edgenum[f];
+      }
+    }
+    int mode = m->flex_plasticmode[f];
+    if (mode < 0 || mode > 3 || (mode && m->flex_plasticadr[f] < 0) ||
+        ((mode & 2) && dim < 2) || ((mode & 1) && (dim != 2 || m->flex_interp[f]))) {
+      return "Invalid model: flex_plasticmode out of bounds.";
+    }
+    if (m->flex_plasticadr[f] != -1 &&
+        !validRange(m->flex_plasticadr[f], nplastic, m->nplastic)) {
+      return "Invalid model: flex_plasticadr out of bounds.";
+    }
   }
   for (int i=0; i < m->ngeom; i++) {
-    if (m->geom_condim[i] > 6 || m->geom_condim[i] < 0) {
+    int condim = m->geom_condim[i];
+    if (condim != 1 && condim != 3 && condim != 4 && condim != 6) {
       return "Invalid model: geom_condim out of bounds.";
     }
+
+    // geom_type is used as an index into the table of collision functions
+    if (m->geom_type[i] < 0 || m->geom_type[i] >= mjNGEOMTYPES) {
+      return "Invalid model: geom_type out of bounds.";
+    }
+
+    // height field and mesh geoms always have data, an SDF geom can have a plugin instead
     if (m->geom_type[i] == mjGEOM_HFIELD) {
-      if (m->geom_dataid[i] >= m->nhfield || m->geom_dataid[i] < -1) {
+      if (m->geom_dataid[i] >= m->nhfield || m->geom_dataid[i] < 0) {
         return "Invalid model: geom_dataid out of bounds.";
       }
-    } else if ((m->geom_type[i] == mjGEOM_MESH) || (m->geom_type[i] == mjGEOM_SDF)) {
+    } else if (m->geom_type[i] == mjGEOM_MESH) {
+      if (m->geom_dataid[i] >= m->nmesh || m->geom_dataid[i] < 0) {
+        return "Invalid model: geom_dataid out of bounds.";
+      }
+    } else if (m->geom_type[i] == mjGEOM_SDF) {
       if (m->geom_dataid[i] >= m->nmesh || m->geom_dataid[i] < -1) {
         return "Invalid model: geom_dataid out of bounds.";
       }
     }
   }
+  for (int i=0; i < m->nsite; i++) {
+    if (m->site_type[i] < 0 || m->site_type[i] >= mjNGEOMTYPES) {
+      return "Invalid model: site_type out of bounds.";
+    }
+    if (m->site_type[i] == mjGEOM_MESH) {
+      if (m->site_dataid[i] >= m->nmesh || m->site_dataid[i] < -1) {
+        return "Invalid model: site_dataid out of bounds.";
+      }
+    }
+  }
   for (int i=0; i < m->nhfield; i++) {
-    mjtSize hfield_adr = m->hfield_adr[i] + ((mjtSize) m->hfield_nrow[i]) * m->hfield_ncol[i];
-    if (hfield_adr > m->nhfielddata || m->hfield_adr[i] < 0) {
+    if (m->hfield_nrow[i] < 2 || m->hfield_ncol[i] < 2) {
+      return "Invalid model: hfield_nrow or hfield_ncol less than 2.";
+    }
+    mjtSize npix = boundedProduct(m->hfield_nrow[i], m->hfield_ncol[i], INT_MAX);
+    if (npix < 0) {
+      return "Invalid model: hfield_nrow * hfield_ncol overflows int.";
+    }
+    if (!validRange(m->hfield_adr[i], npix, m->nhfielddata)) {
       return "Invalid model: hfield_adr out of bounds.";
     }
   }
   for (int i=0; i < m->ntex; i++) {
-    mjtSize nbytes = ((mjtSize) m->tex_nchannel[i]) * m->tex_height[i] * m->tex_width[i];
-    if (m->tex_adr[i] + nbytes > m->ntexdata || m->tex_adr[i] < 0) {
+    // by-reference texture: no payload, the file is at tex_pathadr
+    if (m->tex_adr[i] == -1) {
+      if (m->tex_pathadr[i] < 0) {
+        return "Invalid model: by-reference texture has no path.";
+      }
+      continue;
+    }
+
+    // number of bytes, computed without overflow
+    if (m->tex_nchannel[i] < 0 || m->tex_height[i] < 0 || m->tex_width[i] < 0) {
+      return "Invalid model: negative texture size.";
+    }
+    mjtSize npixel = boundedProduct(m->tex_height[i], m->tex_width[i], m->ntexdata);
+    mjtSize nbytes = boundedProduct(npixel, m->tex_nchannel[i], m->ntexdata);
+    if (!validRange(m->tex_adr[i], nbytes, m->ntexdata)) {
       return "Invalid model: tex_adr out of bounds.";
     }
   }
+
+  // mesh index arrays: mesh-local indices, read verbatim from MJB files
+  for (int i=0; i < m->nmesh; i++) {
+    int vertnum = m->mesh_vertnum[i];
+    int polynum = m->mesh_polynum[i];
+    int normalnum = m->mesh_normalnum[i];
+    int texcoordnum = m->mesh_texcoordnum[i];
+    int has_texcoord = (m->mesh_texcoordadr[i] >= 0);
+
+    // face vertex, normal and texcoord indices (texcoords only used if present)
+    int faceadr = m->mesh_faceadr[i];
+    for (int f=0; f < m->mesh_facenum[i]; f++) {
+      for (int k=0; k < 3; k++) {
+        mjtSize j = 3*((mjtSize)faceadr + f) + k;
+        int v = m->mesh_face[j];
+        if (v < 0 || v >= vertnum) {
+          return "Invalid model: mesh_face vertex index out of bounds.";
+        }
+        int n = m->mesh_facenormal[j];
+        if (n < 0 || n >= normalnum) {
+          return "Invalid model: mesh_facenormal normal index out of bounds.";
+        }
+        if (has_texcoord) {
+          int t = m->mesh_facetexcoord[j];
+          if (t < 0 || t >= texcoordnum) {
+            return "Invalid model: mesh_facetexcoord texcoord index out of bounds.";
+          }
+        }
+      }
+    }
+
+    // polygon vertex indices
+    int polyadr = m->mesh_polyadr[i];
+    for (int p=0; p < polynum; p++) {
+      int pvadr = m->mesh_polyvertadr[polyadr+p];
+      for (int j=0; j < m->mesh_polyvertnum[polyadr+p]; j++) {
+        int v = m->mesh_polyvert[pvadr+j];
+        if (v < 0 || v >= vertnum) {
+          return "Invalid model: mesh_polyvert vertex index out of bounds.";
+        }
+      }
+    }
+
+    // vertex-to-polygon map indices
+    int vertadr = m->mesh_vertadr[i];
+    for (int v=0; v < vertnum; v++) {
+      int pmadr = m->mesh_polymapadr[vertadr+v];
+      for (int j=0; j < m->mesh_polymapnum[vertadr+v]; j++) {
+        int p = m->mesh_polymap[pmadr+j];
+        if (p < 0 || p >= polynum) {
+          return "Invalid model: mesh_polymap polygon index out of bounds.";
+        }
+      }
+    }
+  }
+
   for (int i=0; i < m->npair; i++) {
+    int dim = m->pair_dim[i];
+    if (dim != 1 && dim != 3 && dim != 4 && dim != 6) {
+      return "Invalid model: pair_dim out of bounds.";
+    }
     int pair_body1 = (m->pair_signature[i] & 0xFFFF);
     if (pair_body1 >= m->nbody || pair_body1 < 0) {
       return "Invalid model: pair_body1 out of bounds.";
     }
-    int pair_body2 = (m->pair_signature[i] >> 16);
+
+    // unsigned shift: a signed >> sign-extends signatures whose high id is >= 0x8000
+    int pair_body2 = (int)((unsigned int)m->pair_signature[i] >> 16);
     if (pair_body2 >= m->nbody || pair_body2 < 0) {
       return "Invalid model: pair_body2 out of bounds.";
     }
@@ -2057,7 +3398,6 @@ const char* mj_validateReferences(const mjModel* m) {
       break;
 
     case mjEQ_FLEX:
-    case mjEQ_FLEXVERT:
     case mjEQ_FLEXSTRAIN:
       if (obj1id >= m->nflex || obj1id < 0) {
         return "Invalid model: eq_obj1id out of bounds.";
@@ -2071,11 +3411,12 @@ const char* mj_validateReferences(const mjModel* m) {
 
     default:
       // might occur in case of the now-removed distance equality constraint
-      mjERROR("unknown equality constraint type.");
+      return "Invalid model: unknown equality constraint type.";
     }
   }
   for (int i=0; i < m->nwrap; i++) {
     int wrap_objid = m->wrap_objid[i];
+    int bodyid;
     switch ((mjtWrap) m->wrap_type[i]) {
     case mjWRAP_NONE:
     case mjWRAP_PULLEY:
@@ -2097,9 +3438,21 @@ const char* mj_validateReferences(const mjModel* m) {
         return "Invalid model: wrap_objid out of bounds.";
       }
       break;
+    case mjWRAP_SPOOL:
+      if (wrap_objid >= m->ngeom || wrap_objid < 0) {
+        return "Invalid model: wrap_objid out of bounds.";
+      }
+
+      // the last joint of the geom's body is the hinge of the spool
+      bodyid = m->geom_bodyid[wrap_objid];
+      if (m->body_jntnum[bodyid] < 1 ||
+          m->jnt_type[m->body_jntadr[bodyid] + m->body_jntnum[bodyid] - 1] != mjJNT_HINGE) {
+        return "Invalid model: spool wrap geom is not on a body with a hinge joint.";
+      }
+      break;
     }
   }
-  for (int i=0; i < m->nu; i++) {
+  for (int i=0; i < m->nactuator; i++) {
     int actuator_trntype = m->actuator_trntype[i];
     int id = m->actuator_trnid[2*i];
     int idslider = m->actuator_trnid[2*i+1];
@@ -2119,6 +3472,10 @@ const char* mj_validateReferences(const mjModel* m) {
       if (id < 0 || id >= m->nsite) {
         return "Invalid model: actuator_trnid out of bounds.";
       }
+      // -1 is the value used if the reference site is omitted
+      if (idslider < -1 || idslider >= m->nsite) {
+        return "Invalid model: actuator_trnid out of bounds.";
+      }
       break;
     case mjTRN_SLIDERCRANK:
       if (id < 0 || id >= m->nsite) {
@@ -2133,31 +3490,66 @@ const char* mj_validateReferences(const mjModel* m) {
         return "Invalid model: actuator_trnid out of bounds.";
       }
       break;
+    case mjTRN_SO3:
+      // ball joint target (idslider == -1) or site + refsite target
+      if (idslider == -1) {
+        if (id < 0 || id >= m->njnt) {
+          return "Invalid model: actuator_trnid out of bounds.";
+        }
+      } else {
+        if (id < 0 || id >= m->nsite || idslider < 0 || idslider >= m->nsite) {
+          return "Invalid model: actuator_trnid out of bounds.";
+        }
+      }
+      break;
     case mjTRN_UNDEFINED:
       // actuator_trnid not used.
       break;
     }
+
+    const char* historyerr = validateHistory(m->actuator_history[2*i], m->actuator_ctrlnum[i],
+                                             m->actuator_historyadr[i], m->nhistory);
+    if (historyerr) {
+      return historyerr;
+    }
+  }
+
+  // actuator_moment is filled by mj_transmission without bounds checks
+  mjtSize nJmom = momentSize(m);
+  if (nJmom < 0) {
+    return "Invalid model: bad actuator transmission or output address.";
+  }
+  if (m->nJmom < nJmom) {
+    return "Invalid model: nJmom is too small.";
+  }
+
+  // plugin_state is filled by the plugins without bounds checks: a plugin writes the number
+  // of states that it reports, which must be the number that the model has for it
+  for (int i=0; i < m->nplugin; i++) {
+    const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[i]);
+    if (!plugin) {
+      return "Invalid model: plugin is not registered.";
+    }
+    if (!plugin->nstate || plugin->nstate(m, i) != m->plugin_statenum[i]) {
+      return "Invalid model: plugin_statenum does not match the states of the plugin.";
+    }
+  }
+
+  // npolygonmax and nmeshdegmax are used to allocate the buffers of the convex collider
+  for (int i=0; i < m->nmeshpoly; i++) {
+    if (m->mesh_polyvertnum[i] > m->npolygonmax) {
+      return "Invalid model: npolygonmax is too small.";
+    }
+  }
+  for (int i=0; i < m->nmeshvert; i++) {
+    if (m->mesh_polymapnum[i] > m->nmeshdegmax) {
+      return "Invalid model: nmeshdegmax is too small.";
+    }
   }
   for (int i=0; i < m->nsensor; i++) {
     mjtSensor sensor_type = m->sensor_type[i];
-    int sensor_size;
-    if (sensor_type == mjSENS_PLUGIN) {
-      const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[m->sensor_plugin[i]]);
-      if (!plugin->nsensordata) {
-        mjERROR("`nsensordata` is a null function pointer for plugin at slot %d",
-                m->plugin[m->sensor_plugin[i]]);
-      }
-      sensor_size = plugin->nsensordata(m, m->sensor_plugin[i], i);
-    } else {
-      sensor_size = sensorSize(sensor_type, m->sensor_dim[i]);
-    }
-    if (sensor_size < 0) {
-      return "Invalid model: Bad sensor_type.";
-    }
-    int sensor_adr = m->sensor_adr[i];
-    if (sensor_adr < 0 || sensor_adr + sensor_size > m->nsensordata) {
-      return "Invalid model: sensor_adr out of bounds.";
-    }
+
+    // the objects of the sensor, its size can depend on them
     int nobj = numObjects(m, m->sensor_objtype[i]);
     if (nobj == -2) {
       return "Invalid model: invalid sensor_objtype";
@@ -2171,6 +3563,47 @@ const char* mj_validateReferences(const mjModel* m) {
     }
     if (nobj != -1 && (m->sensor_refid[i] < -1 || m->sensor_refid[i] >= nobj)) {
       return "Invalid model: invalid sensor_refid";
+    }
+
+    // the ids are used according to the type of the sensor
+    if (!validSensorObjects(m, i)) {
+      return "Invalid model: sensor_objtype or sensor_reftype does not match sensor_type.";
+    }
+
+    // number of values written by the sensor
+    mjtSize sensor_size;
+    if (sensor_type == mjSENS_PLUGIN) {
+      if (m->sensor_plugin[i] < 0 || m->sensor_plugin[i] >= m->nplugin) {
+        return "Invalid model: sensor_plugin out of bounds.";
+      }
+      const mjpPlugin* plugin = mjp_getPluginAtSlot(m->plugin[m->sensor_plugin[i]]);
+      if (!plugin) {
+        return "Invalid model: sensor plugin is not registered.";
+      }
+      if (!(plugin->capabilityflags & mjPLUGIN_SENSOR) || !plugin->nsensordata) {
+        return "Invalid model: plugin of a sensor is not a sensor plugin.";
+      }
+      sensor_size = plugin->nsensordata(m, m->sensor_plugin[i], i);
+    } else {
+      sensor_size = sensorSize(m, i);
+    }
+    if (sensor_size < 0) {
+      return "Invalid model: Bad sensor_type.";
+    }
+
+    // sensor_dim is the size of the sensor in sensordata and in the history buffer
+    int sensor_dim = m->sensor_dim[i];
+    if (sensor_dim != sensor_size) {
+      return "Invalid model: sensor_dim does not match the size of the sensor.";
+    }
+    int sensor_adr = m->sensor_adr[i];
+    if (!validRange(sensor_adr, sensor_size, m->nsensordata)) {
+      return "Invalid model: sensor_adr out of bounds.";
+    }
+    const char* historyerr = validateHistory(m->sensor_history[2*i], sensor_dim,
+                                             m->sensor_historyadr[i], m->nhistory);
+    if (historyerr) {
+      return historyerr;
     }
     if (sensor_type == mjSENS_TACTILE) {
       int parent_body = m->geom_bodyid[m->sensor_refid[i]];
@@ -2191,7 +3624,8 @@ const char* mj_validateReferences(const mjModel* m) {
     if (exclude_body1 >= m->nbody || exclude_body1 < 0) {
       return "Invalid model: exclude_body1 out of bounds.";
     }
-    int exclude_body2 = (m->exclude_signature[i] >> 16);
+    // unsigned shift: a signed >> sign-extends signatures whose high id is >= 0x8000
+    int exclude_body2 = (int)((unsigned int)m->exclude_signature[i] >> 16);
     if (exclude_body2 >= m->nbody || exclude_body2 < 0) {
       return "Invalid model: exclude_body2 out of bounds.";
     }
@@ -2206,6 +3640,25 @@ const char* mj_validateReferences(const mjModel* m) {
       if (nobj != -1 && (m->tuple_objid[adr] < 0 || m->tuple_objid[adr] >= nobj)) {
         return "Invalid model: invalid tuple_objid";
       }
+    }
+  }
+
+  if (m->opt.fricmix < mjFRICMIX_MAX || m->opt.fricmix > mjFRICMIX_MIN) {
+    return "Invalid model: opt.fricmix out of bounds.";
+  }
+  if (m->opt.solmix < mjSOLMIX_AVERAGE || m->opt.solmix > mjSOLMIX_SERIES) {
+    return "Invalid model: opt.solmix out of bounds.";
+  }
+
+  // consistency between fields, in functions which assume that all of the above is valid
+  const char* (*validators[])(const mjModel*) = {
+    validateTreeLayout, validateStrings, validatePlugins, validateTendons, validateActuators,
+    validateBvh, validateMeshes, validateSkins, validateFlexes
+  };
+  for (int i=0; i < sizeof(validators)/sizeof(validators[0]); i++) {
+    const char* err = validators[i](m);
+    if (err) {
+      return err;
     }
   }
 

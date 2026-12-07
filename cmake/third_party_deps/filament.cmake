@@ -13,7 +13,7 @@
 # limitations under the License.
 
 set(MUJOCO_DEP_VERSION_filament
-    da22932b543b59810caf490d7f9e8859ec3fe204
+    1c5c51c2e40759235a9c0adc0b435d5273830773  # rc/1.81.0
     CACHE STRING "Tag/version of `filament` to be fetched."
 )
 mark_as_advanced(MUJOCO_DEP_VERSION_filament)
@@ -25,20 +25,34 @@ set(BUILD_SHARED_LIBS OFF)
 
 # Filament's ShaderMinifier.cpp uses strlen without including <cstring>, and
 # PostProcessManager.h uses std::optional without including <optional>.
+set(CMAKE_ASM_FLAGS_OLD "${CMAKE_ASM_FLAGS}")
+set(CMAKE_C_FLAGS_OLD "${CMAKE_C_FLAGS}")
 set(CMAKE_CXX_FLAGS_OLD "${CMAKE_CXX_FLAGS}")
+set(CMAKE_OBJC_FLAGS_OLD "${CMAKE_OBJC_FLAGS}")
+set(CMAKE_OBJCXX_FLAGS_OLD "${CMAKE_OBJCXX_FLAGS}")
 if(MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /FI cstring /FI optional")
 else()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include cstring -include optional")
 endif()
 
-# Filament generates deprecated warnings on MacOS.
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-error=deprecated-declarations")
+# Filament generates deprecated warnings on macOS and must match MuJoCo's deployment target.
+if(APPLE)
+    if(DEFINED MUJOCO_MACOSX_VERSION_MIN)
+        set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+        set(CMAKE_OBJC_FLAGS "${CMAKE_OBJC_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+        set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -mmacosx-version-min=${MUJOCO_MACOSX_VERSION_MIN}")
+    endif()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated-declarations")
+    set(CMAKE_OBJC_FLAGS "${CMAKE_OBJC_FLAGS} -Wno-deprecated-declarations")
+    set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -Wno-deprecated-declarations")
 endif()
 
 set(FILAMENT_ENABLE_EXPERIMENTAL_GCC_SUPPORT ON)
 set(FILAMENT_SKIP_SDL2 ON)
+set(FILAMENT_SKIP_SAMPLES ON)
 set(FILAMENT_USE_EXTERNAL_ABSL ON)
 set(FILAMENT_USE_EXTERNAL_BENCHMARK ON)
 set(FILAMENT_USE_EXTERNAL_GTEST ON)
@@ -48,8 +62,20 @@ if(WIN32)
 endif()
 
 set(FILAMENT_PATCH_COMMAND
-  git apply --reject --whitespace=fix ${mujoco_SOURCE_DIR}/cmake/filament-allow-clang-windows.patch
+  git --git-dir=. -c core.autocrlf=false -c core.whitespace=cr-at-eol apply --verbose --whitespace=fix --ignore-space-change ${mujoco_SOURCE_DIR}/cmake/filament-allow-clang-windows.patch
 )
+
+# MuJoCo fetches Abseil before Filament is configured. Filament's
+# FILAMENT_USE_EXTERNAL_ABSL path calls find_package(absl), which can otherwise
+# discover an unrelated package-manager Abseil config and collide with the
+# targets already created by MuJoCo's fetched Abseil.
+if(DEFINED CMAKE_DISABLE_FIND_PACKAGE_absl)
+    set(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_WAS_DEFINED TRUE)
+    set(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_OLD "${CMAKE_DISABLE_FIND_PACKAGE_absl}")
+else()
+    set(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_WAS_DEFINED FALSE)
+endif()
+set(CMAKE_DISABLE_FIND_PACKAGE_absl TRUE)
 
 fetchpackage(
     PACKAGE_NAME  filament
@@ -58,5 +84,17 @@ fetchpackage(
     PATCH_COMMAND ${FILAMENT_PATCH_COMMAND}
 )
 
+if(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_WAS_DEFINED)
+    set(CMAKE_DISABLE_FIND_PACKAGE_absl "${MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_OLD}")
+else()
+    unset(CMAKE_DISABLE_FIND_PACKAGE_absl)
+endif()
+unset(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_WAS_DEFINED)
+unset(MUJOCO_CMAKE_DISABLE_FIND_PACKAGE_ABSL_OLD)
+
 set(BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS_OLD})
+set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS_OLD}")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS_OLD}")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS_OLD}")
+set(CMAKE_OBJC_FLAGS "${CMAKE_OBJC_FLAGS_OLD}")
+set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS_OLD}")

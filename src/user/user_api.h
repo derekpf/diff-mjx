@@ -26,13 +26,13 @@
 
 // this is a C-API
 #ifdef __cplusplus
-#include <string>
-#include <vector>
+  #include <string>
+  #include <vector>
 
 extern "C" {
 #endif
 
-#define mjNAN NAN                  // used to mark undefined fields
+#define mjNAN NAN  // used to mark undefined fields
 
 //---------------------------------- Top-level spec manipulation -----------------------------------
 
@@ -44,6 +44,19 @@ MJAPI mjModel* mj_compile(mjSpec* s, const mjVFS* vfs);
 
 // Recompile spec to model, preserving the state, return 0 on success.
 MJAPI int mj_recompile(mjSpec* s, const mjVFS* vfs, mjModel* m, mjData* d);
+
+// Decode texture id into pixels; return 0 on success.
+MJAPI int mj_loadTexture(const mjModel* m,
+                         int            id,
+                         mjtByte**      data,
+                         int*           width,
+                         int*           height,
+                         int*           colorspace,
+                         char*          error,
+                         int            error_sz);
+
+// Copy of m with every by-reference asset loaded into it.
+MJAPI mjModel* mj_embedAssets(const mjModel* m, char* error, int error_sz);
 
 // Copy spec.
 MJAPI mjSpec* mj_copySpec(const mjSpec* s);
@@ -73,8 +86,10 @@ MJAPI int mj_copyBack(mjSpec* s, const mjModel* m);
 //---------------------------------- Attachment ----------------------------------------------------
 
 // Attach child to a parent, return the attached element if success or NULL otherwise.
-MJAPI mjsElement* mjs_attach(mjsElement* parent, const mjsElement* child,
-                             const char* prefix, const char* suffix);
+MJAPI mjsElement* mjs_attach(mjsElement*       parent,
+                             const mjsElement* child,
+                             const char*       prefix,
+                             const char*       suffix);
 
 
 //---------------------------------- Add tree elements ---------------------------------------------
@@ -119,12 +134,27 @@ MJAPI mjsSensor* mjs_addSensor(mjSpec* s);
 MJAPI mjsFlex* mjs_addFlex(mjSpec* s);
 
 // Add flexcomp: create flex with auto-generated bodies/joints, return flex spec.
-MJAPI mjsFlex* mjs_makeFlex(mjsBody* body, const char* name, const char* type, int dim,
-                            const char* dof, const int count[3], const int cellcount[3],
-                            const double spacing[3], const double scale[3], double radius,
-                            double mass, double inertiabox, int equality, int rigid, int flatskin,
-                            int elastic2d, const double pos[3], const double quat[4],
-                            const double origin[3], const char* file, const mjVFS* vfs);
+MJAPI mjsFlex* mjs_makeFlex(mjsBody*     body,
+                            const char*  name,
+                            const char*  type,
+                            int          dim,
+                            const char*  dof,
+                            const int    count[3],
+                            const int    cellcount[3],
+                            const double spacing[3],
+                            const double scale[3],
+                            double       radius,
+                            double       mass,
+                            double       inertiabox,
+                            int          equality,
+                            int          rigid,
+                            int          flatskin,
+                            int          elastic2d,
+                            const double pos[3],
+                            const double quat[4],
+                            const double origin[3],
+                            const char*  file,
+                            const mjVFS* vfs);
 
 // Add contact pair.
 MJAPI mjsPair* mjs_addPair(mjSpec* s, const mjsDefault* def);
@@ -175,36 +205,74 @@ MJAPI mjsDefault* mjs_addDefault(mjSpec* s, const char* classname, const mjsDefa
 MJAPI const char* mjs_setToMotor(mjsActuator* actuator);
 
 // Set actuator to position, return error on failure.
-MJAPI const char* mjs_setToPosition(mjsActuator* actuator, double kp, double kv[1],
-                                    double dampratio[1], double timeconst[1], double inheritrange);
+MJAPI const char* mjs_setToPosition(mjsActuator* actuator,
+                                    double       kp,
+                                    double       kv[1],
+                                    double       dampratio[1],
+                                    double       timeconst[1],
+                                    double       inheritrange);
 
 // Set actuator to integrated velocity, return error on failure.
-MJAPI const char* mjs_setToIntVelocity(mjsActuator* actuator, double kp, double kv[1],
-                                       double dampratio[1], double timeconst[1], double inheritrange);
+MJAPI const char* mjs_setToIntVelocity(mjsActuator* actuator,
+                                       double       kp,
+                                       double       kv[1],
+                                       double       dampratio[1],
+                                       double       timeconst[1],
+                                       double       inheritrange);
 
 // Set actuator to velocity, return error on failure.
 MJAPI const char* mjs_setToVelocity(mjsActuator* actuator, double kv);
+
+// Set to orientation actuator.
+MJAPI const char* mjs_setToOrientation(
+    mjsActuator* actuator, double kp, double kv[1], double dampratio[1], int ctrlspec);
+
+// Set to PID actuator.
+MJAPI const char* mjs_setToPID(mjsActuator* actuator,
+                               double       kp,
+                               double       kv[1],
+                               double       dampratio[1],
+                               double       ki[1],
+                               double       imax[1],
+                               double       slewmax[1],
+                               double       inheritrange,
+                               int          ctrlspec);
 
 // Set actuator to damper, return error on failure.
 MJAPI const char* mjs_setToDamper(mjsActuator* actuator, double kv);
 
 // Set actuator to cylinder actuator, return error on failure.
-MJAPI const char* mjs_setToCylinder(mjsActuator* actuator, double timeconst,
-                                    double bias, double area, double diameter);
+MJAPI const char* mjs_setToCylinder(
+    mjsActuator* actuator, double timeconst, double bias, double area, double diameter);
 
 // Set actuator to muscle, return error on failure.
-MJAPI const char* mjs_setToMuscle(mjsActuator* actuator, double timeconst[2], double tausmooth,
-                                  double range[2], double force, double scale, double lmin,
-                                  double lmax, double vmax, double fpmax, double fvmax);
+MJAPI const char* mjs_setToMuscle(mjsActuator* actuator,
+                                  double       timeconst[2],
+                                  double       tausmooth,
+                                  double       range[2],
+                                  double       force,
+                                  double       scale,
+                                  double       lmin,
+                                  double       lmax,
+                                  double       vmax,
+                                  double       fpmax,
+                                  double       fvmax);
 
 // Set actuator to adhesion, return error on failure.
 MJAPI const char* mjs_setToAdhesion(mjsActuator* actuator, double gain);
 
 // Set actuator to DC motor, return error on failure.
-MJAPI const char* mjs_setToDCMotor(mjsActuator* actuator, double motorconst[2], double resistance,
-                                   double nominal[3], double saturation[3], double inductance[2],
-                                   double cogging[3], double controller[6], double thermal[6],
-                                   double lugre[5], int input_mode);
+MJAPI const char* mjs_setToDCMotor(mjsActuator* actuator,
+                                   double       motorconst[2],
+                                   double       resistance,
+                                   double       nominal[3],
+                                   double       saturation[3],
+                                   double       inductance[2],
+                                   double       cogging[3],
+                                   double       controller[6],
+                                   double       thermal[6],
+                                   double       lugre[5],
+                                   int          ctrlspec);
 
 
 //---------------------------------- Add assets ----------------------------------------------------
@@ -219,7 +287,7 @@ MJAPI mjsHField* mjs_addHField(mjSpec* s);
 MJAPI mjsSkin* mjs_addSkin(mjSpec* s);
 
 // Add texture.
-MJAPI mjsTexture* mjs_addTexture(mjSpec* s);
+MJAPI mjsTexture* mjs_addTexture(mjSpec* s, const mjsDefault* def);
 
 // Add material.
 MJAPI mjsMaterial* mjs_addMaterial(mjSpec* s, const mjsDefault* def);
@@ -417,6 +485,9 @@ MJAPI mjString* mjs_getName(mjsElement* element);
 // Get string contents.
 MJAPI const char* mjs_getString(const mjString* source);
 
+// Get entry in string vector, or NULL if out of bounds.
+MJAPI const char* mjs_getInStringVec(const mjStringVec* source, int i);
+
 // Get double array contents and optionally its size.
 MJAPI const double* mjs_getDouble(const mjDoubleVec* source, int* size);
 
@@ -444,8 +515,22 @@ MJAPI void mjs_setDefault(mjsElement* element, const mjsDefault* def);
 MJAPI int mjs_setFrame(mjsElement* dest, mjsFrame* frame);
 
 // Resolve alternative orientations to quat, return error if any.
-MJAPI const char* mjs_resolveOrientation(double quat[4], mjtByte degree, const char* sequence,
+MJAPI const char* mjs_resolveOrientation(double                quat[4],
+                                         mjtByte               degree,
+                                         const char*           sequence,
                                          const mjsOrientation* orientation);
+
+// Fuse the static bodies of the spec with their parents; return the number fused, -1 on error.
+MJAPI int mjs_fuseStatic(mjSpec* s, const mjVFS* vfs);
+
+// Discard the visual elements of the spec; return the number discarded, -1 on error.
+MJAPI int mjs_discardVisual(mjSpec* s, const mjVFS* vfs);
+
+// Merge duplicate textures and meshes in the spec; return the number merged, -1 on error.
+MJAPI int mjs_dedupAssets(mjSpec* s);
+
+// Make the inertial which compilation infers for a body part of the spec, return 0 on success.
+MJAPI int mjs_adoptInertial(mjsBody* body, const mjVFS* vfs);
 
 // Transform body into a frame.
 MJAPI mjsFrame* mjs_bodyToFrame(mjsBody** body);
@@ -454,7 +539,8 @@ MJAPI mjsFrame* mjs_bodyToFrame(mjsBody** body);
 MJAPI void mjs_setUserValue(mjsElement* element, const char* key, const void* data);
 
 // Set user payload.
-MJAPI void mjs_setUserValueWithCleanup(mjsElement* element, const char* key,
+MJAPI void mjs_setUserValueWithCleanup(mjsElement* element,
+                                       const char* key,
                                        const void* data,
                                        void (*cleanup)(const void*));
 
@@ -561,6 +647,10 @@ MJAPI void mj_clearCache(mjCache* cache);
 
 // Get the internal asset cache used by the compiler.
 MJAPI mjCache* mj_getCache(void);
+
+// Internal element reference counting for language bindings.
+MJAPI void _mjPRIVATE_addRefElement(mjsElement* element);
+MJAPI void _mjPRIVATE_releaseElement(mjsElement* element);
 
 #ifdef __cplusplus
 }  // extern "C"

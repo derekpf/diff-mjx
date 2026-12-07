@@ -58,13 +58,38 @@ enum {
 };
 
 
+// check if geom type is a builtin shape with explicit UVs
+static int isBuiltinWithUV(int type) {
+  return (type == mjGEOM_PLANE ||
+          type == mjGEOM_SPHERE ||
+          type == mjGEOM_ELLIPSOID ||
+          type == mjGEOM_BOX ||
+          type == mjGEOM_CYLINDER ||
+          type == mjGEOM_CAPSULE ||
+          type == mjGEOM_ARROW ||
+          type == mjGEOM_ARROW1 ||
+          type == mjGEOM_ARROW2 ||
+          type == mjGEOM_TRIANGLE ||
+          type == mjGEOM_DISC);
+}
+
+
 // enable/disable texture mapping
 static void settexture(int type, int state, const mjrContext* con, const mjvGeom* geom) {
   float plane[4], scl[2];
-  int texid = -1;
+  int texid = -1, texuniform = 0;
+  float texrepeat[2] = {0, 0};
   if (geom) {
-    if (geom->matid >= 0) {
+    if (geom->texid >= 0) {
+      texid = geom->texid;
+      texuniform = geom->texuniform;
+      texrepeat[0] = geom->texrepeat[0];
+      texrepeat[1] = geom->texrepeat[1];
+    } else if (geom->matid >= 0) {
       texid = con->mat_texid[mjNTEXROLE * geom->matid + mjTEXROLE_RGB];
+      texuniform = con->mat_texuniform[geom->matid];
+      texrepeat[0] = con->mat_texrepeat[geom->matid*2];
+      texrepeat[1] = con->mat_texrepeat[geom->matid*2+1];
     }
   }
 
@@ -89,22 +114,51 @@ static void settexture(int type, int state, const mjrContext* con, const mjvGeom
       glDisable(GL_TEXTURE_GEN_T);
       glDisable(GL_TEXTURE_GEN_R);
       glDisable(GL_TEXTURE_GEN_Q);
+      glActiveTexture(GL_TEXTURE0);
     }
   }
 
   // explicit texture coordinates
-  else if (type == mjtexREGULAR && geom->texcoord) {
+  else if (type == mjtexREGULAR && geom &&
+           (geom->texcoord || geom->type == mjGEOM_FLEX || geom->type == mjGEOM_SKIN ||
+            (texid >= 0 && con->textureType[texid] == mjTEXTURE_2D && isBuiltinWithUV(geom->type)))) {
     // enable
     if (state && texid >= 0) {
       glActiveTexture(GL_TEXTURE0);
       glEnable(GL_TEXTURE_2D);
       glBindTexture(GL_TEXTURE_2D, con->texture[texid]);
+
+      // determine scaling
+      scl[0] = texrepeat[0] > 0 ? texrepeat[0] : 1.0f;
+      scl[1] = texrepeat[1] > 0 ? texrepeat[1] : 1.0f;
+
+      // uniform: repeat relative to spatial units rather than object
+      if (texuniform && geom->type != mjGEOM_FLEX && geom->type != mjGEOM_SKIN) {
+        if (geom->size[0] > 0) {
+          scl[0] = scl[0] * geom->size[0];
+        }
+        float size1 = (geom->type == mjGEOM_DISC) ? geom->size[0] : geom->size[1];
+        if (size1 > 0) {
+          scl[1] = scl[1] * size1;
+        }
+      }
+
+      glMatrixMode(GL_TEXTURE);
+      glLoadIdentity();
+      if (geom->type == mjGEOM_PLANE && (geom->size[0] <= 0 || geom->size[1] <= 0)) {
+        glTranslatef(-0.5f, -0.5f, 0.0f);
+      }
+      glScalef(scl[0], scl[1], 1.0f);
+      glMatrixMode(GL_MODELVIEW);
     }
 
     // disable
     else {
       glActiveTexture(GL_TEXTURE0);
       glDisable(GL_TEXTURE_2D);
+      glMatrixMode(GL_TEXTURE);
+      glLoadIdentity();
+      glMatrixMode(GL_MODELVIEW);
     }
   }
 
@@ -119,8 +173,8 @@ static void settexture(int type, int state, const mjrContext* con, const mjvGeom
       glBindTexture(GL_TEXTURE_2D, con->texture[texid]);
 
       // determine scaling, adjust for pre-scaled geoms
-      scl[0] = con->mat_texrepeat[geom->matid*2];
-      scl[1] = con->mat_texrepeat[geom->matid*2+1];
+      scl[0] = texrepeat[0];
+      scl[1] = texrepeat[1];
       if (geom->dataid >= 0) {
         if (geom->size[0] > 0) {
           scl[0] = scl[0] / mju_max(mjMINVAL, geom->size[0]);
@@ -132,7 +186,7 @@ static void settexture(int type, int state, const mjrContext* con, const mjvGeom
       }
 
       // uniform: repeat relative to spatial units rather than object
-      if (con->mat_texuniform[geom->matid]) {
+      if (texuniform) {
         if (geom->size[0] > 0) {
           scl[0] = scl[0] * geom->size[0];
         }
@@ -171,11 +225,11 @@ static void settexture(int type, int state, const mjrContext* con, const mjvGeom
 
       // set mapping : cube
       if (type == mjtexREGULAR) {
-        mjr_setf4(plane, con->mat_texuniform[geom->matid] ? geom->size[0] : 1, 0, 0, 0);
+        mjr_setf4(plane, texuniform ? geom->size[0] : 1, 0, 0, 0);
         glTexGenfv(GL_S, GL_OBJECT_PLANE, plane);
-        mjr_setf4(plane, 0, con->mat_texuniform[geom->matid] ? geom->size[1] : 1, 0, 0);
+        mjr_setf4(plane, 0, texuniform ? geom->size[1] : 1, 0, 0);
         glTexGenfv(GL_T, GL_OBJECT_PLANE, plane);
-        mjr_setf4(plane, 0, 0, con->mat_texuniform[geom->matid] ? geom->size[2] : 1, 0);
+        mjr_setf4(plane, 0, 0, texuniform ? geom->size[2] : 1, 0);
         glTexGenfv(GL_R, GL_OBJECT_PLANE, plane);
       }
 
@@ -221,8 +275,9 @@ static void renderGeom(const mjvGeom* geom, int mode, const float* headpos,
   float rgba[4] = {geom->rgba[0], geom->rgba[1], geom->rgba[2], geom->rgba[3]};
   int behind, whichface, lighting;
 
-  // lines and triangles do not cast shadows
-  if (mode == mjrRND_SHADOWCAST && (geom->type == mjGEOM_LINE || geom->category == mjCAT_DECOR)) {
+  // lines, triangles, and geoms with castshadow disabled do not cast shadows
+  if (mode == mjrRND_SHADOWCAST &&
+      (!geom->castshadow || geom->type == mjGEOM_LINE || geom->category == mjCAT_DECOR)) {
     return;
   }
 
@@ -449,14 +504,66 @@ static void renderGeom(const mjvGeom* geom, int mode, const float* headpos,
     glDisable(GL_CULL_FACE);
     glBegin(GL_TRIANGLES);
     glNormal3f(0, 0, 1);
+    glTexCoord2f(0, 1);
     glVertex3f(0, 0, 0);
+    glTexCoord2f(1, 1);
     glVertex3f(size[0], 0, 0);
+    glTexCoord2f(0, 0);
     glVertex3f(0, size[1], 0);
     glEnd();
     if (scn->flags[mjRND_CULL_FACE]) {
       glEnable(GL_CULL_FACE);
     }
     break;
+
+  case mjGEOM_DISC:                           // disc or annulus
+  {
+    if (size[0] <= 0.0f || size[1] >= size[0]) {
+      break;
+    }
+    const int nslice = 64;
+    const float r_out = size[0];
+    const float r_in = mjMAX(0.0f, size[1]);
+
+    // emit both +z and -z faces with backface culling so lighting works from both sides
+    GLboolean cull = glIsEnabled(GL_CULL_FACE);
+    glEnable(GL_CULL_FACE);
+    for (int side=0; side < 2; side++) {
+      glNormal3f(0.0f, 0.0f, side == 0 ? 1.0f : -1.0f);
+      if (r_in == 0.0f) {
+        glBegin(GL_TRIANGLE_FAN);
+        glTexCoord2f(0.5f, 0.5f);
+        glVertex3f(0.0f, 0.0f, 0.0f);
+        for (int j=0; j <= nslice; j++) {
+          int k = ((side == 0) ? j : (nslice - j)) % nslice;
+          float angle = (float)(2.0 * mjPI * k) / (float)nslice;
+          float c = cosf(angle);
+          float s = sinf(angle);
+          glTexCoord2f(0.5f + 0.5f*c, 0.5f + 0.5f*s);
+          glVertex3f(r_out*c, r_out*s, 0.0f);
+        }
+        glEnd();
+      } else {
+        float ratio = r_in / r_out;
+        glBegin(GL_QUAD_STRIP);
+        for (int j=0; j <= nslice; j++) {
+          int k = ((side == 0) ? j : (nslice - j)) % nslice;
+          float angle = (float)(2.0 * mjPI * k) / (float)nslice;
+          float c = cosf(angle);
+          float s = sinf(angle);
+          glTexCoord2f(0.5f + 0.5f*ratio*c, 0.5f + 0.5f*ratio*s);
+          glVertex3f(r_in*c, r_in*s, 0.0f);
+          glTexCoord2f(0.5f + 0.5f*c, 0.5f + 0.5f*s);
+          glVertex3f(r_out*c, r_out*s, 0.0f);
+        }
+        glEnd();
+      }
+    }
+    if (!cull) {
+      glDisable(GL_CULL_FACE);
+    }
+    break;
+  }
 
   case mjGEOM_FLEX:                           // flex
   {
@@ -467,7 +574,7 @@ static void renderGeom(const mjvGeom* geom, int mode, const float* headpos,
     }
 
     // vertex spheres
-    if (size[0]>0 && scn->flexvertopt &&
+    if (size[0]>0 && geom->dataid<=0 && scn->flexvertopt &&
         !(scn->flexskinopt && scn->flexfaceused[geom->objid])) {
       for (int v=scn->flexvertadr[geom->objid];
                v<scn->flexvertadr[geom->objid]+scn->flexvertnum[geom->objid]; v++) {
@@ -480,7 +587,7 @@ static void renderGeom(const mjvGeom* geom, int mode, const float* headpos,
     }
 
     // edge cylinders
-    if (size[0]>0 && scn->flexedgeopt &&
+    if (size[0]>0 && geom->dataid<=0 && scn->flexedgeopt &&
         !(scn->flexskinopt && scn->flexfaceused[geom->objid])) {
       for (int e=scn->flexedgeadr[geom->objid];
                e<scn->flexedgeadr[geom->objid]+scn->flexedgenum[geom->objid]; e++) {
@@ -521,16 +628,18 @@ static void renderGeom(const mjvGeom* geom, int mode, const float* headpos,
     }
 
     // face triangles
-    if (scn->flexfaceused[geom->objid]) {
+    int faceadr = scn->flexfaceadr[geom->objid] + (geom->dataid >= 0 ? (int)geom->size[1] : 0);
+    int facenum = (geom->dataid >= 0) ? (int)geom->size[2] : scn->flexfaceused[geom->objid];
+    if (facenum) {
       glEnableClientState(GL_VERTEX_ARRAY);
       glEnableClientState(GL_NORMAL_ARRAY);
-      glVertexPointer(3, GL_FLOAT, 0, scn->flexface + 9*scn->flexfaceadr[geom->objid]);
-      glNormalPointer(GL_FLOAT, 0, scn->flexnormal + 9*scn->flexfaceadr[geom->objid]);
+      glVertexPointer(3, GL_FLOAT, 0, scn->flexface + 9*faceadr);
+      glNormalPointer(GL_FLOAT, 0, scn->flexnormal + 9*faceadr);
       if (geom->texcoord && geom->matid>=0) {
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-        glTexCoordPointer(2, GL_FLOAT, 0, scn->flextexcoord + 6*scn->flexfaceadr[geom->objid]);
+        glTexCoordPointer(2, GL_FLOAT, 0, scn->flextexcoord + 6*faceadr);
       }
-      glDrawArrays(GL_TRIANGLES, 0, 3*scn->flexfaceused[geom->objid]);
+      glDrawArrays(GL_TRIANGLES, 0, 3*facenum);
       glDisableClientState(GL_VERTEX_ARRAY);
       glDisableClientState(GL_NORMAL_ARRAY);
       if (geom->texcoord && geom->matid>=0) {
@@ -658,10 +767,31 @@ static void initGL3(const mjvScene* scn, const mjrContext* con) {
 
 
 
+// light type is supported by the fixed-function pipeline
+static int isSupportedLight(const mjvLight* light) {
+  return light->type == mjLIGHT_DIRECTIONAL || light->type == mjLIGHT_SPOT;
+}
+
+
+
 // init lights
-static void initLights(mjvScene* scn) {
-  // create some ambient light if no ligths are present
-  float global = scn->nlight ? 0 : 0.3f;
+static int initLights(mjvScene* scn, int* light_id) {
+  GLint max_lights = 0;
+  glGetIntegerv(GL_MAX_LIGHTS, &max_lights);
+  max_lights = mjMAX(0, mjMIN(8, max_lights));
+
+  // count supported lights, compact into hardware slots
+  int n = mjMIN(mjMAXLIGHT, scn->nlight);
+  int nsupported = 0;
+  for (int i=0; i < n && nsupported < max_lights; i++) {
+    // ignore unsupported light types: mjLIGHT_POINT, mjLIGHT_IMAGE
+    if (isSupportedLight(scn->lights+i)) {
+      light_id[nsupported++] = i;
+    }
+  }
+
+  // create some ambient light if no supported lights are present
+  float global = nsupported ? 0 : 0.3f;
   float rgba_global[4] = {global, global, global, 1};
 
   // init light model
@@ -670,14 +800,16 @@ static void initLights(mjvScene* scn) {
   glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, 1);
 
   // set light properties
-  for (int i=0; i < scn->nlight; i++) {
+  for (int i=0; i < nsupported; i++) {
+    const mjvLight* light = scn->lights+light_id[i];
+
     // colors
-    glLightfv(GL_LIGHT0+i, GL_AMBIENT, scn->lights[i].ambient);
-    glLightfv(GL_LIGHT0+i, GL_DIFFUSE, scn->lights[i].diffuse);
-    glLightfv(GL_LIGHT0+i, GL_SPECULAR, scn->lights[i].specular);
+    glLightfv(GL_LIGHT0+i, GL_AMBIENT, light->ambient);
+    glLightfv(GL_LIGHT0+i, GL_DIFFUSE, light->diffuse);
+    glLightfv(GL_LIGHT0+i, GL_SPECULAR, light->specular);
 
     // parameters for directional light
-    if (scn->lights[i].type == mjLIGHT_DIRECTIONAL) {
+    if (light->type == mjLIGHT_DIRECTIONAL) {
       glLightf(GL_LIGHT0+i, GL_SPOT_EXPONENT,         0);
       glLightf(GL_LIGHT0+i, GL_SPOT_CUTOFF,           180);
       glLightf(GL_LIGHT0+i, GL_CONSTANT_ATTENUATION,  1);
@@ -686,23 +818,21 @@ static void initLights(mjvScene* scn) {
     }
 
     // parameters for spot light
-    else if (scn->lights[i].type == mjLIGHT_SPOT) {
-      glLightf(GL_LIGHT0+i, GL_SPOT_EXPONENT,         scn->lights[i].exponent);
-      glLightf(GL_LIGHT0+i, GL_SPOT_CUTOFF,           scn->lights[i].cutoff);
-      glLightf(GL_LIGHT0+i, GL_CONSTANT_ATTENUATION,  scn->lights[i].attenuation[0]);
-      glLightf(GL_LIGHT0+i, GL_LINEAR_ATTENUATION,    scn->lights[i].attenuation[1]);
-      glLightf(GL_LIGHT0+i, GL_QUADRATIC_ATTENUATION, scn->lights[i].attenuation[2]);
-    }
-
-    else {
-      // ignore unsupported light types: mjLIGHT_POINT, mjLIGHT_IMAGE
+    else if (light->type == mjLIGHT_SPOT) {
+      glLightf(GL_LIGHT0+i, GL_SPOT_EXPONENT,         light->exponent);
+      glLightf(GL_LIGHT0+i, GL_SPOT_CUTOFF,           light->cutoff);
+      glLightf(GL_LIGHT0+i, GL_CONSTANT_ATTENUATION,  light->attenuation[0]);
+      glLightf(GL_LIGHT0+i, GL_LINEAR_ATTENUATION,    light->attenuation[1]);
+      glLightf(GL_LIGHT0+i, GL_QUADRATIC_ATTENUATION, light->attenuation[2]);
     }
   }
 
   // disable all lights (enable selectively in render)
-  for (int i=0; i < scn->nlight; i++) {
+  for (int i=0; i < max_lights; i++) {
     glDisable(GL_LIGHT0+i);
   }
+
+  return nsupported;
 }
 
 
@@ -816,7 +946,8 @@ static void adjustLight(const mjvLight* thislight, int n) {
 
 // render
 void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
-  int stereo, nt, ngeom = scn->ngeom, nlight = mjMIN(mjMAXLIGHT, scn->nlight);
+  int stereo, nt, ngeom = scn->ngeom, nlight;
+  int light_id[8];
   unsigned int drawbuffer;
   mjvGLCamera cam;
   mjtNum hpos[3];
@@ -876,6 +1007,10 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
                  scn->skinnormal + 3*scn->skinvertadr[i],
                  GL_STREAM_DRAW);
   }
+  // avoid leaking VBO bindings to subsequent client-array draws (e.g. flex geoms)
+  if (scn->nskin > 0) {
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+  }
 
   // determine drawbuffer; may be changed by stereo later
   if (con->currentBuffer == mjFB_WINDOW) {
@@ -885,7 +1020,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
   }
 
   // init lights
-  initLights(scn);
+  nlight = initLights(scn, light_id);
 
   // compute head position in model space
   mjv_cameraInModel(hpos, NULL, NULL, scn);
@@ -928,12 +1063,11 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
   }
 
   // allow only one reflective geom
-  int j = 0;
+  int reflective_id = -1;
   for (int i=0; i < ngeom; i++) {
-    if (j) {
-      scn->geoms[i].reflectance = 0;
-    } else if (isReflective(scn->geoms + i)) {
-      j = 1;
+    if (isReflective(scn->geoms+i)) {
+      reflective_id = i;
+      break;
     }
   }
 
@@ -957,6 +1091,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
   }
 
   // SIDEBYSIDE: reduce viewport
+  mjrRect full_viewport = viewport;
   if (stereo == mjSTEREO_SIDEBYSIDE) {
     viewport.width /= 2;
   }
@@ -1024,7 +1159,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
         // get geom pointer
         thisgeom = scn->geoms + i;
 
-        if (isReflective(thisgeom)) {
+        if (i == reflective_id) {
           // if box, replace with temporary plane matching Z+ box side
           if (thisgeom->type == mjGEOM_BOX) {
             // copy and convert to plane
@@ -1080,9 +1215,9 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
           glPushMatrix();
           mjr_reflect(thisgeom->pos, thisgeom->mat);
 
-          // set light position and direction, enable
+          // set light position and direction, enable supported lights
           for (int j=0; j < nlight; j++) {
-            adjustLight(scn->lights+j, j);
+            adjustLight(scn->lights+light_id[j], j);
             glEnable(GL_LIGHT0+j);
           }
 
@@ -1134,8 +1269,9 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
 
     // set light position and direction, enable non-shadow lights
     for (int i=0; i < nlight; i++) {
+      thislight = scn->lights+light_id[i];
+
       // set light
-      thislight = scn->lights + i;
       adjustLight(thislight, i);
 
       // enable lights without shadows
@@ -1148,15 +1284,14 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
     //  (only one allowed, more would result in weird transparency)
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
-    for (int i=0; i < ngeom; i++)
-      if (isReflective(scn->geoms+i)) {
-        renderGeom(scn->geoms+i, mjrRND_NORMAL, headpos, scn, con);
-      }
+    if (reflective_id >= 0) {
+      renderGeom(scn->geoms+reflective_id, mjrRND_NORMAL, headpos, scn, con);
+    }
     glDisable(GL_BLEND);
 
     // render remaining opaque geoms
     for (int i=0; i < ngeom; i++) {
-      if (!scn->geoms[i].transparent && !isReflective(scn->geoms+i)) {
+      if (!scn->geoms[i].transparent && i != reflective_id) {
         renderGeom(scn->geoms+i, mjrRND_NORMAL, headpos, scn, con);
       }
     }
@@ -1175,8 +1310,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
     // shadow map rendering
     if (scn->flags[mjRND_SHADOW] && con->shadowFBO) {
       for (int i=0; i < nlight; i++) {
-        // get pointer
-        thislight = scn->lights + i;
+        thislight = scn->lights+light_id[i];
 
         if (thislight->castshadow) {
           // prepare up-direction
@@ -1201,8 +1335,6 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
           } else if (thislight->type == mjLIGHT_SPOT) {
             mjr_perspective(mju_min(2*thislight->cutoff*con->shadowScale, 160), 1,
                             cam.frustum_near, cam.frustum_far);
-          } else {
-            // ignore unsupported light types: mjLIGHT_POINT, mjLIGHT_IMAGE
           }
           glGetFloatv(GL_PROJECTION_MATRIX, lightProject);
 
@@ -1317,7 +1449,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
         if (con->textureType[i] == mjTEXTURE_SKYBOX) {
           // save first skybox texture id in tempgeom
           memset(&tempgeom, 0, sizeof(mjvGeom));
-          tempgeom.matid = mjMAXMATERIAL - 1;
+          tempgeom.texid = i;
 
           // modify settings
           glDisable(GL_LIGHTING);
@@ -1399,7 +1531,7 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
 
     //------------------------------------ transparent regular rendering
 
-    // enable lights
+    // enable supported lights
     for (int i=0; i < nlight; i++) {
       glEnable(GL_LIGHT0+i);
     }
@@ -1451,6 +1583,12 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
     glEnable(GL_LIGHTING);
   }
 
+  // restore full viewport after stereo rendering
+  if (stereo == mjSTEREO_SIDEBYSIDE) {
+    viewport = full_viewport;
+    glViewport(viewport.left, viewport.bottom, viewport.width, viewport.height);
+  }
+
   // frame
   if (scn->framewidth) {
     // prepare
@@ -1499,9 +1637,11 @@ void mjr_render(mjrRect viewport, mjvScene* scn, const mjrContext* con) {
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     void* depth_buf = mju_malloc(sizeof(float) * viewport.width * viewport.height);
-    glReadPixels(0, 0, viewport.width, viewport.height, GL_DEPTH_COMPONENT, GL_FLOAT, depth_buf);
+    glReadPixels(viewport.left, viewport.bottom, viewport.width, viewport.height,
+                 GL_DEPTH_COMPONENT, GL_FLOAT, depth_buf);
 
     GLuint depth_tex;
+    glActiveTexture(GL_TEXTURE0);
     glEnable(GL_TEXTURE_2D);
     glGenTextures(1, &depth_tex);
     glBindTexture(GL_TEXTURE_2D, depth_tex);

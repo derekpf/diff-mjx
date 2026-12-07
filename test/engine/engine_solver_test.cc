@@ -15,12 +15,15 @@
 // Tests for engine/engine_solver.c
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
+#include "src/engine/engine_metric.h"
 #include "test/fixture.h"
 
 namespace mujoco {
@@ -40,34 +43,36 @@ TEST_F(SolverTest, IslandsEquivalent) {
   char error[1024];
   mjModel* model = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
   ASSERT_THAT(model, NotNull()) << error;
-  model->opt.solver = mjSOL_CG;                 // use CG solver
-  model->opt.jacobian = mjJAC_SPARSE;           // use sparse
-  model->opt.tolerance = 0;                     // set tolerance to 0
-  model->opt.ls_tolerance = 0;                  // set ls_tolerance to 0
-  model->opt.ccd_tolerance = 0;                 // set ccd_tolerance to 0
-  model->opt.disableflags |= mjDSBL_MULTICCD;   // disable multiccd
+  model->opt.solver = mjSOL_CG;                // use CG solver
+  model->opt.jacobian = mjJAC_SPARSE;          // use sparse
+  model->opt.tolerance = 0;                    // set tolerance to 0
+  model->opt.ls_tolerance = 0;                 // set ls_tolerance to 0
+  model->opt.ccd_tolerance = 0;                // set ccd_tolerance to 0
+  model->opt.disableflags |= mjDSBL_MULTICCD;  // disable multiccd
 
   int nv = model->nv;
 
   int state_size = mj_stateSize(model, mjSTATE_INTEGRATION);
-  mjtNum* state = (mjtNum*) mju_malloc(sizeof(mjtNum)*state_size);
+  mjtNum* state = (mjtNum*)mju_malloc(sizeof(mjtNum) * state_size);
 
   mjData* data_island = mj_makeData(model);
   mjData* data_noisland = mj_makeData(model);
 
   constexpr int kNumTol = 3;
-  mjtNum maxiter[kNumTol] = {30,   40,   60};
+  mjtNum maxiter[kNumTol] = {30, 40, 60};
   // Below are 3 tolerances associated with 3 different iteration counts.
   // Tolerances are set to be ~12x higher than failure thresholds.
   // The point of this test is to show that CG convergence is actually not very
   // precise, simply changing whether islands are used changes the solution by
   // quite a lot, even at high iteration count and zero {ls_}tolerance.
   // Increasing the iteration count higher than 60 does not improve convergence.
+  // clang-format off
   mjtNum rtol[kNumTol] = {
       MjTol(1e-1, 1.2e-1),
       MjTol(3e-2, 2e-2),
       MjTol(1.3e-5, 2.8e-3)
   };
+  // clang-format on
 
   for (int i = 0; i < kNumTol; ++i) {
     model->opt.iterations = maxiter[i];
@@ -179,7 +184,7 @@ TEST_F(SolverTest, IslandsEquivalentForward) {
           mj_forward(model, data_noisland);
 
           // forward with islands enabled
-          model->opt.disableflags &= ~mjDSBL_ISLAND;   // enable islands
+          model->opt.disableflags &= ~mjDSBL_ISLAND;  // enable islands
           mj_forward(model, data_island);
 
           mjtNum max_diff = 0;
@@ -188,8 +193,8 @@ TEST_F(SolverTest, IslandsEquivalentForward) {
           int worst_idx = -1;
           mjtNum scale = 0.5 * (mju_norm(data_noisland->qacc, nv) +
                                 mju_norm(data_island->qacc, nv));
-          mjtNum rtol = solver == mjSOL_CG ? MjTol(1e-8, 1e-4)
-                                           : MjTol(1e-13, 1e-3);
+          mjtNum rtol =
+              solver == mjSOL_CG ? MjTol(1e-8, 1e-4) : MjTol(1e-13, 1e-3);
           mjtNum worst_allowed = scale * rtol;
 
           for (int j = 0; j < nv; j++) {
@@ -237,21 +242,19 @@ TEST_F(SolverTest, SolversEquivalent) {
     SolverTolerances tolerances;
   } kConfigs[] = {
       {.path = kModelPath,
-       .tolerances =
-           {
-               .newton        = MjTol(1e-13, 1e-5),
-               .cg            = MjTol(1e-13, 1e-5),
-               .pgs_pyramidal = MjTol(1e-13, 1e-5),
-               .pgs_elliptic  = MjTol(1e-3,  1e-3),
-           }},
+       .tolerances = {
+           .newton = MjTol(1e-13, 1e-5),
+           .cg = MjTol(1e-13, 1e-5),
+           .pgs_pyramidal = MjTol(1e-13, 1e-5),
+           .pgs_elliptic = MjTol(1e-3, 1e-3),
+       }},
       {.path = kHumanoidPath,
-       .tolerances =
-           {
-               .newton        = MjTol(1e-13, 1e-5),
-               .cg            = MjTol(1e-12, 1e-5),
-               .pgs_pyramidal = MjTol(1e-12, 1e-5),
-               .pgs_elliptic  = MjTol(1e-8,  1e-4),
-           }},
+       .tolerances = {
+           .newton = MjTol(1e-13, 1e-5),
+           .cg = MjTol(1e-12, 1e-5),
+           .pgs_pyramidal = MjTol(1e-12, 1e-5),
+           .pgs_elliptic = MjTol(1e-8, 1e-4),
+       }},
   };
 
   for (const auto& config : kConfigs) {
@@ -344,6 +347,1976 @@ TEST_F(SolverTest, SolversEquivalent) {
     mj_deleteData(data_truth);
     mj_deleteData(data);
     mj_deleteModel(model);
+  }
+}
+
+TEST_F(SolverTest, EllipticLineSearchPrecisionDiagnostics) {
+  std::string xml = R"(
+  <mujoco>
+    <option cone="elliptic" solver="Newton"/>
+    <worldbody>
+      <geom name="floor" type="plane" size="10 10 1"/>
+      <body name="box" pos="0 0 0.499">
+        <joint type="free"/>
+        <geom type="box" size="0.5 0.5 0.5" mass="1" friction="0.5"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // Set gravity to 0
+  model->opt.gravity[0] = 0;
+  model->opt.gravity[1] = 0;
+  model->opt.gravity[2] = 0;
+
+  for (double fn : {1e2, 1e4, 1e6, 1e8}) {
+    mj_resetData(model.get(), data.get());
+
+    // Apply large downward force
+    data->qfrc_applied[2] = -fn;
+
+    // Apply large lateral force (dynamic friction limit is 0.5 * fn)
+    double ft = fn * 1.5;
+    data->qfrc_applied[0] = ft;
+
+    mj_forward(model.get(), data.get());
+
+    int niter = std::min(data->solver_niter[0], mjNSOLVER);
+    for (int i = 0; i < niter; ++i) {
+      const mjSolverStat& stat = data->solver[i];
+      EXPECT_GE(stat.improvement, -MjTol(1e-5, 100.0));
+    }
+  }
+}
+
+TEST_F(SolverTest, EllipticLineSearchCancellation) {
+  std::string xml = R"(
+  <mujoco>
+    <option timestep="0.016" integrator="discrete" cone="elliptic" impratio="10"
+            noslip_iterations="2">
+      <flag refsafe="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 .1" solref="0.002 1"/>
+      <body pos="0 0 0.05">
+        <freejoint/>
+        <geom type="box" size=".05 .05 .05" mass="1" solref="0.002 1" condim="6"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // Sliding box decelerating to rest across slightly perturbed initial
+  // velocities: when the Newton step cancels the tangential velocity in the
+  // elliptic cone middle zone, the linesearch second derivative must remain
+  // positive without triggering a non-convexity warning.
+  for (double v0 : {1.95, 1.97, 1.99, 2.01, 2.03, 2.05}) {
+    mj_resetData(model.get(), data.get());
+    data->qvel[0] = v0;
+    data->qvel[1] = 1e-6;
+    for (int i = 0; i < 120; ++i) {
+      mj_step(model.get(), data.get());
+    }
+  }
+}
+
+// Newton terminates early when the decrement predicts sub-tolerance improvement
+TEST_F(SolverTest, NewtonDecrementTermination) {
+  const std::string xml_path = GetTestDataFilePath(kHumanoidPath);
+  char error[1024];
+  mjModel* model = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  model->opt.solver = mjSOL_NEWTON;
+  model->opt.disableflags |= mjDSBL_ISLAND;  // monolithic solve
+  model->opt.iterations = 100;
+  const mjtNum tolerance = MjTol(1e-6, 1e-4);
+
+  int state_size = mj_stateSize(model, mjSTATE_FULLPHYSICS);
+  mjtNum* state = (mjtNum*)mju_malloc(sizeof(mjtNum) * state_size);
+
+  mjData* data = mj_makeData(model);
+  mjData* data_test = mj_makeData(model);
+  mjData* data_deep = mj_makeData(model);
+  mj_resetDataKeyframe(model, data, 0);
+
+  int nfired = 0;
+  mjtNum max_leftover = 0;
+  for (int step = 0; step < 200; step++) {
+    model->opt.tolerance = tolerance;
+    mj_step(model, data);
+    mj_getState(model, data, state, mjSTATE_FULLPHYSICS);
+
+    // solve with the test tolerance
+    mj_setState(model, data_test, state, mjSTATE_FULLPHYSICS);
+    mj_forward(model, data_test);
+
+    // reference: tolerance 0 runs until the line search finds no improvement
+    model->opt.tolerance = 0;
+    mj_setState(model, data_deep, state, mjSTATE_FULLPHYSICS);
+    mj_forward(model, data_deep);
+
+    // accuracy: both runs produce identical iterates up to the test run's
+    // stopping point, so the cost improvement forgone by early termination is
+    // the sum of the deep run's remaining (scaled) improvements
+    int niter = data_test->solver_niter[0];
+    int niter_deep = std::min(data_deep->solver_niter[0], mjNSOLVER);
+    mjtNum leftover = 0;
+    for (int i = niter; i < niter_deep; i++) {
+      leftover += max(static_cast<mjtNum>(0), data_deep->solver[i].improvement);
+    }
+    max_leftover = max(max_leftover, leftover);
+
+    // count decrement terminations: the test run stopped while both existing
+    // criteria were above tolerance, and the deep run shows that the next
+    // iteration would have improved the cost by less than tolerance
+    if (niter > 0 && niter < std::min(model->opt.iterations, mjNSOLVER) &&
+        data_deep->solver_niter[0] > niter) {
+      const mjSolverStat& last = data_test->solver[niter - 1];
+      const mjSolverStat& next = data_deep->solver[niter];
+      if (last.improvement >= tolerance && last.gradient >= tolerance &&
+          next.improvement < tolerance) {
+        nfired++;
+      }
+    }
+  }
+
+  EXPECT_LT(max_leftover, 10 * tolerance)
+      << "early termination forgoes more than a small multiple of tolerance";
+  EXPECT_GT(nfired, 0)
+      << "no state exercised the Newton decrement termination criterion";
+
+  mj_deleteData(data_deep);
+  mj_deleteData(data_test);
+  mj_deleteData(data);
+  mju_free(state);
+  mj_deleteModel(model);
+}
+
+// a settled, warmstarted scene certifies convergence and solves in zero
+// iterations
+TEST_F(SolverTest, WarmstartZeroIterations) {
+  std::string xml = R"(
+  <mujoco>
+    <worldbody>
+      <geom type="plane" size="1 1 .1"/>
+      <body pos="0 0 0.1">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+  model->opt.disableflags |=
+      mjDSBL_ISLAND;  // monolithic solve: stats in slot 0
+  model->opt.enableflags |= mjENBL_FWDINV;
+
+  int nv = model->nv;
+  int state_size = mj_stateSize(model.get(), mjSTATE_FULLPHYSICS);
+  std::vector<mjtNum> state(state_size);
+  std::vector<mjtNum> qacc(nv), qfrc(nv);
+
+  // float32 cannot resolve the default tolerance: use a resolvable one
+  const mjtNum tolerance = MjTol(1e-8, 1e-6);
+
+  for (mjtSolver solver : {mjSOL_CG, mjSOL_NEWTON}) {
+    for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+      for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
+        std::string config =
+            std::string(solver == mjSOL_CG ? "CG" : "Newton") +
+            (cone == mjCONE_ELLIPTIC ? "/elliptic" : "/pyramidal") +
+            (jacobian == mjJAC_SPARSE ? "/sparse" : "/dense");
+        model->opt.solver = solver;
+        model->opt.cone = cone;
+        model->opt.jacobian = jacobian;
+        model->opt.tolerance = tolerance;
+
+        // settle the box on the plane
+        mj_resetData(model.get(), data.get());
+        for (int i = 0; i < 500; i++) {
+          mj_step(model.get(), data.get());
+        }
+        mj_getState(model.get(), data.get(), state.data(), mjSTATE_FULLPHYSICS);
+
+        // solve once more: certificate fires, forward/inverse stay consistent
+        mj_forward(model.get(), data.get());
+        EXPECT_EQ(data->solver_niter[0], 0) << config;
+
+        // thresholds here and below are ~10x above measured, per precision
+        EXPECT_LT(data->solver_fwdinv[0], MjTol(1e-12, 1e-4)) << config;
+        EXPECT_LT(data->solver_fwdinv[1], MjTol(1e-2, 2e-1)) << config;
+        mju_copy(qacc.data(), data->qacc, nv);
+        mju_copy(qfrc.data(), data->qfrc_constraint, nv);
+
+        // control arm: tolerance = 0 disables the certificate, full solve from
+        // the same state must agree with the skipped solve
+        model->opt.tolerance = 0;
+        mj_setState(model.get(), data.get(), state.data(), mjSTATE_FULLPHYSICS);
+        mj_forward(model.get(), data.get());
+        mjtNum dqacc = 0, dqfrc = 0;
+        for (int j = 0; j < nv; j++) {
+          dqacc = max(dqacc, std::abs(qacc[j] - data->qacc[j]));
+          dqfrc = max(dqfrc, std::abs(qfrc[j] - data->qfrc_constraint[j]));
+        }
+        EXPECT_LT(dqacc, MjTol(2e-4, 1.5e-3)) << config;
+        EXPECT_LT(dqfrc, MjTol(2e-2, 4e-1)) << config;
+
+        // guard: a perturbed scene does not certify
+        model->opt.tolerance = tolerance;
+        mj_setState(model.get(), data.get(), state.data(), mjSTATE_FULLPHYSICS);
+        data->qfrc_applied[0] = 5;
+        mj_forward(model.get(), data.get());
+        EXPECT_GT(data->solver_niter[0], 0) << config;
+        data->qfrc_applied[0] = 0;
+      }
+    }
+  }
+}
+
+// per-island certificates: settled islands solve in zero iterations while
+// islands with new loads solve normally
+TEST_F(SolverTest, WarmstartZeroIterationsIslands) {
+  std::string xml = R"(
+  <mujoco>
+    <worldbody>
+      <geom type="plane" size="2 2 .1"/>
+      <body pos="-0.5 0 0.1">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1"/>
+      </body>
+      <body pos="0.5 0 0.1">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // float32 cannot resolve the default tolerance: use a resolvable one
+  model->opt.tolerance = MjTol(1e-8, 2e-6);
+
+  // settle both boxes, islands enabled (default)
+  for (int i = 0; i < 500; i++) {
+    mj_step(model.get(), data.get());
+  }
+
+  // both islands certify: zero iterations everywhere
+  mj_forward(model.get(), data.get());
+  ASSERT_EQ(data->nisland, 2);
+  EXPECT_EQ(data->solver_niter[0], 0);
+  EXPECT_EQ(data->solver_niter[1], 0);
+
+  // kick the second box: its island solves, the settled island still certifies
+  data->qfrc_applied[6] = 5;
+  mj_forward(model.get(), data.get());
+  ASSERT_EQ(data->nisland, 2);
+  int island1 = data->dof_island[0];
+  int island2 = data->dof_island[6];
+  ASSERT_GE(island1, 0);
+  ASSERT_GE(island2, 0);
+  ASSERT_NE(island1, island2);
+  EXPECT_EQ(data->solver_niter[island1], 0);
+  EXPECT_GT(data->solver_niter[island2], 0);
+}
+
+// tolerance == 0 disables early termination, including the Newton decrement
+TEST_F(SolverTest, ZeroToleranceDisablesTermination) {
+  const std::string xml_path = GetTestDataFilePath(kHumanoidPath);
+  char error[1024];
+  mjModel* model = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  model->opt.solver = mjSOL_NEWTON;
+  model->opt.disableflags |= mjDSBL_ISLAND | mjDSBL_WARMSTART;
+  model->opt.tolerance = 0;
+  model->opt.iterations = 3;
+
+  mjData* data = mj_makeData(model);
+  for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+    model->opt.cone = cone;
+    mj_resetDataKeyframe(model, data, 0);
+    mj_forward(model, data);
+    EXPECT_EQ(data->solver_niter[0], 3)
+        << "cone: " << (cone == mjCONE_ELLIPTIC ? "elliptic" : "pyramidal");
+  }
+
+  mj_deleteData(data);
+  mj_deleteModel(model);
+}
+
+// With condim 6 and the default friction (1, 0.005, 0.0001) the local
+// elliptic-cone Hessian spans the friction ratios squared, a condition number
+// around 1e9, which exhausts the single-precision mantissa. Newton factorizes
+// it per contact and folds the factor into the full Hessian with rank-1
+// updates, so a Cholesky that responds to a vanishing pivot by clamping the
+// diagonal and then dividing the rest of the column by it -- scaling that
+// column by 1/sqrt(mindiag) -- injects enormous coupling where there is no
+// curvature. This pose reached rank 4 of 6 one step before qacc went to NaN.
+TEST_F(SolverTest, EllipticConeHessianSurvivesFrictionRatios) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <default>
+      <geom condim="6"/>
+    </default>
+    <worldbody>
+      <geom name="floor" type="plane" size=".5 1 .01"/>
+      <body name="b1" pos="0 0 .4" euler="5 4 3">
+        <freejoint/>
+        <geom type="box" pos="0 0 .06" size=".15 .15 .03"/>
+        <geom type="box" pos="-.05 0 .005" size=".04 .04 .025" euler="1 1 1"/>
+        <geom size=".05" pos=".1 -.1 .04"/>
+      </body>
+      <body name="b2" pos="0 0 .2">
+        <joint type="ball" springdamper="0.1 1"/>
+        <geom type="box" size=".2 .2 .05"/>
+        <geom size=".05" pos=".1 .1 .05"/>
+        <geom type="box" size=".05 .05 .01" pos=".1 -.1 .06" euler="2 2 2"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  model->opt.cone = mjCONE_ELLIPTIC;
+  model->opt.solver = mjSOL_NEWTON;
+
+  // both factorizations reach the same pivot, at different steps
+  for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
+    model->opt.jacobian = jacobian;
+    MjDataPtr data = MakeData(model);
+
+    // bounded by step count, not by data->time: a divergence resets mjData and
+    // rewinds the clock, so a time-based loop would never terminate
+    for (int step = 0; step < 200; step++) {
+      mj_step(model.get(), data.get());
+      for (int i = 0; i < mjNWARNING; i++) {
+        ASSERT_EQ(data->warning[i].number, 0)
+            << "warning " << i << " at step " << step << ", jacobian "
+            << jacobian;
+      }
+    }
+  }
+}
+
+// With many sliding contacts, the sparse elliptic Newton solver rebuilds the
+// cone-augmented factor with one refactorization instead of per-contact rank-1
+// updates (cone folding). The folded factor must match the incremental one, so
+// sparse and dense (which always uses rank-1 updates) must agree. The scene is
+// a walled corner where a pile of 29 boxes clumps under diagonal gravity and
+// slides steadily, holding most contacts in cone state; mixed condim exercises
+// contact dim 3, 4 and 6.
+TEST_F(SolverTest, ConeFoldEquivalent) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option cone="elliptic" solver="Newton" gravity="-8 -8 -10">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom name="floor" type="plane" size="1 1 .01"/>
+      <geom name="wallx" type="box" size=".02 .5 .1" pos="-.5 0 .1"/>
+      <geom name="wally" type="box" size=".5 .02 .1" pos="0 -.5 .1"/>
+      <replicate count="2" offset="0 .11 0">
+        <replicate count="2" offset=".11 0 0">
+          <replicate count="2" offset="0 0 .11">
+            <body pos="-.35 -.35 .06">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+        </replicate>
+      </replicate>
+      <body pos="-.1 -.1 .06">
+        <freejoint/>
+        <geom type="box" size=".05 .05 .05" condim="4" friction="1 .01 .01"/>
+      </body>
+      <body pos="-.1 -.25 .06">
+        <freejoint/>
+        <geom type="box" size=".05 .05 .05" condim="6" friction="1 .01 .0001"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  model->opt.tolerance = 0;  // run all iterations for tight convergence
+  int nv = model->nv;
+
+  model->opt.jacobian = mjJAC_SPARSE;
+  MjDataPtr data_sparse = MakeData(model);
+  MjDataPtr data_dense = MakeData(model);
+
+  // let the pile fall and clump against the walls (sparse drives the state)
+  for (int step = 0; step < 40; step++) {
+    mj_step(model.get(), data_sparse.get());
+  }
+
+  int state_size = mj_stateSize(model.get(), mjSTATE_PHYSICS);
+  std::vector<mjtNum> state(state_size);
+
+  // compare sparse (folding) and dense (rank-1 updates) accelerations while
+  // the clump slides
+  for (int step = 0; step < 15; step++) {
+    mj_getState(model.get(), data_sparse.get(), state.data(), mjSTATE_PHYSICS);
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    mj_forward(model.get(), data_sparse.get());
+
+    model->opt.jacobian = mjJAC_DENSE;
+    mj_setState(model.get(), data_dense.get(), state.data(), mjSTATE_PHYSICS);
+    mj_forward(model.get(), data_dense.get());
+
+    for (int j = 0; j < nv; j++) {
+      mjtNum scale = max(static_cast<mjtNum>(1), std::abs(data_dense->qacc[j]));
+      EXPECT_NEAR(data_sparse->qacc[j] / scale, data_dense->qacc[j] / scale,
+                  MjTol(1e-6, 1e-3))
+          << "dof " << j << " at step " << step;
+    }
+    for (int i = 0; i < mjNWARNING; i++) {
+      ASSERT_EQ(data_sparse->warning[i].number, 0)
+          << "warning " << i << " at step " << step;
+    }
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    mj_step(model.get(), data_sparse.get());
+  }
+}
+
+// A chain of thin capsules whose tip is connected to a slider: the connect
+// fills H = M + J'*D*J, and once the chain sags, the twist pivots of the
+// reverse factorization (the capsules' tiny axial inertia) are five orders of
+// magnitude below their diagonals. In single precision rounding loses one:
+// Newton must clamp and decouple it and continue, not abort or diverge.
+TEST_F(SolverTest, NewtonHessianSurvivesLostPivot) {
+  std::string xml = "<mujoco><worldbody>";
+  for (int i = 0; i < 40; i++) {
+    xml += (i == 0)    ? "<body pos='0 0 0'>"
+           : (i == 39) ? "<body name='B_last' pos='.025 0 0'>"
+                       : "<body pos='.025 0 0'>";
+    xml += "<joint type='ball' damping='.015'/>";
+    xml +=
+        "<geom type='capsule' size='.005' fromto='0 0 0 .025 0 0' "
+        "contype='0' conaffinity='0'/>";
+  }
+  for (int i = 0; i < 40; i++) {
+    xml += "</body>";
+  }
+  xml += R"(
+      <body name="slider" pos="1 0 0">
+        <joint type="slide" axis="1 0 0" damping=".1"/>
+        <geom size=".01" contype="0" conaffinity="0"/>
+      </body>
+    </worldbody>
+    <equality>
+      <connect body1="B_last" body2="slider" anchor=".025 0 0"/>
+    </equality>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  model->opt.solver = mjSOL_NEWTON;
+
+  for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
+    for (int disableflags : {0, (int)mjDSBL_ISLAND}) {
+      model->opt.jacobian = jacobian;
+      model->opt.disableflags = disableflags;
+      MjDataPtr data = MakeData(model);
+
+      // bounded by step count: a divergence resets mjData and rewinds the clock
+      for (int step = 0; step < 200; step++) {
+        mj_step(model.get(), data.get());
+      }
+      EXPECT_EQ(data->warning[mjWARN_BADQACC].number, 0)
+          << "jacobian " << jacobian << ", disableflags " << disableflags;
+    }
+  }
+}
+
+// When the arena has enough room for PrimalAllocate and CG but not for Newton's
+// sparse Hessian/Cholesky factor, MakeHessian warns (mjWARN_CNSTRFULL) and
+// mj_solPrimal falls back to CG instead of aborting in mj_stackAlloc.
+TEST_F(SolverTest, NewtonFallsBackToCGOnArenaExhaustion) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="implicitfast" solver="Newton"/>
+    <worldbody>
+      <geom type="plane" size="2 2 .01"/>
+      <flexcomp name="cloth" type="grid" dim="2" count="20 20 1"
+                spacing=".01 .01 .01" pos="0 0 .001" radius=".002" mass="1">
+        <contact selfcollide="none"/>
+        <edge equality="true"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024] = {0};
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  // first run with ample arena to measure full Newton vs CG arena usage
+  MjDataPtr data_full = MakeData(model);
+  mj_step(model.get(), data_full.get());
+  ASSERT_EQ(data_full->warning[mjWARN_CNSTRFULL].number, 0);
+
+  model->opt.solver = mjSOL_CG;
+  MjDataPtr data_cg = MakeData(model);
+  mj_step(model.get(), data_cg.get());
+  ASSERT_LT(data_cg->maxuse_arena, data_full->maxuse_arena);
+
+  // set narena large enough for PrimalAllocate + CG, but too small for Newton's
+  // L factor
+  model->opt.solver = mjSOL_NEWTON;
+  model->narena = (data_cg->maxuse_arena + data_full->maxuse_arena) / 2;
+  MjDataPtr data_tight = MakeData(model);
+  mock_warning_handler.ExpectWarnings("Insufficient arena memory");
+  mj_step(model.get(), data_tight.get());
+  EXPECT_GT(data_tight->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(data_tight->warning[mjWARN_BADQACC].number, 0);
+
+  // also test dense Newton with discrete flex metric (flg_metric && !is_sparse)
+  static constexpr char xml_dense[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" jacobian="dense">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 .01"/>
+      <flexcomp name="rod" type="grid" dim="1" count="12 1 1"
+                spacing=".02 .02 .02" pos="0 0 .001" radius=".005" mass="1">
+        <contact selfcollide="none"/>
+        <elasticity young="1e3" damping="1"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr model_dense = LoadModelFromString(xml_dense, error, sizeof(error));
+  ASSERT_THAT(model_dense.get(), NotNull()) << error;
+
+  MjDataPtr dense_full = MakeData(model_dense);
+  mj_step(model_dense.get(), dense_full.get());
+  ASSERT_EQ(dense_full->warning[mjWARN_CNSTRFULL].number, 0);
+
+  // set narena just above dense_full->maxuse_arena so PrimalAllocate + cg_buf
+  // fit, but MakeHessian's metric_bytes reserve check fails and falls back to
+  // CG (the margin scales with the precision, as the reserve does)
+  model_dense->narena = dense_full->maxuse_arena + 128 * sizeof(mjtNum);
+  MjDataPtr dense_tight = MakeData(model_dense);
+  mock_warning_handler.ExpectWarnings("Insufficient arena memory");
+  mj_step(model_dense.get(), dense_tight.get());
+  EXPECT_GT(dense_tight->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(dense_tight->warning[mjWARN_BADQACC].number, 0);
+
+  // discrete 2D flex (flg_metric && is_sparse) where primalTryReorder adopts
+  // perm and MakeHessian then runs out of arena for L and falls back to CG
+  static constexpr char xml_disc[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 .01"/>
+      <flexcomp name="sheet" type="grid" dim="2" count="10 10 1"
+                spacing=".015 .015 .015" pos="0 0 .001" radius=".003" mass="1">
+        <contact selfcollide="none"/>
+        <elasticity young="1e3" damping="1" thickness=".004" elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr model_disc = LoadModelFromString(xml_disc, error, sizeof(error));
+  ASSERT_THAT(model_disc.get(), NotNull()) << error;
+
+  MjDataPtr disc_full = MakeData(model_disc);
+  mj_forward(model_disc.get(), disc_full.get());
+  ASSERT_EQ(disc_full->warning[mjWARN_CNSTRFULL].number, 0);
+
+  MjDataPtr disc_cg = MakeData(model_disc);
+  mj_forward(model_disc.get(), disc_cg.get());
+  model_disc->opt.solver = mjSOL_CG;
+  mj_fwdConstraint(model_disc.get(), disc_cg.get());
+  ASSERT_EQ(disc_cg->warning[mjWARN_CNSTRFULL].number, 0);
+
+  model_disc->opt.solver = mjSOL_NEWTON;
+  MjDataPtr disc_tight = MakeData(model_disc);
+  mj_forward(model_disc.get(), disc_tight.get());
+  ASSERT_EQ(disc_tight->warning[mjWARN_CNSTRFULL].number, 0);
+  // tighten narena right before mj_fwdConstraint so primalTryReorder adopts
+  // perm and MakeHessian runs out of room for L, falling back to CG cleanly
+  disc_tight->narena = disc_full->maxuse_arena - 4096;
+  mock_warning_handler.ExpectWarnings("Insufficient arena memory");
+  mj_fwdConstraint(model_disc.get(), disc_tight.get());
+  EXPECT_GT(disc_tight->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(disc_tight->warning[mjWARN_BADQACC].number, 0);
+  for (int i = 0; i < model_disc->nv; i++) {
+    EXPECT_NEAR(disc_tight->qacc[i], disc_cg->qacc[i], MjTol(1e-7, 1e-3))
+        << "dof " << i;
+  }
+}
+
+// Elliptic cone Hessian and PrimalEval remain finite when the initial iterate
+// has a tangential residual T > 0 small enough that T^3 underflows to zero.
+TEST_F(SolverTest, EllipticConeSmallTangentNoNaN) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option cone="elliptic"/>
+    <worldbody>
+      <geom type="plane" size="1 1 .1"/>
+      <body pos="0 0 .099">
+        <freejoint/>
+        <geom size=".1" condim="6" friction="1 .01 .001" solref="-0 -1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  // zero contact stiffness at rest so efc_aref == 0: a tiny x warmstart gives
+  // N == 0 and T^2 normal but T^3 == 0, i.e. the middle zone of the cone at
+  // alpha = 0 (CG reaches it only via PrimalEval, Newton also via the Hessian)
+  const mjtNum tiny_ax = MjEps(1e-130, 1e-18);
+  for (mjtSolver solver : {mjSOL_NEWTON, mjSOL_CG}) {
+    for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
+      model->opt.solver = solver;
+      model->opt.jacobian = jacobian;
+      MjDataPtr data = MakeData(model);
+      data->qacc_warmstart[0] = tiny_ax;
+
+      mj_step(model.get(), data.get());
+      EXPECT_EQ(data->warning[mjWARN_BADQACC].number, 0)
+          << "solver " << solver << ", jacobian " << jacobian;
+      for (int j = 0; j < model->nv; j++) {
+        EXPECT_FALSE(mju_isBad(data->qacc[j]))
+            << "dof " << j << ", solver " << solver << ", jacobian "
+            << jacobian;
+      }
+    }
+  }
+}
+
+TEST_F(SolverTest, UnconstrainedMetricIslandBeyondMaxStat) {
+  std::string xml = R"(
+  <mujoco>
+    <option integrator="discrete" solver="CG"/>
+    <default><geom size=".1" contype="0" conaffinity="0"/></default>
+    <worldbody>)";
+  for (int i = 0; i < mjNISLAND; i++) {
+    xml += "<body><joint type='slide' frictionloss='1'/><geom/></body>";
+  }
+  xml += R"(
+      <body><joint name="ja" type="slide"/><geom/></body>
+      <body><joint name="jb" type="slide"/><geom/></body>
+    </worldbody>
+    <tendon>
+      <fixed damping="1"><joint joint="ja" coef="1"/><joint joint="jb" coef="1"/></fixed>
+    </tendon>
+  </mujoco>)";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  // Island 0 sets solver_nnz[0] = 1 (nJ). Because solver_nnz immediately
+  // follows solver_niter[mjNISLAND] in mjData, an out-of-range write to
+  // solver_niter[mjNISLAND] for island 20 (nefc == 0) would land on and
+  // clobber solver_nnz[0].
+  mj_forward(model.get(), data.get());
+
+  ASSERT_EQ(data->nisland, mjNISLAND + 1);
+  ASSERT_EQ(data->island_nefc[mjNISLAND], 0);
+  EXPECT_EQ(data->solver_nnz[0], 1);
+}
+
+// under integrator="discrete", CG does not false-certify at 0 iterations when
+// a stiff coupled tendon suppresses P^-1*grad along a zero-strain mode
+TEST_F(SolverTest, DiscreteCGCoupledTendonConverges) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.01" gravity="0 0 0"
+      iterations="50"/>
+    <worldbody>
+      <body>
+        <joint name="j1" type="slide"/>
+        <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+      </body>
+      <body>
+        <joint name="j2" type="slide"/>
+        <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed stiffness="1e9">
+        <joint joint="j1" coef="1"/>
+        <joint joint="j2" coef="-1"/>
+      </fixed>
+    </tendon>
+    <equality>
+      <joint joint1="j1" solimp="0.01 0.01 0.01" solref="0 -1e-6"/>
+      <joint joint1="j2" solimp="0.01 0.01 0.01" solref="0 -1e-6"/>
+    </equality>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+
+  const mjtNum tolerance = MjTol(1e-8, 1e-5);
+
+  // reference solution via Newton with tolerance = 0
+  model->opt.solver = mjSOL_NEWTON;
+  model->opt.tolerance = 0;
+  MjDataPtr data_ref = MakeData(model);
+  data_ref->qfrc_applied[1] = 0.2;
+  mj_forward(model.get(), data_ref.get());
+
+  for (bool disable_island : {true, false}) {
+    for (mjtJacobian jacobian : {mjJAC_DENSE, mjJAC_SPARSE}) {
+      if (disable_island) {
+        model->opt.disableflags |= mjDSBL_ISLAND;
+      } else {
+        model->opt.disableflags &= ~mjDSBL_ISLAND;
+      }
+      model->opt.solver = mjSOL_CG;
+      model->opt.jacobian = jacobian;
+      model->opt.tolerance = tolerance;
+
+      MjDataPtr data = MakeData(model);
+      data->qfrc_applied[1] = 0.2;
+      mj_forward(model.get(), data.get());
+
+      EXPECT_GT(data->solver_niter[0], 0);
+      EXPECT_NEAR(data->qacc[0], data_ref->qacc[0], MjTol(1e-7, 1e-5));
+      EXPECT_NEAR(data->qacc[1], data_ref->qacc[1], MjTol(1e-7, 1e-5));
+
+#ifndef mjUSESINGLE
+      // exact warmstart still certifies in 0 iterations
+      mju_copy(data->qacc_warmstart, data_ref->qacc, model->nv);
+      mj_forward(model.get(), data.get());
+      EXPECT_EQ(data->solver_niter[0], 0);
+#endif
+    }
+  }
+}
+
+// Sparse Newton on a 2D continuum flex with discrete metric uses sparse metric
+// Cholesky for qacc_smooth, reorders DOFs to reduce fill, and matches dense
+// Newton under both pyramidal and elliptic friction cones.
+TEST_F(SolverTest, Discrete2DFlexNewtonSparseMatchesDense) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" timestep="0.005"
+            gravity="2 1 -9.81" iterations="100"/>
+    <worldbody>
+      <geom type="sphere" pos="0 0 -0.05" size="0.08"
+        friction="0.8 0.01 0.001"/>
+      <flexcomp name="cloth" type="grid" dim="2" count="14 14 1"
+                spacing="0.015 0.015 0.015" pos="0 0 0.025"
+                radius="0.004" mass="0.5">
+        <contact selfcollide="none" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" damping="5"
+                    thickness="0.005" elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  EXPECT_GT(model->nefmCvert, 0);
+  model->opt.tolerance = MjTol(1e-10, 1e-5);
+
+  for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+    for (bool disable_island : {false, true}) {
+      model->opt.cone = cone;
+      if (disable_island) {
+        model->opt.disableflags |= mjDSBL_ISLAND;
+      } else {
+        model->opt.disableflags &= ~mjDSBL_ISLAND;
+      }
+
+      model->opt.jacobian = mjJAC_DENSE;
+      MjDataPtr data_dense = MakeData(model);
+      mj_step(model.get(), data_dense.get());
+      mj_forward(model.get(), data_dense.get());
+
+      model->opt.jacobian = mjJAC_SPARSE;
+      MjDataPtr data_sparse = MakeData(model);
+      mj_step(model.get(), data_sparse.get());
+      mj_forward(model.get(), data_sparse.get());
+
+      ASSERT_GT(data_sparse->nefc, 0);
+      EXPECT_GT(data_sparse->nefmL, 0);
+      EXPECT_EQ(data_sparse->warning[mjWARN_INERTIA].number, 0);
+      EXPECT_EQ(data_sparse->warning[mjWARN_BADQACC].number, 0);
+      EXPECT_EQ(data_sparse->warning[mjWARN_CNSTRFULL].number, 0);
+
+      // natural row-major 2-ring bandwidth ~84 on nv=588 gives >40k L nonzeros
+      // per factor plus nH; reordered solver_nnz is well below that bound
+      int num_factors = (cone == mjCONE_ELLIPTIC) ? 2 : 1;
+      EXPECT_GT(data_sparse->solver_nnz[0], data_sparse->nJ);
+      EXPECT_LT(data_sparse->solver_nnz[0], num_factors * 35000 + 20000);
+
+      for (int i = 0; i < model->nv; i++) {
+        EXPECT_NEAR(data_sparse->qacc_smooth[i], data_dense->qacc_smooth[i],
+                    MjTol(1e-9, 5e-3))
+            << "cone=" << cone << " noisland=" << disable_island << " i=" << i;
+        EXPECT_NEAR(data_sparse->qacc[i], data_dense->qacc[i],
+                    MjTol(1e-7, 1e-2))
+            << "cone=" << cone << " noisland=" << disable_island << " i=" << i;
+      }
+      for (int i = 0; i < data_sparse->nefc; i++) {
+        EXPECT_NEAR(data_sparse->efc_force[i], data_dense->efc_force[i],
+                    MjTol(1e-7, 1e-2))
+            << "cone=" << cone << " noisland=" << disable_island << " i=" << i;
+      }
+    }
+  }
+}
+
+// Sparse Newton on a 2D edge-equality flex reorders DOFs and matches dense
+// Newton under both pyramidal and elliptic friction cones.
+TEST_F(SolverTest, EdgeEquality2DFlexNewtonSparseMatchesDense) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="implicitfast" solver="Newton" timestep="0.005"
+            gravity="2 1 -9.81" iterations="100" tolerance="0"/>
+    <worldbody>
+      <geom type="sphere" pos="0 0 -0.05" size="0.08"
+        friction="0.8 0.01 0.001"/>
+      <flexcomp name="cloth" type="grid" dim="2" count="14 14 1"
+                spacing="0.015 0.015 0.015" pos="0 0 0.025"
+                radius="0.004" mass="0.5">
+        <contact selfcollide="none" condim="3"/>
+        <edge equality="true"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+    model->opt.cone = cone;
+
+    model->opt.jacobian = mjJAC_DENSE;
+    MjDataPtr data_dense = MakeData(model);
+    mj_step(model.get(), data_dense.get());
+    mj_forward(model.get(), data_dense.get());
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    MjDataPtr data_sparse = MakeData(model);
+    mj_step(model.get(), data_sparse.get());
+    mj_forward(model.get(), data_sparse.get());
+
+    EXPECT_EQ(data_sparse->warning[mjWARN_BADQACC].number, 0);
+    EXPECT_EQ(data_sparse->warning[mjWARN_CNSTRFULL].number, 0);
+    int num_factors = (cone == mjCONE_ELLIPTIC) ? 2 : 1;
+    EXPECT_GT(data_sparse->solver_nnz[0], data_sparse->nJ);
+    EXPECT_LT(data_sparse->solver_nnz[0], num_factors * 22000 + 16000);
+
+    for (int i = 0; i < model->nv; i++) {
+      EXPECT_NEAR(data_sparse->qacc[i], data_dense->qacc[i], MjTol(1e-7, 1e-2))
+          << "cone=" << cone << " i=" << i;
+    }
+    for (int i = 0; i < data_sparse->nefc; i++) {
+      EXPECT_NEAR(data_sparse->efc_force[i], data_dense->efc_force[i],
+                  MjTol(1e-7, 1e-2))
+          << "cone=" << cone << " i=" << i;
+    }
+  }
+}
+
+// Multi-threaded discrete 2D flex under Newton pre-factors the sparse metric
+// in mj_effSolve (even when bn <= mjMINVAL) before parallel island dispatch,
+// reorders each island (island >= 0 && ctx->perm != NULL) with offset dof_ind,
+// and falls back safely in effCholSolveIsland if EFF_CHOL_PENDING is seen
+// while d->threadlock is held.
+TEST_F(SolverTest, Discrete2DFlexNewtonThreadPool) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" timestep="0.005"
+            gravity="0 0 0" iterations="80" tolerance="1e-10"/>
+    <worldbody>
+      <body pos="0 1 0.5">
+        <freejoint/>
+        <geom size="0.02" contype="0" conaffinity="0"/>
+      </body>
+      <geom type="sphere" pos="-0.25 0 0.04" size="0.06"/>
+      <geom type="sphere" pos="0.25 0 0.04" size="0.06"/>
+      <flexcomp name="c1" type="grid" dim="2" count="8 8 1"
+                spacing="0.02 0.02 0.02" pos="-0.25 0 0.02"
+                radius="0.005" mass="0.2">
+        <contact selfcollide="none" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" damping="5"
+                    thickness="0.005" elastic2d="both"/>
+      </flexcomp>
+      <flexcomp name="c2" type="grid" dim="2" count="8 8 1"
+                spacing="0.02 0.02 0.02" pos="0.25 0 0.02"
+                radius="0.005" mass="0.2">
+        <contact selfcollide="none" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" damping="5"
+                    thickness="0.005" elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  model->opt.tolerance = MjTol(1e-10, 1e-5);
+
+  MjDataPtr data_single = MakeData(model);
+  MjDataPtr data_threaded = MakeData(model);
+  mju_threadpool(data_threaded.get(), 4);
+
+  // Zero-RHS step (bn == 0 <= mjMINVAL): mj_effSolve still pre-factors efm_L
+  // when d->threadpool is bound, before the 2 islands dispatch in parallel.
+  mj_forward(model.get(), data_single.get());
+  mj_forward(model.get(), data_threaded.get());
+  ASSERT_EQ(data_threaded->nisland, 2);
+  EXPECT_EQ(data_threaded->efm_L[0], 1);
+  // Both 8x8 islands (nv = 192 each, offset after 6 freejoint DOFs) adopt
+  // nontrivial perm and have solver_nnz well below natural-order fill (~17.5k)
+  for (int isl = 0; isl < 2; isl++) {
+    EXPECT_GT(data_single->solver_nnz[isl], 0);
+    EXPECT_LT(data_single->solver_nnz[isl], 12000);
+  }
+  for (int i = 0; i < model->nv; i++) {
+    EXPECT_MJTNUM_EQ(data_threaded->qacc[i], data_single->qacc[i]);
+  }
+
+  // Nonzero gravity step: single-threaded, multi-threaded, no-island, and dense
+  // Newton all match.
+  model->opt.gravity[2] = -9.81;
+  mj_step(model.get(), data_single.get());
+  mj_step(model.get(), data_threaded.get());
+  mj_forward(model.get(), data_single.get());
+  mj_forward(model.get(), data_threaded.get());
+
+  model->opt.disableflags |= mjDSBL_ISLAND;
+  model->opt.jacobian = mjJAC_DENSE;
+  MjDataPtr data_dense = MakeData(model);
+  mj_step(model.get(), data_dense.get());
+  mj_forward(model.get(), data_dense.get());
+  model->opt.disableflags &= ~mjDSBL_ISLAND;
+  model->opt.jacobian = mjJAC_SPARSE;
+
+  for (int i = 0; i < model->nv; i++) {
+    EXPECT_MJTNUM_EQ(data_threaded->qacc_smooth[i],
+                     data_single->qacc_smooth[i]);
+    EXPECT_MJTNUM_EQ(data_threaded->qacc[i], data_single->qacc[i]);
+    EXPECT_NEAR(data_single->qacc[i], data_dense->qacc[i], MjTol(1e-7, 1e-2))
+        << "dof " << i;
+  }
+  for (int i = 0; i < data_single->nefc; i++) {
+    EXPECT_MJTNUM_EQ(data_threaded->efc_force[i], data_single->efc_force[i]);
+    EXPECT_NEAR(data_single->efc_force[i], data_dense->efc_force[i],
+                MjTol(1e-7, 1e-2))
+        << "efc " << i;
+  }
+
+  // If EFF_CHOL_PENDING (2) is encountered while d->threadlock is active during
+  // parallel island dispatch, effCholReady returns 0 without racing.
+  data_threaded->efm_L[0] = 2;
+  mj_fwdConstraint(model.get(), data_threaded.get());
+  EXPECT_EQ(data_threaded->efm_L[0], 2);
+  EXPECT_EQ(data_threaded->warning[mjWARN_BADQACC].number, 0);
+}
+
+// Sparse Newton on a discrete 2D flex together with a free body, in one system
+// (islands disabled), matches dense Newton in two reordering regimes:
+//  - cloth and box rest on the plane apart: no contact couples blocks that M,
+//    S and the equality rows leave apart, so the model ordering seeds the flex
+//    blocks and the free body's blocks are placed first (unseeded > 0);
+//  - the cloth drapes on the box: contacts couple box and vertex blocks, so the
+//    model ordering does not apply and minimum degree runs at step time.
+TEST_F(SolverTest, Discrete2DFlexNewtonSparseReorderWithFreeBody) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" timestep="0.005"
+            iterations="100">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 .01"/>
+      <body pos="%s .05">
+        <freejoint/>
+        <geom type="box" size=".05 .05 .05" mass=".2"/>
+      </body>
+      <flexcomp name="cloth" type="grid" dim="2" count="14 14 1"
+                spacing="0.015 0.015 0.015" pos="0 0 %s"
+                radius="0.004" mass="0.5">
+        <contact selfcollide="none" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" damping="5"
+                    thickness="0.005" elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  // box beside the cloth on the plane, then right under it
+  struct Case {
+    const char* box;
+    const char* cloth_z;
+  };
+  for (const Case& c : {Case{"1 1", "0.002"}, Case{"0 0", "0.102"}}) {
+    SCOPED_TRACE(c.box);
+    char buf[2048];
+    snprintf(buf, sizeof(buf), xml, c.box, c.cloth_z);
+    char error[1024];
+    MjModelPtr model = LoadModelFromString(buf, error, sizeof(error));
+    ASSERT_THAT(model.get(), NotNull()) << error;
+    ASSERT_GT(model->nefmCvert, 0);
+    model->opt.tolerance = MjTol(1e-10, 1e-5);
+
+    model->opt.jacobian = mjJAC_DENSE;
+    MjDataPtr data_dense = MakeData(model);
+    mj_step(model.get(), data_dense.get());
+    mj_forward(model.get(), data_dense.get());
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    MjDataPtr data_sparse = MakeData(model);
+    mj_step(model.get(), data_sparse.get());
+    mj_forward(model.get(), data_sparse.get());
+
+    ASSERT_GT(data_sparse->nefc, 0);
+    EXPECT_EQ(data_sparse->warning[mjWARN_BADQACC].number, 0);
+    EXPECT_EQ(data_sparse->warning[mjWARN_CNSTRFULL].number, 0);
+    for (int i = 0; i < model->nv; i++) {
+      EXPECT_NEAR(data_sparse->qacc[i], data_dense->qacc[i], MjTol(1e-7, 1e-2))
+          << "dof " << i;
+    }
+    for (int i = 0; i < data_sparse->nefc; i++) {
+      EXPECT_NEAR(data_sparse->efc_force[i], data_dense->efc_force[i],
+                  MjTol(1e-7, 1e-2))
+          << "efc " << i;
+    }
+  }
+}
+
+// When a 2D flex sheet impacts and slides across a tilted floor under diagonal
+// gravity, hundreds of contact rows flip between SATISFIED, QUADRATIC, and CONE
+// within a single Newton solve, exercising incremental H updates/downdates,
+// batch L refactorization (10*U_quad > 3*Lflops), and incremental cone folding
+// across condim=3 and condim=6 contacts. Sparse and dense Newton must agree.
+TEST_F(SolverTest, FlexNewtonIncrementalRefactorAndConeFold) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <size memory="64M"/>
+    <option integrator="discrete" solver="Newton" cone="elliptic"
+            timestep="0.004" gravity="4 -3 -9.81" iterations="100">
+      <flag warmstart="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" pos="0 0 0.01" size="2 2 0.01" condim="3"
+            solref="0.08 1" friction="0.6 0.01 0.001"/>
+      <geom type="box" pos="0 0 0.005" size="0.15 0.15 0.005"
+            condim="6" solref="0.004 1" friction="0.6 0.01 0.001"/>
+      <flexcomp name="cloth" type="grid" dim="2" count="10 10 1"
+                spacing="0.02 0.02 0.02" pos="0 0 0.014"
+                radius="0.005" mass="0.4">
+        <contact selfcollide="none" condim="6"/>
+        <elasticity young="2e4" poisson="0.3" damping="2"
+                    thickness="0.004" elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  model->opt.tolerance = MjTol(1e-10, 1e-5);
+  int nv = model->nv;
+
+  model->opt.jacobian = mjJAC_SPARSE;
+  MjDataPtr data_sparse = MakeData(model);
+  MjDataPtr data_dense = MakeData(model);
+
+  int state_size = mj_stateSize(model.get(), mjSTATE_PHYSICS);
+  std::vector<mjtNum> state(state_size);
+
+  for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+    model->opt.cone = cone;
+    mj_resetData(model.get(), data_sparse.get());
+    mj_resetData(model.get(), data_dense.get());
+
+    bool saw_incremental_update = false;
+    bool saw_batch_change = false;
+    bool saw_full_recompute = false;
+
+    for (int step = 0; step < 8; step++) {
+      // Impart spatially varying velocities so vertices across the 10x10 sheet
+      // span SATISFIED, QUADRATIC, and CONE states simultaneously; on step 4,
+      // pull most vertices upward so >32 quadratic rows release in one solve
+      // and exercise the PRIMAL_MAX_DOWNDATE full-H rebuild path.
+      if (step == 0) {
+        for (int v = 0; v < nv / 3; v++) {
+          data_sparse->qvel[3 * v + 0] = 0.3 * (v % 10 - 4.5);
+          data_sparse->qvel[3 * v + 1] = -0.2 * (v / 10 - 4.5);
+          data_sparse->qvel[3 * v + 2] = -0.4 + 0.015 * v;
+        }
+      } else if (step == 4) {
+        mj_resetData(model.get(), data_sparse.get());
+        for (int v = 0; v < nv / 3; v++) {
+          data_sparse->qvel[3 * v + 2] = -0.5;
+        }
+      }
+      mj_getState(model.get(), data_sparse.get(), state.data(),
+                  mjSTATE_PHYSICS);
+
+      model->opt.jacobian = mjJAC_SPARSE;
+      mj_forward(model.get(), data_sparse.get());
+
+      model->opt.jacobian = mjJAC_DENSE;
+      mj_setState(model.get(), data_dense.get(), state.data(), mjSTATE_PHYSICS);
+      mj_forward(model.get(), data_dense.get());
+
+      EXPECT_EQ(data_sparse->warning[mjWARN_BADQACC].number, 0)
+          << "cone " << cone << " step " << step;
+      EXPECT_EQ(data_sparse->warning[mjWARN_CNSTRFULL].number, 0)
+          << "cone " << cone << " step " << step;
+
+      int niter = data_sparse->solver_niter[0];
+      for (int it = 0; it < niter; it++) {
+        const mjSolverStat& st = data_sparse->solver[it];
+        if (st.nchange > 0 && st.nupdate > 0 &&
+            st.nupdate < data_sparse->nefc) {
+          saw_incremental_update = true;
+        }
+        if (st.nchange >= 20) {
+          saw_batch_change = true;
+        }
+        if (st.nchange > 0 && st.nupdate >= data_sparse->nefc) {
+          saw_full_recompute = true;
+        }
+      }
+
+      for (int i = 0; i < nv; i++) {
+        mjtNum scale =
+            max(static_cast<mjtNum>(1), std::abs(data_dense->qacc[i]));
+        EXPECT_NEAR(data_sparse->qacc[i] / scale, data_dense->qacc[i] / scale,
+                    MjTol(1e-7, 1e-2))
+            << "cone " << cone << " step " << step << " dof " << i;
+      }
+
+      model->opt.jacobian = mjJAC_SPARSE;
+      mj_step(model.get(), data_sparse.get());
+    }
+
+    EXPECT_TRUE(saw_incremental_update) << "cone " << cone;
+    EXPECT_TRUE(saw_batch_change) << "cone " << cone;
+    EXPECT_TRUE(saw_full_recompute) << "cone " << cone;
+  }
+}
+
+// Closed-form rank-(dim-1) elliptic cone factor avoids unpivoted Cholesky
+// cancellation on near-axis-aligned tangent slip across condim=3, 4, and 6,
+// performs (dim-1) rank-1 updates per cone contact, and matches converged CG.
+TEST_F(SolverTest, EllipticConeClosedFormFactorAccuracy) {
+  static constexpr char xml_tmpl[] = R"(
+  <mujoco>
+    <option cone="elliptic" iterations="200"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.01" condim="%d"
+        friction="0.8 0.01 0.001"/>
+      <body pos="0 0 0.099">
+        <freejoint/>
+        <geom size="0.1" mass="1.0" condim="%d"
+          friction="0.8 0.01 0.001"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  const mjtNum slips[][3] = {
+      {2.0, 1e-5, 0.0},
+      {-2.0, 1e-5, 0.0},
+      {1.5, -0.9, 0.8},
+  };
+
+  for (int condim : {3, 4, 6}) {
+    char xml[1024], error[1024];
+    snprintf(xml, sizeof(xml), xml_tmpl, condim, condim);
+    MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+    ASSERT_THAT(model.get(), NotNull()) << error;
+    model->opt.tolerance = 0;
+
+    for (const mjtNum* slip : slips) {
+      model->opt.solver = mjSOL_CG;
+      model->opt.jacobian = mjJAC_DENSE;
+      model->opt.iterations = 200;
+      MjDataPtr data_cg = MakeData(model);
+      data_cg->qvel[0] = slip[0];
+      data_cg->qvel[1] = slip[1];
+      data_cg->qvel[5] = slip[2];
+      mj_forward(model.get(), data_cg.get());
+      ASSERT_EQ(data_cg->nefc, condim);
+      ASSERT_EQ(data_cg->efc_state[0], mjCNSTRSTATE_CONE);
+
+      for (mjtJacobian jac : {mjJAC_DENSE, mjJAC_SPARSE}) {
+        model->opt.solver = mjSOL_NEWTON;
+        model->opt.jacobian = jac;
+        model->opt.iterations = 20;
+        MjDataPtr data_nt = MakeData(model);
+        data_nt->qvel[0] = slip[0];
+        data_nt->qvel[1] = slip[1];
+        data_nt->qvel[5] = slip[2];
+        mj_forward(model.get(), data_nt.get());
+
+        EXPECT_EQ(data_nt->warning[mjWARN_BADQACC].number, 0)
+            << "condim " << condim << " jac " << jac;
+        for (int it = 0; it < data_nt->solver_niter[0]; it++) {
+          if (data_nt->solver[it].nchange == 0 &&
+              data_nt->solver[it].nupdate > 0) {
+            EXPECT_EQ(data_nt->solver[it].nupdate, condim - 1)
+                << "condim " << condim << " jac " << jac << " iter " << it;
+          }
+        }
+        for (int i = 0; i < model->nv; i++) {
+          mjtNum scale = max(mjtNum{1}, mju_abs(data_cg->qacc[i]));
+          EXPECT_NEAR(data_nt->qacc[i] / scale, data_cg->qacc[i] / scale,
+                      MjTol(2e-13, 2e-4))
+              << "condim " << condim << " jac " << jac << " dof " << i;
+        }
+        for (int i = 0; i < condim; i++) {
+          mjtNum scale = max(mjtNum{1}, mju_abs(data_cg->efc_force[i]));
+          EXPECT_NEAR(data_nt->efc_force[i] / scale,
+                      data_cg->efc_force[i] / scale, MjTol(2e-13, 2e-4))
+              << "condim " << condim << " jac " << jac << " efc " << i;
+        }
+      }
+    }
+  }
+}
+
+// Dense elliptic cone folding (contiguous single-body and scattered two-body
+// contacts across condim=3, 4, 6) must match sparse Newton.
+TEST_F(SolverTest, DenseEllipticConeFold) {
+  static constexpr char xml_tmpl[] = R"(
+  <mujoco>
+    <option cone="elliptic" iterations="50">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 0.01" condim="%d"
+        friction="0.6 0.01 0.001"/>
+      <body pos="-0.098 0 0.099">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" mass="1.0" condim="%d"
+          friction="0.6 0.01 0.001"/>
+      </body>
+      <body pos="0.098 0 0.099">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" mass="1.0" condim="%d"
+          friction="0.6 0.01 0.001"/>
+      </body>
+      <body pos="0 0 0.296">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" mass="1.0" condim="%d"
+          friction="0.6 0.01 0.001"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  for (int condim : {3, 4, 6}) {
+    char xml[1024], error[1024];
+    snprintf(xml, sizeof(xml), xml_tmpl, condim, condim, condim, condim);
+    MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+    ASSERT_THAT(model.get(), NotNull()) << error;
+    model->opt.tolerance = MjTol(1e-11, 1e-5);
+
+    auto init_vel = [](mjData* d) {
+      d->qvel[0] = 2.0;
+      d->qvel[1] = -0.8;
+      d->qvel[5] = 0.7;
+      d->qvel[6] = -1.5;
+      d->qvel[7] = 1.2;
+      d->qvel[11] = -0.6;
+      d->qvel[12] = 0.5;
+      d->qvel[13] = 1.8;
+      d->qvel[17] = 0.9;
+    };
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    MjDataPtr data_sp = MakeData(model);
+    init_vel(data_sp.get());
+    mj_forward(model.get(), data_sp.get());
+    ASSERT_GT(data_sp->ncon, 4);
+
+    int ncone = 0;
+    for (int i = 0; i < data_sp->nefc; i++) {
+      ncone += (data_sp->efc_state[i] == mjCNSTRSTATE_CONE);
+    }
+    ASSERT_GT(ncone, 2) << "condim " << condim;
+
+    model->opt.jacobian = mjJAC_DENSE;
+    MjDataPtr data_dn = MakeData(model);
+    init_vel(data_dn.get());
+    mj_forward(model.get(), data_dn.get());
+    EXPECT_EQ(data_dn->warning[mjWARN_BADQACC].number, 0)
+        << "condim " << condim;
+
+    for (int i = 0; i < model->nv; i++) {
+      mjtNum scale = max(mjtNum{1}, mju_abs(data_sp->qacc[i]));
+      EXPECT_NEAR(data_dn->qacc[i] / scale, data_sp->qacc[i] / scale,
+                  MjTol(1e-10, 1e-4))
+          << "condim " << condim << " dof " << i;
+    }
+  }
+}
+
+// float32 cannot resolve the cost at the default tolerance
+#ifndef mjUSESINGLE
+
+// stiff discrete CG models at rest in contact with a plane
+static const char* const kDiscreteRod = R"(
+<mujoco>
+  <option integrator="discrete" solver="CG" timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="1 1 .1"/>
+    <flexcomp name="rod" type="grid" dim="1" count="8 1 1"
+              spacing="0.05 0.05 0.05" pos="0 0 0.011" radius="0.01" mass="0.1">
+      <contact selfcollide="none"/>
+      <elasticity young="1e7" damping="0.01"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
+)";
+
+static const char* const kDiscreteCloth = R"(
+<mujoco>
+  <option integrator="discrete" solver="CG" timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="1 1 .1"/>
+    <flexcomp name="cloth" type="grid" dim="2" count="6 6 1"
+              spacing="0.05 0.05 0.05" pos="0 0 0.006" radius="0.005"
+              mass="0.2">
+      <contact selfcollide="none"/>
+      <elasticity young="1e6" poisson="0.3" damping="0.01" thickness="0.005"
+                  elastic2d="both"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
+)";
+
+static const char* const kDiscreteTrilinear = R"(
+<mujoco>
+  <option integrator="discrete" solver="CG" timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="1 1 .1"/>
+    <flexcomp name="soft" type="grid" dim="3" count="3 3 3"
+              spacing="0.05 0.05 0.05" pos="0 0 0.061" radius="0.01" mass="0.5"
+              dof="trilinear">
+      <contact selfcollide="none"/>
+      <elasticity young="1e6" poisson="0.3" damping="0.01"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
+)";
+
+// a tendon spring pulls a box onto the plane, a position actuator presses a
+// sphere onto it (ctrl < 0)
+static const char* const kDiscreteTendonActuator = R"(
+<mujoco>
+  <option integrator="discrete" solver="CG" timestep="0.002"/>
+  <default>
+    <geom solref="0.004 1"/>
+  </default>
+  <worldbody>
+    <geom type="plane" size="1 1 .1"/>
+    <site name="anchor" pos="0 0 -0.25"/>
+    <body pos="0 0 0.05">
+      <freejoint/>
+      <geom type="box" size="0.05 0.05 0.05" mass="0.05"/>
+      <site name="box"/>
+    </body>
+    <body pos="0.3 0 0.05">
+      <joint name="press" type="slide" axis="0 0 1"/>
+      <geom type="sphere" size="0.05" mass="0.02"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial stiffness="1e5" damping="1" springlength="0.2999">
+      <site site="anchor"/>
+      <site site="box"/>
+    </spatial>
+  </tendon>
+  <actuator>
+    <position joint="press" kp="1e5" kv="10"/>
+  </actuator>
+</mujoco>
+)";
+
+static const mjtNum kPressCtrl = -1e-4;
+
+// iterations of the last constraint solve, over all islands
+static int SolverIterations(const mjData* d) {
+  int niter = 0;
+  for (int i = 0; i < mjNISLAND; i++) {
+    niter += d->solver_niter[i];
+  }
+  return niter;
+}
+
+// trace of the inertia, the inverse of the solver's cost scale
+static mjtNum InertiaTrace(const mjModel* m, const mjData* d) {
+  mjtNum trace = 0;
+  for (int i = 0; i < m->nv; i++) {
+    trace += d->M[m->M_rowadr[i] + m->M_rownnz[i] - 1];
+  }
+  return trace;
+}
+
+// cost(qacc1) - cost(qacc2) of the primal problem at the state of d, with
+//   cost(a) = 0.5*a'*Mtilde*a - a'*qfrc_eff + s(J*a - aref)
+// overwrites the constraint state of d
+static mjtNum PrimalCostDiff(const mjModel* m, mjData* d, const mjtNum* qacc1,
+                             const mjtNum* qacc2) {
+  int nv = m->nv, nefc = d->nefc;
+  std::vector<mjtNum> dif(nv), mid(nv), res(nv), jar(nefc);
+
+  // Gauss: (a1 - a2)' * (Mtilde*(a1 + a2)/2 - qfrc_eff), free of cancellation
+  for (int i = 0; i < nv; i++) {
+    dif[i] = qacc1[i] - qacc2[i];
+    mid[i] = 0.5 * (qacc1[i] + qacc2[i]);
+  }
+  mj_mulM(m, d, res.data(), mid.data());
+  mju_subFrom(res.data(), d->qfrc_smooth, nv);
+  if (d->efm_active) {
+    mj_effMulAdd(m, d, res.data(), mid.data(), /*flg_contact=*/1);
+    mju_subFrom(res.data(), d->efm_c, nv);
+    if (d->efm_ca) {
+      mju_subFrom(res.data(), d->efm_ca, nv);
+    }
+  }
+  mjtNum diff = mju_dot(dif.data(), res.data(), nv);
+
+  // constraint: s(J*a1 - aref) - s(J*a2 - aref)
+  mjtNum cost[2];
+  const mjtNum* qacc[2] = {qacc1, qacc2};
+  for (int k = 0; k < 2; k++) {
+    mj_mulJacVec(m, d, jar.data(), qacc[k]);
+    mju_subFrom(jar.data(), d->efc_aref, nefc);
+    mj_constraintUpdate(m, d, jar.data(), &cost[k]);
+  }
+  return diff + cost[0] - cost[1];
+}
+
+// minimizer of the primal cost at the state of d: the constraint stage from the
+// same qacc_smooth, metric and warmstart, with early termination disabled.
+// (mj_forward would also converge qacc_smooth to opt.tolerance = 0)
+static std::vector<mjtNum> ConvergedQacc(mjModel* m, const mjData* d,
+                                         mjData* scratch) {
+  mjtNum tolerance = m->opt.tolerance;
+  int iterations = m->opt.iterations;
+  m->opt.tolerance = 0;
+  m->opt.iterations = 2000;
+  mj_copyData(scratch, m, d);
+  mj_fwdConstraint(m, scratch);
+  m->opt.tolerance = tolerance;
+  m->opt.iterations = iterations;
+  return std::vector<mjtNum>(scratch->qacc, scratch->qacc + m->nv);
+}
+
+// under integrator="discrete", zero-iteration exits of CG are within tolerance
+// of the converged cost: cost(qacc) - cost* <= tolerance/scale
+TEST_F(SolverTest, DiscreteZeroIterationsWithinTolerance) {
+  struct Case {
+    const char* name;
+    const char* xml;
+    bool fires;  // returns in zero iterations at rest
+  };
+  const Case cases[] = {{"rod", kDiscreteRod, true},
+                        {"cloth", kDiscreteCloth, true},
+                        {"trilinear", kDiscreteTrilinear, true},
+                        {"tendon_actuator", kDiscreteTendonActuator, false}};
+  const int kSettle = 250, kCheckSteps = 10;
+
+  for (const Case& tc : cases) {
+    for (bool island : {false, true}) {
+      SCOPED_TRACE(std::string(tc.name) + (island ? "/island" : "/monolithic"));
+      char error[1024];
+      MjModelPtr model = LoadModelFromString(tc.xml, error, sizeof(error));
+      ASSERT_THAT(model, NotNull()) << error;
+      if (!island) {
+        model->opt.disableflags |= mjDSBL_ISLAND;
+      }
+
+      mjtNum tolerance = model->opt.tolerance;
+      MjDataPtr data = MakeData(model);
+      MjDataPtr scratch = MakeData(model);
+      mju_fill(data->ctrl, kPressCtrl, model->nu);
+
+      for (int step = 0; step < kSettle; step++) {
+        mj_step(model.get(), data.get());
+      }
+
+      int nzero = 0;
+      for (int step = 0; step < kCheckSteps; step++) {
+        mj_forward(model.get(), data.get());
+        if (data->nefc && SolverIterations(data.get()) == 0) {
+          nzero++;
+          std::vector<mjtNum> qacc =
+              ConvergedQacc(model.get(), data.get(), scratch.get());
+          mj_copyData(scratch.get(), model.get(), data.get());
+          mjtNum diff = PrimalCostDiff(model.get(), scratch.get(), data->qacc,
+                                       qacc.data());
+          mjtNum bound = tolerance * InertiaTrace(model.get(), data.get());
+          EXPECT_LE(diff, bound * (1 + 1e-6)) << "step " << (kSettle + step);
+        }
+        mj_step(model.get(), data.get());
+      }
+
+      // the certificate fires at rest
+      if (tc.fires) {
+        EXPECT_GT(nzero, 0);
+      }
+    }
+  }
+}
+
+#endif  // !mjUSESINGLE
+
+// PGS with warmstart disabled (uninitialized efc_state on entry) must be
+// MSAN-clean and write valid states across cones, jacobians, islands >
+// mjNISLAND, iterations > mjNSOLVER, and NoSlip.
+TEST_F(SolverTest, PGSWarmstartDisabled) {
+  std::string xml = R"(
+  <mujoco>
+    <option solver="PGS" iterations="210" tolerance="0" noslip_iterations="2">
+      <flag warmstart="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="20 20 0.1" condim="1"
+        friction="0.1 0.001 0.0001"/>
+      <body pos="0 0 0.095">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" condim="3"
+          friction="1 0.005 0.0001"/>
+      </body>
+      <body pos="0.5 0 0.095">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" condim="4"
+          friction="0.7 0.02 0.002"/>
+      </body>
+      <body pos="1.0 0 0.095">
+        <freejoint/>
+        <geom type="box" size="0.1 0.1 0.1" condim="6"
+          friction="0.6 0.03 0.003"/>
+      </body>
+      <body pos="1.5 0 0.5">
+        <joint name="j_eq" type="slide" axis="1 0 0" frictionloss="0.5"
+          limited="true" range="-0.1 0.1"/>
+        <geom type="sphere" size="0.05" contype="0" conaffinity="0"/>
+      </body>)";
+
+  // add extra islands beyond mjNISLAND to cover unrecorded-stats post-loop path
+  // and both unit and non-unit friction on dim == 3 contacts
+  for (int i = 0; i < mjNISLAND; ++i) {
+    xml += "\n      <body pos=\"" + std::to_string(2.5 + 0.5 * i) +
+           " 0 0.095\">\n"
+           "        <freejoint/>\n"
+           "        <geom type=\"sphere\" size=\"0.1\" condim=\"3\" "
+           "friction=\"" +
+           std::string(i % 2 == 0 ? "0.7 0.005 0.0001" : "1 0.005 0.0001") +
+           "\"/>\n"
+           "      </body>";
+  }
+
+  xml += R"(
+    </worldbody>
+    <equality>
+      <joint joint1="j_eq" polycoef="0.05 0 0 0 0"/>
+    </equality>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  for (mjtCone cone : {mjCONE_PYRAMIDAL, mjCONE_ELLIPTIC}) {
+    for (mjtJacobian jac : {mjJAC_DENSE, mjJAC_SPARSE}) {
+      model->opt.cone = cone;
+      model->opt.jacobian = jac;
+      MjDataPtr data = MakeData(model);
+      data->qvel[0] = 1.5;
+      data->qvel[6] = -1.2;
+      data->qvel[12] = 0.8;
+      mj_step(model.get(), data.get());
+
+      ASSERT_GT(data->nisland, mjNISLAND);
+      ASSERT_GT(data->nefc, 0);
+      int n_dim3 = 0, n_dim4 = 0, n_dim6 = 0;
+      for (int c = 0; c < data->ncon; ++c) {
+        int dim = data->contact[c].dim;
+        n_dim3 += (dim == 3);
+        n_dim4 += (dim == 4);
+        n_dim6 += (dim == 6);
+      }
+      EXPECT_GT(n_dim3, 0) << "cone=" << cone << " jac=" << jac;
+      EXPECT_GT(n_dim4, 0) << "cone=" << cone << " jac=" << jac;
+      EXPECT_GT(n_dim6, 0) << "cone=" << cone << " jac=" << jac;
+      for (int i = 0; i < data->nefc; ++i) {
+        EXPECT_GE(data->efc_state[i], mjCNSTRSTATE_SATISFIED)
+            << "cone=" << cone << " jac=" << jac << " i=" << i;
+        EXPECT_LE(data->efc_state[i], mjCNSTRSTATE_CONE)
+            << "cone=" << cone << " jac=" << jac << " i=" << i;
+      }
+      for (int isl = 0; isl < mjNISLAND; ++isl) {
+        int niter = mjMIN(data->solver_niter[isl], mjNSOLVER);
+        for (int it = 0; it < niter; ++it) {
+          const mjSolverStat& st = data->solver[isl * mjNSOLVER + it];
+          EXPECT_GE(st.nactive, 0);
+          EXPECT_GE(st.nchange, 0);
+        }
+      }
+    }
+  }
+}
+
+// Verify 4-wide batched PrimalEvalFriction across all 3 Huber zones, zone
+// crossings, and scalar remainder (nf = 11) under Newton and CG.
+TEST_F(SolverTest, PrimalFrictionLossBatchAndZones) {
+  std::string xml = R"(
+  <mujoco>
+    <option timestep="0.01" iterations="100" tolerance="1e-12"/>
+    <worldbody>)";
+  for (int i = 0; i < 11; ++i) {
+    xml +=
+        "\n      <body pos=\"" + std::to_string(0.5 * i) +
+        " 0 1\">\n"
+        "        <joint type=\"slide\" axis=\"1 0 0\" frictionloss=\"" +
+        std::to_string(0.5 + 0.2 * (i % 4)) +
+        "\"/>\n"
+        "        <geom type=\"sphere\" size=\"0.05\" mass=\"1\" contype=\"0\""
+        " conaffinity=\"0\"/>\n"
+        "      </body>";
+  }
+  xml += R"(
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  model->opt.enableflags |= mjENBL_FWDINV;
+  model->opt.tolerance = MjTol(1e-12, 1e-6);
+
+  // drives quadratic (near zero), linear negative, linear positive, and
+  // crossings during linesearch
+  const double qfrc[11] = {-5.0, 0.05, 6.0, -0.02, -4.0, 5.5,
+                           0.01, -6.5, 4.5, -0.03, 7.0};
+  const double qvel[11] = {0.2, -0.01, -0.3, 0.01, 0.4, -0.2,
+                           0.0, 0.3,   -0.4, 0.02, -0.5};
+
+  for (mjtSolver solver : {mjSOL_NEWTON, mjSOL_CG}) {
+    for (mjtJacobian jac : {mjJAC_DENSE, mjJAC_SPARSE}) {
+      model->opt.solver = solver;
+      model->opt.jacobian = jac;
+      MjDataPtr data = MakeData(model);
+      mju_d2n(data->qfrc_applied, qfrc, 11);
+      mju_d2n(data->qvel, qvel, 11);
+      mj_forward(model.get(), data.get());
+      mj_compareFwdInv(model.get(), data.get());
+
+      ASSERT_EQ(data->nf, 11);
+      EXPECT_EQ(data->warning[mjWARN_BADQACC].number, 0);
+      int n_quad = 0, n_neg = 0, n_pos = 0;
+      for (int i = 0; i < data->nf; ++i) {
+        n_quad += (data->efc_state[i] == mjCNSTRSTATE_QUADRATIC);
+        n_neg += (data->efc_state[i] == mjCNSTRSTATE_LINEARNEG);
+        n_pos += (data->efc_state[i] == mjCNSTRSTATE_LINEARPOS);
+      }
+      EXPECT_GT(n_quad, 0);
+      EXPECT_GT(n_neg, 0);
+      EXPECT_GT(n_pos, 0);
+
+      // verify against mj_inverse (solver_fwdinv[0])
+      mjtNum fwdinv = data->solver_fwdinv[0];
+      EXPECT_LT(fwdinv, MjTol(1e-12, 2e-6))
+          << "solver=" << solver << " jac=" << jac;
+    }
+  }
+}
+
+// Verify multi-span dim=3 and 4-wide dim=4/6 elliptic PrimalPrepare/PrimalEval
+// across all 3 cone zones and scalar remainders under Newton and CG.
+TEST_F(SolverTest, PrimalEllipticMultiSpanAndCondim46) {
+  std::string xml = R"(
+  <mujoco>
+    <option cone="elliptic" timestep="0.01" iterations="100" tolerance="1e-12"/>
+    <worldbody>
+      <geom type="plane" size="20 20 0.1" condim="1" friction="0.6 0.02 0.002"/>)";
+  // interleaved condim runs: 5x dim=3, 5x dim=4, 5x dim=6, 5x dim=3
+  const int condims[] = {3, 3, 3, 3, 3, 4, 4, 4, 4, 4,
+                         6, 6, 6, 6, 6, 3, 3, 3, 3, 3};
+  for (int i = 0; i < 20; ++i) {
+    xml += "\n      <body pos=\"" + std::to_string(0.5 * i) +
+           " 0 0.095\">\n"
+           "        <freejoint/>\n"
+           "        <geom type=\"sphere\" size=\"0.1\" mass=\"1\" condim=\"" +
+           std::to_string(condims[i]) +
+           "\" friction=\"0.6 0.02 0.002\"/>\n"
+           "      </body>";
+  }
+  xml += R"(
+    </worldbody>
+  </mujoco>
+  )";
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  model->opt.enableflags |= mjENBL_FWDINV;
+  model->opt.tolerance = MjTol(1e-11, 1e-5);
+  // keep all 20 contacts in one solver pass so 4-wide batching triggers
+  model->opt.disableflags |= mjDSBL_ISLAND;
+
+  auto setup_state = [](const MjModelPtr& m, MjDataPtr& d) {
+    for (int i = 0; i < 20; ++i) {
+      // mix sliding, sticking, spinning, and separating contacts
+      d->qvel[6 * i + 0] = (i % 3 == 0) ? 2.5 : (i % 3 == 1 ? 0.02 : -1.8);
+      d->qvel[6 * i + 1] = (i % 2 == 0) ? -1.0 : 0.05;
+      d->qvel[6 * i + 2] = (i % 5 == 4) ? 1.5 : -0.2;
+      d->qvel[6 * i + 3] = 0.8 * ((i % 3) - 1);
+      d->qvel[6 * i + 4] = -0.6 * ((i % 2) ? 1 : -1);
+      d->qvel[6 * i + 5] = 1.2 * ((i % 2) ? -1 : 1);
+    }
+    mj_forward(m.get(), d.get());
+    mj_compareFwdInv(m.get(), d.get());
+  };
+
+  for (mjtSolver solver : {mjSOL_NEWTON, mjSOL_CG}) {
+    model->opt.solver = solver;
+    model->opt.jacobian = mjJAC_DENSE;
+    MjDataPtr d_dense = MakeData(model);
+    setup_state(model, d_dense);
+
+    model->opt.jacobian = mjJAC_SPARSE;
+    MjDataPtr d_sparse = MakeData(model);
+    setup_state(model, d_sparse);
+
+    ASSERT_EQ(d_dense->ncon, 20);
+    ASSERT_EQ(d_dense->nefc, d_sparse->nefc);
+    EXPECT_EQ(d_dense->warning[mjWARN_BADQACC].number, 0);
+    EXPECT_EQ(d_sparse->warning[mjWARN_BADQACC].number, 0);
+
+    // confirm cone-state contacts occurred across all three batched dims
+    int cone_by_dim[7] = {0};
+    for (int c = 0; c < d_dense->ncon; ++c) {
+      int adr = d_dense->contact[c].efc_address;
+      if (adr >= 0 && d_dense->efc_state[adr] == mjCNSTRSTATE_CONE) {
+        cone_by_dim[d_dense->contact[c].dim]++;
+      }
+    }
+    EXPECT_GT(cone_by_dim[3], 0);
+    EXPECT_GT(cone_by_dim[4], 0);
+    EXPECT_GT(cone_by_dim[6], 0);
+    EXPECT_LT(d_dense->solver_fwdinv[0], MjTol(5e-11, 4e-2))
+        << "solver=" << solver;
+    EXPECT_LT(d_sparse->solver_fwdinv[0], MjTol(5e-11, 4e-2))
+        << "solver=" << solver;
+
+    for (int i = 0; i < model->nv; ++i) {
+      mjtNum scale = std::max(mjtNum{1}, mju_abs(d_dense->qacc[i]));
+      EXPECT_NEAR(d_dense->qacc[i] / scale, d_sparse->qacc[i] / scale,
+                  MjTol(5e-14, 2e-5))
+          << "solver=" << solver << " dof=" << i;
+    }
+  }
+}
+
+// Verify dense elliptic Newton does not latch cone folding on a single small
+// late-column cone contact (10*U << Lflops) after refactor_L fires on earlier
+// DOFs. On iteration 0, boxes 0..2 transition SATISFIED -> QUADRATIC with
+// 10*U_quad > Lflops while sphere 3 slides on DOFs 18..23 (10*U = 1050 vs
+// Lflops = 4900). Continuing to iteration 1 must stay on rank-1 cone updates
+// and match restarting from iteration 0's qacc (where FactorizeHessian passes
+// cost_L = 0), rather than latching folded Cholesky on H + V'*V.
+TEST_F(SolverTest, DenseEllipticConeFoldDoesNotLatch) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option cone="elliptic" solver="Newton" jacobian="dense"
+            timestep="0.01" tolerance="0">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="20 20 0.1" condim="1"/>
+      <body pos="-2 0 0.049">
+        <freejoint/>
+        <geom type="box" size="0.05 0.05 0.05" condim="1"/>
+      </body>
+      <body pos="0 0 0.049">
+        <freejoint/>
+        <geom type="box" size="0.05 0.05 0.05" condim="1"/>
+      </body>
+      <body pos="2 0 0.049">
+        <freejoint/>
+        <geom type="box" size="0.05 0.05 0.05" condim="1"/>
+      </body>
+      <body pos="4 0 0.095">
+        <freejoint/>
+        <geom type="sphere" size="0.1" condim="6" priority="1"
+              solimp="0.9999 0.9999 0.001" friction="0.5 0.05 0.01"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  ASSERT_EQ(model->nv, 24);
+
+  auto init_state = [](MjDataPtr& d) {
+    // small upward box qvel makes aref slightly negative so qacc=0 is
+    // SATISFIED (accepted over qacc_smooth=-9.81) and flips QUADRATIC on iter 0
+    for (int b = 0; b < 3; ++b) {
+      d->qvel[6 * b + 2] = 0.03;
+    }
+    d->qvel[18] = 2.5;
+    d->qvel[19] = -1.3;
+    d->qvel[20] = -0.2;
+    d->qvel[21] = 1.7;
+    d->qvel[22] = -0.9;
+    d->qvel[23] = 2.1;
+  };
+
+  // two continuous Newton iterations: iter 0 triggers refactor_L on boxes 0..2
+  model->opt.iterations = 2;
+  MjDataPtr d_cont = MakeData(model);
+  init_state(d_cont);
+  mj_forward(model.get(), d_cont.get());
+  ASSERT_EQ(d_cont->solver_niter[0], 2);
+  ASSERT_EQ(d_cont->solver[0].nchange, 12);
+  ASSERT_EQ(d_cont->solver[0].nupdate, 17);
+
+  // 1 + 1 restart: pass 2 starts at iter 0's qacc where FactorizeHessian
+  // passes cost_L = 0 and therefore uses rank-1 HessianConeUpdate
+  model->opt.iterations = 1;
+  MjDataPtr d_step1 = MakeData(model);
+  init_state(d_step1);
+  mj_forward(model.get(), d_step1.get());
+  int sphere_adr = d_step1->contact[d_step1->ncon - 1].efc_address;
+  ASSERT_EQ(d_step1->efc_state[sphere_adr], mjCNSTRSTATE_CONE);
+
+  MjDataPtr d_step2 = MakeData(model);
+  init_state(d_step2);
+  mju_copy(d_step2->qacc_warmstart, d_step1->qacc, model->nv);
+  mj_forward(model.get(), d_step2.get());
+  ASSERT_EQ(d_cont->efc_state[sphere_adr], mjCNSTRSTATE_CONE);
+
+  // sphere 3 (DOFs 18..23) is decoupled from boxes 0..2; stiff solimp separates
+  // folded cholFactor(H + V'*V) (~7.7e-13 / ~1.0e-4) from rank-1
+  // cholUpdate(L, V) (~7.1e-14 / ~7.3e-7)
+  for (int i = 18; i < 24; ++i) {
+    mjtNum scale = std::max(mjtNum{1}, mju_abs(d_step2->qacc[i]));
+    EXPECT_NEAR(d_cont->qacc[i] / scale, d_step2->qacc[i] / scale,
+                MjTol(2e-13, 2e-5))
+        << "dof=" << i;
+  }
+}
+
+// Cone-zone boundaries make the line-search objective piecewise smooth. If a
+// Newton line search spends its fixed budget on out-of-bracket Newton steps,
+// it can return a non-stationary acceleration which warmstart then accepts.
+TEST_F(SolverTest, NewtonLineSearchCrossesEllipticConeBoundaries) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option timestep="0.0025" cone="elliptic" impratio="10"
+            integrator="implicitfast"/>
+    <worldbody>
+      <geom type="plane" size="5 5 .1"/>
+      <body pos="0 0 .3">
+        <freejoint/>
+        <geom type="box" size=".2 .1 .05" mass="5"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  constexpr mjtNum qpos[] = {
+      static_cast<mjtNum>(-0.38228398123211904),
+      static_cast<mjtNum>(-1.5617372196006747),
+      static_cast<mjtNum>(0.14420735808017446),
+      static_cast<mjtNum>(-0.3039178177313174),
+      static_cast<mjtNum>(0.6782960782869877),
+      static_cast<mjtNum>(-0.6545711847046525),
+      static_cast<mjtNum>(-0.1381483058176044),
+  };
+  constexpr mjtNum qvel[] = {
+      static_cast<mjtNum>(-2.5320433011146646),
+      static_cast<mjtNum>(0.4435273997725518),
+      static_cast<mjtNum>(-3.833483970428372),
+      static_cast<mjtNum>(20.58784610158961),
+      static_cast<mjtNum>(-4.891237201965733),
+      static_cast<mjtNum>(-1.521169201653485),
+  };
+  constexpr mjtNum warmstart[] = {
+      static_cast<mjtNum>(196.2178511861834),
+      static_cast<mjtNum>(185.09984762860262),
+      static_cast<mjtNum>(456.16231234940415),
+      static_cast<mjtNum>(-2622.9781161564592),
+      static_cast<mjtNum>(1990.857671015227),
+      static_cast<mjtNum>(-729.4643685817738),
+  };
+
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  auto solve = [&](int ls_iterations, const mjtNum* initial) {
+    model->opt.ls_iterations = ls_iterations;
+    MjDataPtr data = MakeData(model);
+    mju_copy(data->qpos, qpos, model->nq);
+    mju_copy(data->qvel, qvel, model->nv);
+    mju_copy(data->qacc_warmstart, initial, model->nv);
+    mj_forward(model.get(), data.get());
+    return data;
+  };
+
+  MjDataPtr reference = solve(200, warmstart);
+  MjDataPtr limited = solve(20, warmstart);
+  MjDataPtr restarted = solve(20, limited->qacc);
+
+  EXPECT_GT(limited->solver_niter[0], 2);
+  for (int i = 0; i < model->nv; i++) {
+    EXPECT_NEAR(limited->qacc[i], reference->qacc[i], MjTol(1e-10, 5e-3))
+        << "dof " << i;
+    EXPECT_NEAR(restarted->qacc[i], reference->qacc[i], MjTol(1e-10, 5e-3))
+        << "dof " << i;
   }
 }
 

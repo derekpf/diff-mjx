@@ -96,7 +96,7 @@ describe('MuJoCo WASM Bindings', () => {
 
   beforeAll(async () => {
     mujoco = await loadMujoco();
-  });
+  }, 60_000);
 
   function unlinkXMLFile(filename: string) {
     try {
@@ -362,8 +362,7 @@ describe('MuJoCo WASM Bindings', () => {
       mujoco.mj_mulJacVec(model!, data!, res, data!.qacc);
       mujoco.mju_subFrom(res, data!.efc_aref);
       const cost = mujoco.DoubleBuffer.FromArray([0]);
-      mujoco.mj_constraintUpdate(
-          model!, data!, res.GetView(), cost, /*flg_coneHessian=*/ 1);
+      mujoco.mj_constraintUpdate(model!, data!, res.GetView(), cost);
 
       expect(cost.GetView()[0]).toBeCloseTo(3357.584);
 
@@ -682,7 +681,7 @@ describe('MuJoCo WASM Bindings', () => {
   });
 
   it('should check constants values', () => {
-    expect(mujoco.mjNEQDATA).toBe(11);
+    expect(mujoco.mjNEQDATA).toBe(12);
     expect(mujoco.mjDISABLESTRING).toEqual([
       'Constraint',   'Equality',  'Frictionloss', 'Limit',     'Contact',
       'Spring',       'Damper',    'Gravity',      'Clampctrl', 'Warmstart',
@@ -693,7 +692,8 @@ describe('MuJoCo WASM Bindings', () => {
       ['Shadow', '1', 'S'], ['Wireframe', '0', 'W'], ['Reflection', '1', 'R'],
       ['Additive', '0', 'L'], ['Skybox', '1', 'K'], ['Fog', '0', 'G'],
       ['Haze', '1', '/'], ['Depth', '0', ''], ['Segment', '0', ','],
-      ['Id Color', '0', ''], ['Cull Face', '1', '']
+      ['Id Color', '0', ''], ['Cull Face', '1', ''],
+      ['Post Processing', '1', ''],
     ]);
     expect(mujoco.mjFRAMESTRING.length).toEqual(mujoco.mjtFrame.mjNFRAME.value);
     expect(mujoco.mjVISSTRING.length)
@@ -922,6 +922,15 @@ describe('MuJoCo WASM Bindings', () => {
     expectArraysEqual(qposRef, expected);
   });
 
+  it('should read and write mjtBool arrays as Uint8Array', () => {
+    expect(data!.eq_active).toBeInstanceOf(Uint8Array);
+    const jntLimited = model!.jnt_limited;
+    expect(jntLimited).toBeInstanceOf(Uint8Array);
+    expectArraysEqual(jntLimited, new Uint8Array([0, 0, 0]));
+    jntLimited[1] = 1;
+    expectArraysEqual(model!.jnt_limited, new Uint8Array([0, 1, 0]));
+  });
+
   // Corresponds to bindings_test.py:test_mjmodel_can_read_and_write_opt
   it('should read and write MjOption', () => {
     expect(model!.opt.timestep).toEqual(0.002);
@@ -1064,9 +1073,9 @@ describe('MuJoCo WASM Bindings', () => {
     const contact1 = new mujoco.MjContact();
     const contact2 = new mujoco.MjContact();
     try {
-      contact1.H[3] = 1;
-      expect(contact1.H).not.toEqual(contact2.H);
-      contact2.H[3] = 1;
+      contact1.frame[3] = 1;
+      expect(contact1.frame).not.toEqual(contact2.frame);
+      contact2.frame[3] = 1;
       expect(contact1).toEqual(contact2);
     } finally {
       contact1.delete();
@@ -1113,7 +1122,7 @@ describe('MuJoCo WASM Bindings', () => {
       mujoco.mj_stateSize(model!, invalidSig);
     })
         .toThrowError(
-            'MuJoCo Error: mj_stateSize: invalid state signature 16384 >= 2^mjNSTATE');
+            'MuJoCo Error: mj_stateSize: invalid state signature 32768 >= 2^mjNSTATE');
 
     const sig = mujoco.mjtState.mjSTATE_INTEGRATION.value;
     const size = mujoco.mj_stateSize(model!, sig);
@@ -1305,7 +1314,7 @@ describe('MuJoCo WASM Bindings', () => {
 
     const nv = model!.nv;
     const nsensordata = model!.nsensordata;
-    const nM = model!.nM;
+    const nC = model!.nC;
 
     const dfDq = new mujoco.DoubleBuffer(nv * nv);
     const dfDv = new mujoco.DoubleBuffer(nv * nv);
@@ -1313,7 +1322,7 @@ describe('MuJoCo WASM Bindings', () => {
     const dsDq = new mujoco.DoubleBuffer(nv * nsensordata);
     const dsDv = new mujoco.DoubleBuffer(nv * nsensordata);
     const dsDa = new mujoco.DoubleBuffer(nv * nsensordata);
-    const dmDq = new mujoco.DoubleBuffer(nv * nM);
+    const dmDq = new mujoco.DoubleBuffer(nv * nC);
 
     try {
       mujoco.mjd_inverseFD(
@@ -1640,6 +1649,11 @@ describe('MuJoCo WASM Bindings', () => {
       expect(model).toBeDefined();
       expect(model!.tex_height).toEqual(new Int32Array([512]));
       expect(model!.tex_width).toEqual(new Int32Array([512]));
+      // tex_adr is mjtSize* (int64_t); must surface as Int32Array, not
+      // BigInt64Array, so that arithmetic like tex_adr[0] * 3 works without
+      // "can't convert BigInt to number" (fixes #3496).
+      expect(model!.tex_adr).toEqual(new Int32Array([0]));
+      expect(() => model!.tex_adr[0] * 3).not.toThrow();
     } finally {
       model?.delete();
       unlinkXMLFile(texFilename);
@@ -2261,8 +2275,9 @@ describe('MuJoCo WASM Bindings', () => {
       expect(actuator.name).toBe('myactuator');
       expect(actuator.velocity).toBe(0);
       expect(actuator.force).toBe(0);
+      // the hinge's dof follows the 6 of the free joint
       expectArraysClose(
-          actuator.moment, new Float64Array([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+          actuator.moment, new Float64Array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0]));
 
       // Body
       expect(model!.nbody).toBe(5);
@@ -2336,6 +2351,70 @@ describe('MuJoCo WASM Bindings', () => {
       expectArraysClose(site.xpos, new Float64Array([0, 0, 0]));
       expectArraysClose(
           site.xmat, new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]));
+    });
+
+    // Corresponds to bindings_test.py:test_named_indexing_mimo_actuators
+    it('should follow the controls and outputs of each actuator', () => {
+      const xml = `
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide"/>
+            <geom size=".1"/>
+            <body>
+              <joint name="ball" type="ball"/>
+              <geom size=".1" pos=".2 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor name="before" joint="slide" gear="2"/>
+          <orientation name="orient" joint="ball" kp="1" input="quat"/>
+          <motor name="after" joint="slide" gear="3"/>
+        </actuator>
+      </mujoco>`;
+      const tempXmlFilename = '/tmp/mimo.xml';
+      writeXMLFile(tempXmlFilename, xml);
+      const mimoModel = mujoco.MjModel.mj_loadXML(tempXmlFilename);
+      let mimoData: MjData|null = null;
+      try {
+        assertExists(mimoModel);
+        mimoData = new mujoco.MjData(mimoModel);
+        for (let i = 0; i < mimoModel.nu; i++) mimoData.ctrl[i] = i;
+        mujoco.mj_forward(mimoModel, mimoData);
+        expect(mimoModel.nactuator).toBe(3);
+        expect(mimoModel.nu).toBe(6);
+        expect(mimoModel.nout).toBe(5);
+
+        // one control and output: a single value, at the actuator's address
+        expect(mimoData.actuator('after').ctrl).toBe(5);
+        expect(mimoData.actuator('after').force)
+            .toBe(mimoData.actuator_force[4]);
+        expectArraysEqual(
+            mimoModel.actuator('after').gear,
+            new Float64Array([3, 0, 0, 0, 0, 0]));
+
+        // several: all of them
+        expectArraysEqual(
+            mimoData.actuator('orient').ctrl, new Float64Array([1, 2, 3, 4]));
+        expectArraysEqual(
+            mimoData.actuator('orient').force,
+            mimoData.actuator_force.slice(1, 4));
+        expect(mimoModel.actuator('orient').gear.length).toBe(18);
+
+        // moment: a dense copy of the sparse rows
+        const moment = mimoData.actuator('after').moment;
+        expectArraysClose(moment, new Float64Array([3, 0, 0, 0]));
+        expect(mimoData.actuator('orient').moment.length).toBe(3 * 4);
+
+        // writes reach mjData
+        mimoData.actuator('after').ctrl = 7;
+        expect(mimoData.ctrl[5]).toBe(7);
+      } finally {
+        mimoData?.delete();
+        mimoModel?.delete();
+        unlinkXMLFile(tempXmlFilename);
+      }
     });
 
     // Corresponds to bindings_test.py:test_indexer_name_id
