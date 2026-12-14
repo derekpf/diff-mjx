@@ -29,6 +29,8 @@ from mujoco.mjx.codegen import trace
 from mujoco.mjx.warp import types as mjxw_types
 import jax
 from mujoco.mjx.third_party import mujoco_warp  # pylint: disable=unused-import
+import numpy as np
+import warp as wp
 
 
 _MJWARP_FUNCTION = flags.DEFINE_string(
@@ -284,6 +286,22 @@ def _warp_function(
   return fn_args_raw, fn_assignments, fn_call
 
 
+def _is_array_type(type_: str) -> bool:
+  return type_.startswith('array(') or type_.startswith('wp.array')
+
+
+def _scalar_to_array(arg: str, arg_jax: str) -> str:
+  """Returns code that fills an MJWarp Model array field with an MJX scalar."""
+  spec = mujoco_warp.Model.__annotations__[arg]
+  if not all(isinstance(dim, int) for dim in spec.shape):
+    raise NotImplementedError(
+        f'Model field {arg} is a scalar in MJX, but has shape {spec.shape} in'
+        ' MJWarp.'
+    )
+  dtype = np.dtype(wp.dtype_to_numpy(spec.dtype)).name
+  return f'jax.numpy.full({tuple(spec.shape)}, {arg_jax}, dtype=jax.numpy.{dtype})'
+
+
 def _jax_shim_fn(
     fn_name: str,
     field_usage: trace.FieldUsage,
@@ -355,8 +373,22 @@ def _jax_shim_fn(
       if '_impl' not in arg_jax or not _ONLY_PUBLIC_OUTPUT_FIELDS.value:
         tree_replace.append(f'"{arg_jax[2:]}": out[{num_outputs - 1}]')
 
-    if arg in ('geom_dataid', 'wrap_prm'):
+    mjx_model_type = None
+    if mjwarp_field_info[arg].param_source == 'Model':
+      mjx_model_type = mjx_types.Model.__annotations__.get(arg)
+    # Public Model fields that MJX keeps as unbatched numpy arrays are pytree
+    # metadata, so ffi.marshal_jax_warp_callable does not add the world
+    # dimension that MJWarp expects for batched fields.
+    if (
+        mjx_model_type is np.ndarray
+        and mjxw_types._BATCH_DIM['Model'].get(arg, False)  # pylint: disable=protected-access
+    ):
       jax_args.append(f'jax.numpy.expand_dims({arg_jax}, 0)')
+    elif mjx_model_type in (bool, int, float) and _is_array_type(
+        mjwarp_field_info[arg].expected_type
+    ):
+      # A public Python scalar in MJX that MJWarp keeps in a device array.
+      jax_args.append(_scalar_to_array(arg, arg_jax))
     else:
       jax_args.append(arg_jax)
 
