@@ -15,6 +15,7 @@
 """Utilities for analytic backward passes."""
 
 import dataclasses
+from typing import Callable
 
 import warp as wp
 
@@ -37,21 +38,29 @@ def _launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
   )
 
 
-def _clone_nograd(d: Data) -> Data:
-  """Deep-clone a Data's wp.arrays, grads off, so replay never mutates the tape-tracked d_out."""
+def _clone_nograd(d: Data, fields: Callable[[str], bool]) -> Data:
+  """Clones the Data arrays whose dotted paths pass `fields`, grads off, leaving others empty.
 
-  def clone(value):
+  Replay writes the clones, so it never mutates the tape-tracked d_out. An empty array keeps its
+  field's dtype and trailing shape with no rows.
+  """
+
+  def clone(value, path):
     if isinstance(value, wp.array):
-      array = wp.clone(value)
+      if fields(path):
+        array = wp.clone(value)
+      else:
+        array = wp.empty((0, *value.shape[1:]), dtype=value.dtype, device=value.device)
       array.requires_grad = False
       return array
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
+      prefix = f"{path}." if path else ""
       return dataclasses.replace(
-        value, **{field.name: clone(getattr(value, field.name)) for field in dataclasses.fields(value)}
+        value, **{f.name: clone(getattr(value, f.name), prefix + f.name) for f in dataclasses.fields(value)}
       )
     return value
 
-  return clone(d)
+  return clone(d, "")
 
 
 # Elementwise (world, column) kernels.

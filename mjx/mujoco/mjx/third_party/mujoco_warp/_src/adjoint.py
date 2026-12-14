@@ -287,7 +287,7 @@ def _create_backward_context(m: Model, d: Data) -> BackwardContext:
     arrays["D_transpose"] = wp.array(_d_transpose(m), dtype=int)
   bc = BackwardContext(
     solver_ctx=solver.create_solver_context(_newton_model(m), d),
-    scratch=adjoint_util._clone_nograd(d),
+    scratch=adjoint_util._clone_nograd(d, _scratch_field),
     collision_ctx=collision_convex_adjoint.create_collision_backward_context(m, d),
     features=features,
     **arrays,
@@ -799,6 +799,22 @@ _REPLAY_FIELDS = (
   "wrap_obj",
   "wrap_xpos",
 )
+# Data fields the backward computes or reads in its private scratch: the replayed kinematics and
+# the velocity terms the sleep reverse replays, the state the integrator reverse advances, the
+# constraint forces and states of the Hessian rebuild, the overflow flags of the solver runs, and
+# the acceleration the flex replays' vertex gathers read.
+_SCRATCH_FIELDS = frozenset(
+  _REPLAY_FIELDS
+  + ("cvel", "cdof_dot", "actuator_velocity")
+  + ("qpos", "qvel", "efc.force", "efc.state")
+  + ("overflow", "qacc")
+)
+
+
+def _scratch_field(path: str) -> bool:
+  """Returns whether the backward scratch allocates the Data field at dotted path `path`."""
+  # Also what the flex replay (smooth.flex) writes: flex and flex face fields, empty without flexes.
+  return path in _SCRATCH_FIELDS or path.startswith(("flex", "face_"))
 
 
 def _has_kinematics_grad(d: Data) -> bool:
@@ -838,9 +854,11 @@ def _context_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) 
   missing = _context_features(m) - bc.features
   if missing:
     return ("backward context was created for a model without " + ", ".join(sorted(missing)),)
-  for name in ("qpos", "qvel", "act", "xpos", "geom_xpos", "site_xpos", "qLD"):
+  for name in ("qpos", "qvel", "xpos", "geom_xpos", "site_xpos"):
     if getattr(bc.scratch, name).shape != getattr(d, name).shape:
       return (f"backward context has an incompatible {name} shape",)
+  if bc.qLD.shape != d.qLD.shape:
+    return ("backward context has an incompatible qLD shape",)
   for name in ("naconmax", "njmax"):
     if getattr(bc.scratch, name) != getattr(d, name):
       return (f"backward context has an incompatible {name}",)
@@ -993,7 +1011,8 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
   # d_out's kinematic output gradients, so replay them from d.qpos exactly when those are enabled.
   kinematics_grad = _has_kinematics_grad(d_out)
   d_kin = bc.scratch if kinematics_grad else d_out
-  # Borrow only read-only state and forward caches; all other fields remain backward scratch.
+  # Borrow read-only state and forward caches; the private scratch allocates the fields the backward
+  # computes (_SCRATCH_FIELDS) and leaves the others empty.
   d_bwd = dataclasses.replace(
     bc.scratch,
     nworld=d_out.nworld,
@@ -1046,6 +1065,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     qfrc_actuator=d_out.qfrc_actuator,
     qfrc_smooth=d_out.qfrc_smooth,
     dof_frictionadr=d_out.dof_frictionadr,
+    ncdof=d_out.ncdof,
     dof_cdof=d_out.dof_cdof,
     cdof_dof=d_out.cdof_dof,
     contact=dataclasses.replace(
@@ -1262,7 +1282,9 @@ def _rk4_step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
 
 def fwd_kinematics_backward_scratch(d: Data, bc: BackwardContext) -> Data:
   """Borrows FK inputs while retaining private storage for recomputed poses."""
-  return dataclasses.replace(bc.scratch, nworld=d.nworld, qpos=d.qpos, mocap_pos=d.mocap_pos, mocap_quat=d.mocap_quat)
+  return dataclasses.replace(
+    bc.scratch, nworld=d.nworld, qpos=d.qpos, mocap_pos=d.mocap_pos, mocap_quat=d.mocap_quat, tree_awake=d.tree_awake
+  )
 
 
 @event_scope

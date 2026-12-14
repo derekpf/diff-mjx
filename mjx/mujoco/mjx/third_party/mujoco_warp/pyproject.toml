@@ -1,12 +1,12 @@
 # Vendored by mujoco/mjx/codegen/vendor_mujoco_warp.sh from
-# git@github.com:derekpf/mjwarp_st.git feature/ift-adjoint at commit cda44b1d2a80b4669d837f940765444bd67d69a6.
+# git@github.com:derekpf/mjwarp_st.git 909dafdd at commit 909dafdd8356de837d81d3f968d8cd46943e60f5.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name="mujoco-warp"
-version = "4.1.0+cda44b1d"
+version = "4.1.0+909dafdd"
 # TODO(team): create a distribution list
 authors = [
     {name = "Newton Developers", email = "mujoco@deepmind.com"},

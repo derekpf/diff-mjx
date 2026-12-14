@@ -4198,6 +4198,13 @@ def _copy_state(m: Model, d: Data, d_out: Data):
       "M",
       "cvel",
       "cdof_dot",
+      # Rebuilt only in worlds whose trees wake or fall asleep.
+      "ncdof",
+      "dof_cdof",
+      "cdof_dof",
+      "nxn_awake_tp_count",
+      "nxn_awake_tp_id",
+      "nxn_awake_tp_prefix",
     ):
       src = getattr(d, name)
       if src.size:

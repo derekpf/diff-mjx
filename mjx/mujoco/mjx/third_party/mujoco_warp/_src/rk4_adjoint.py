@@ -120,7 +120,8 @@ def create_context(m: Model, d: Data) -> RK4Context:
   def zeros(array):
     return wp.zeros_like(array, requires_grad=False)
 
-  out = adjoint_util._clone_nograd(d)
+  # forward.step writes the stage outputs in full: clone every field.
+  out = adjoint_util._clone_nograd(d, lambda path: True)
   out = dataclasses.replace(out, **{name: grad_like(getattr(d, name)) for name in _OUT_FIELDS})
   return RK4Context(
     out=out,
@@ -554,6 +555,8 @@ def step_backward(m: Model, d: Data, d_out: Data, bc, stage_backward, kinematics
       plastic=d.plastic,
       mocap_pos=d.mocap_pos,
       mocap_quat=d.mocap_quat,
+      # Sleeping trees keep their poses, which the replay recomputes with every tree awake.
+      tree_awake=bc.sleep_tree_awake if sleep else d.tree_awake,
     )
     smooth.kinematics(me, d0)
     smooth.com_pos(me, d0)
