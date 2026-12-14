@@ -32,7 +32,6 @@ from typing import Tuple
 
 import warp as wp
 
-from mujoco.mjx.third_party.mujoco_warp._src import collision_core
 from mujoco.mjx.third_party.mujoco_warp._src import collision_gjk
 from mujoco.mjx.third_party.mujoco_warp._src import math
 from mujoco.mjx.third_party.mujoco_warp._src.collision_core import Geom
@@ -446,60 +445,6 @@ def _vertex_code(geomtype: int, pos: wp.vec3, rot: wp.mat33, point: wp.vec3, ind
 
 
 @wp.func
-def _mesh_clip_geom(
-  # Model:
-  geom_dataid: wp.array2d[int],
-  mesh_vertadr: wp.array[int],
-  mesh_vertnum: wp.array[int],
-  mesh_graphadr: wp.array[int],
-  mesh_vert: wp.array[wp.vec3],
-  mesh_graph: wp.array[int],
-  mesh_polynum: wp.array[int],
-  mesh_polyadr: wp.array[int],
-  mesh_polynormal: wp.array[wp.vec3],
-  mesh_polyvertadr: wp.array[int],
-  mesh_polyvertnum: wp.array[int],
-  mesh_polyvert: wp.array[int],
-  mesh_polymapadr: wp.array[int],
-  mesh_polymapnum: wp.array[int],
-  mesh_polymap: wp.array[int],
-  mesh_graphvert: wp.array[wp.vec3],
-  # In:
-  geom: Geom,
-  worldid: int,
-  geomid: int,
-) -> Geom:
-  """Adds the forward's mesh support and polygon fields to a translated geom."""
-  dataid = geom_dataid[worldid % geom_dataid.shape[0], geomid]
-  result = geom
-  result.vertadr = -1
-  result.vertnum = -1
-  result.graphadr = -1
-  if dataid >= 0:
-    result.vertadr = mesh_vertadr[dataid]
-    result.vertnum = mesh_vertnum[dataid]
-    result.graphadr = mesh_graphadr[dataid]
-  result.vert = mesh_vert
-  result.graph = mesh_graph
-  result.graphvert = mesh_graphvert
-  return collision_core.set_mesh_poly(
-    geom_dataid,
-    mesh_polynum,
-    mesh_polyadr,
-    mesh_polynormal,
-    mesh_polyvertadr,
-    mesh_polyvertnum,
-    mesh_polyvert,
-    mesh_polymapadr,
-    mesh_polymapnum,
-    mesh_polymap,
-    result,
-    geomid,
-    worldid,
-  )
-
-
-@wp.func
 def _mesh_vertex_id(geom: Geom, point: wp.vec3) -> int:
   """Returns the mesh vertex nearest a world point; clipped faces' vertices are mesh vertices."""
   local = wp.transpose(geom.rot) @ (point - geom.pos)
@@ -514,60 +459,44 @@ def _mesh_vertex_id(geom: Geom, point: wp.vec3) -> int:
 
 
 @cache_kernel
-def clip_witness(geomtype0: int, geomtype1: int):
-  """Marks contacts of one geom pair produced by multicontact clipping with their provenance."""
+def clip_feature(geomtype0: int, geomtype1: int):
+  """Returns a function marking a contact of one geom pair produced by multicontact clipping.
+
+  The function continues from the convex witness's GJK/EPA search, as the forward's
+  multicontact_from_features does: geom1 and geom2 are the searched geoms (geom1 at the origin, a
+  mesh with its polygon fields), x1 and x2 their witness points, and epa_face and epa_vert_index
+  the polytope with closest face idx. It writes the provenance to feature_out[cid] and, for a mesh
+  pair, each mesh's clipped vertex ids and face normal, and returns whether it wrote each.
+  """
   # Discrete box-box pairs test one box's edges only, as in multicontact_from_features.
   ntest = 1 if geomtype0 == GeomType.BOX and geomtype1 == GeomType.BOX else 2
+  has_mesh = geomtype0 == GeomType.MESH or geomtype1 == GeomType.MESH
 
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
+  @wp.func
+  def clip(
     # Model:
-    opt_ccd_tolerance: wp.array[float],
-    geom_type: wp.array[int],
-    geom_dataid: wp.array2d[int],
-    geom_size: wp.array2d[wp.vec3],
-    mesh_vertadr: wp.array[int],
-    mesh_vertnum: wp.array[int],
-    mesh_graphadr: wp.array[int],
-    mesh_vert: wp.array[wp.vec3],
-    mesh_graph: wp.array[int],
-    mesh_polynum: wp.array[int],
-    mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
-    mesh_polyvertadr: wp.array[int],
-    mesh_polyvertnum: wp.array[int],
-    mesh_polyvert: wp.array[int],
-    mesh_polymapadr: wp.array[int],
-    mesh_polymapnum: wp.array[int],
-    mesh_polymap: wp.array[int],
-    mesh_graphvert: wp.array[wp.vec3],
-    # Data in:
-    geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xquat_in: wp.array2d[wp.quat],
-    contact_pos_in: wp.array[wp.vec3],
-    contact_frame_in: wp.array[wp.mat33],
-    contact_includemargin_in: wp.array[float],
-    contact_geom_in: wp.array[wp.vec2i],
-    contact_worldid_in: wp.array[int],
-    nacon_in: wp.array[int],
     # In:
-    epa_vert_in: wp.array2d[wp.vec3],
-    epa_vert_index_in: wp.array2d[int],
-    epa_face_in: wp.array2d[int],
-    epa_pr_in: wp.array2d[wp.vec3],
-    epa_norm2_in: wp.array2d[float],
-    epa_horizon_in: wp.array2d[int],
-    probe_count_in: wp.array[int],
-    gjk_iterations: int,
-    epa_iterations: int,
-    n1_in: wp.array2d[wp.vec3],
-    n2_in: wp.array2d[wp.vec3],
-    idx1_in: wp.array2d[int],
-    idx2_in: wp.array2d[int],
-    edge_in: wp.array2d[wp.vec3],
-    endvert_in: wp.array2d[wp.vec3],
-    face1_in: wp.array2d[wp.vec3],
-    face2_in: wp.array2d[wp.vec3],
+    geom1: Geom,
+    geom2: Geom,
+    margin: float,
+    point: wp.vec3,
+    contact_normal: wp.vec3,
+    x1: wp.vec3,
+    x2: wp.vec3,
+    epa_face: wp.array[int],
+    epa_vert_index: wp.array[int],
+    idx: int,
+    n1: wp.array[wp.vec3],
+    n2: wp.array[wp.vec3],
+    idx1: wp.array[int],
+    idx2: wp.array[int],
+    edge: wp.array[wp.vec3],
+    endvert: wp.array[wp.vec3],
+    face1: wp.array[wp.vec3],
+    face2: wp.array[wp.vec3],
+    worldid: int,
+    cid: int,
     # Data out:
     overflow_out: wp.array[int],
     # Out:
@@ -576,127 +505,13 @@ def clip_witness(geomtype0: int, geomtype1: int):
     mesh_feature1_out: wp.array[wp.vec3i],
     mesh_normal0_out: wp.array[wp.vec3],
     mesh_normal1_out: wp.array[wp.vec3],
-  ):
-    cid = wp.tid()
-    if cid >= nacon_in[0]:
-      return
-    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
-    if g0 < 0 or g1 < 0:
-      return
-    if geom_type[g0] != wp.static(geomtype0) or geom_type[g1] != wp.static(geomtype1):
-      return
-    worldid = contact_worldid_in[cid]
-    gw = worldid % geom_size.shape[0]
-    margin = contact_includemargin_in[cid]
-
-    # Match the forward CCD kernel's geoms and translated origin.
-    origin = geom_xpos_in[worldid, g0]
-    geom1, geom2 = Geom(), Geom()
-    geom1.pos = wp.vec3()
-    geom1.rot = math.quat_to_mat(geom_xquat_in[worldid, g0])
-    geom1.size = geom_size[gw, g0]
-    geom1.margin = margin
-    geom1.index = -1
-    geom2.pos = geom_xpos_in[worldid, g1] - origin
-    geom2.rot = math.quat_to_mat(geom_xquat_in[worldid, g1])
-    geom2.size = geom_size[gw, g1]
-    geom2.margin = margin
-    geom2.index = -1
-    if wp.static(geomtype0 == GeomType.MESH):
-      geom1 = _mesh_clip_geom(
-        geom_dataid,
-        mesh_vertadr,
-        mesh_vertnum,
-        mesh_graphadr,
-        mesh_vert,
-        mesh_graph,
-        mesh_polynum,
-        mesh_polyadr,
-        mesh_polynormal,
-        mesh_polyvertadr,
-        mesh_polyvertnum,
-        mesh_polyvert,
-        mesh_polymapadr,
-        mesh_polymapnum,
-        mesh_polymap,
-        mesh_graphvert,
-        geom1,
-        worldid,
-        g0,
-      )
-    if wp.static(geomtype1 == GeomType.MESH):
-      geom2 = _mesh_clip_geom(
-        geom_dataid,
-        mesh_vertadr,
-        mesh_vertnum,
-        mesh_graphadr,
-        mesh_vert,
-        mesh_graph,
-        mesh_polynum,
-        mesh_polyadr,
-        mesh_polynormal,
-        mesh_polyvertadr,
-        mesh_polyvertnum,
-        mesh_polyvert,
-        mesh_polymapadr,
-        mesh_polymapnum,
-        mesh_polymap,
-        mesh_graphvert,
-        geom2,
-        worldid,
-        g1,
-      )
-    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
-    needs_epa, dist, _count, x1, x2, result, geom1, geom2 = collision_gjk.gjk_phase(
-      tolerance,
-      collision_gjk.FLOAT_MAX,
-      gjk_iterations,
-      geom1,
-      geom2,
-      wp.static(geomtype0),
-      wp.static(geomtype1),
-      geom1.pos,
-      geom2.pos,
-    )
-    if not needs_epa and not (dist < 0.0 and result.dim > 0):
-      return  # a single GJK witness, replayed by the generic convex contract
-    row = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
-    if row >= epa_vert_in.shape[0]:
-      wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
-      return
-    idx = int(-1)
-    if needs_epa:
-      dist, _count, x1, x2, idx, _witness_idx = collision_gjk.epa_phase(
-        tolerance,
-        epa_iterations,
-        result,
-        geom1,
-        geom2,
-        wp.static(geomtype0),
-        wp.static(geomtype1),
-        epa_vert_in[row],
-        epa_vert_index_in[row],
-        epa_face_in[row],
-        epa_pr_in[row],
-        epa_norm2_in[row],
-        epa_horizon_in[row],
-        False,
-        worldid,
-        overflow_out,
-      )
-    else:
-      idx = collision_gjk._gjk_simplex_to_epa(result, epa_vert_in[row], epa_vert_index_in[row], epa_face_in[row])
-    if idx < 0:
-      return
-
+  ) -> Tuple[bool, bool]:
     # Face selection of collision_gjk.multicontact_from_features.
-    face = _get_face_verts(epa_face_in[row, idx])
-    nface1, feature1 = collision_gjk._feature_dim(face, epa_vert_index_in[row], 0)
-    nface2, feature2 = collision_gjk._feature_dim(face, epa_vert_index_in[row], 1)
+    face = _get_face_verts(epa_face[idx])
+    nface1, feature1 = collision_gjk._feature_dim(face, epa_vert_index, 0)
+    nface2, feature2 = collision_gjk._feature_dim(face, epa_vert_index, 1)
     if nface1 < 1 or nface2 < 1:
-      return
-    n1, n2, idx1, idx2 = n1_in[cid], n2_in[cid], idx1_in[cid], idx2_in[cid]
-    edge, endvert = edge_in[cid], endvert_in[cid]
+      return False, False
     direction = x2 - x1
     nnorms1 = collision_gjk._geom_face_normals(geom1, wp.static(geomtype0), nface1, feature1, -direction, n1, idx1)
     nnorms2 = collision_gjk._geom_face_normals(geom2, wp.static(geomtype1), nface2, feature2, direction, n2, idx2)
@@ -725,18 +540,17 @@ def clip_witness(geomtype0: int, geomtype1: int):
             edge_geom2 = 1
             break
       if not nres:
-        return
+        return False, False
     i, j = res[0], res[1]
 
     # Each geom's face or edge, as multicontact_from_features recovers them.
-    face1, face2 = face1_in[cid], face2_in[cid]
     face_index1 = int(idx1[wp.where(edge_geom2 != 0, j, i)])
     face_index2 = int(idx2[j])
     if edge_geom1:
       if wp.static(geomtype0 == GeomType.CYLINDER):
         nface1 = collision_gjk._cylinder_edge(geom1.rot, geom1.pos, geom1.size, n2[j], face1)
         if nface1 == 0:
-          return
+          return False, False
       else:
         nface1 = collision_gjk._set_edge(v1, endvert, i, face1)
     else:
@@ -745,7 +559,7 @@ def clip_witness(geomtype0: int, geomtype1: int):
       if wp.static(geomtype1 == GeomType.CYLINDER):
         nface2 = collision_gjk._cylinder_edge(geom2.rot, geom2.pos, geom2.size, n1[j], face2)
         if nface2 == 0:
-          return
+          return False, False
       else:
         nface2 = collision_gjk._set_edge(v2, endvert, i, face2)
     else:
@@ -754,7 +568,7 @@ def clip_witness(geomtype0: int, geomtype1: int):
     # The reference (clipping) face, the incident face or edge, and their geoms.
     if nface1 > _MAXFACE or nface2 > _MAXFACE:
       wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
-      return
+      return False, False
     clip, incident = mat163(), mat163()
     clip_side = int(0)
     clip_face = int(face_index1)
@@ -797,9 +611,9 @@ def clip_witness(geomtype0: int, geomtype1: int):
     prune = margin
     if wp.static(geomtype0 == GeomType.CAPSULE or geomtype1 == GeomType.CAPSULE):
       prune = 0.5 * margin
-    found, provenance = _clip_provenance(clip, nclip, incident, nincident, n, wit_dir, prune, contact_pos_in[cid] - origin)
+    found, provenance = _clip_provenance(clip, nclip, incident, nincident, n, wit_dir, prune, point)
     if not found:
-      return
+      return False, False
 
     clip_type, inc_type = wp.static(geomtype0), wp.static(geomtype1)
     clip_pos, clip_rot = wp.vec3(geom1.pos), wp.mat33(geom1.rot)
@@ -865,10 +679,10 @@ def clip_witness(geomtype0: int, geomtype1: int):
       )
     else:
       if incident_kind != _FACE:
-        return  # an edge has no incident face plane
+        return False, wp.static(has_mesh)  # an edge has no incident face plane
       codes_inc = _vertex_code(inc_type, inc_pos, inc_rot, incident[0], 0, nincident, incident_face)
       codes_clip = _vertex_code(clip_type, clip_pos, clip_rot, clip[provenance[3]], provenance[3], nclip, clip_face)
-    sign = wp.where(wp.dot(contact_frame_in[cid][0], wit_dir) >= 0.0, 1, 0)
+    sign = wp.where(wp.dot(contact_normal, wit_dir) >= 0.0, 1, 0)
     # Cylinder caps are indexed 0 (+z) and 1 (-z) in the replay; mesh faces are recorded normals.
     if clip_type == GeomType.CYLINDER or clip_type == GeomType.MESH:
       clip_face = wp.where(clip_face != 0 and clip_type == GeomType.CYLINDER, 1, 0)
@@ -876,5 +690,6 @@ def clip_witness(geomtype0: int, geomtype1: int):
       incident_face = wp.where(incident_face != 0 and inc_type == GeomType.CYLINDER, 1, 0)
     code = clip_side | (clip_face << 1) | (incident_kind << 4) | (incident_face << 6) | (sign << 9) | (kind << 10)
     feature_out[cid] = wp.vec4i(code, codes_inc, codes_clip, CLIP)
+    return True, wp.static(has_mesh)
 
-  return kernel
+  return clip

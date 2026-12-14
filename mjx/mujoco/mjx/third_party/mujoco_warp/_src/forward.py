@@ -4150,29 +4150,28 @@ _STEP_STATE_FIELDS = (
 )
 
 
-def _copy_state(m: Model, d: Data, d_out: Data):
-  """Copies step inputs and values retained by skipped forward stages."""
-  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
-  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
-  for name in _STEP_STATE_FIELDS:
-    src = getattr(d, name)
-    if src.size:
-      wp.copy(getattr(d_out, name), src)
+def copy_state_fields(m: Model, d_out: Data) -> tuple[str, ...]:
+  """Returns the Data fields a separate-output step copies from its input, as dotted paths.
+
+  These are the step inputs and the values its skipped forward stages retain: all the step reads
+  from its input Data.
+  """
+  fields = list(_STEP_STATE_FIELDS)
   if not (m.opt.disableflags & DisableBit.WARMSTART):
-    wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
+    fields.append("qacc_warmstart")
+  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
   if skip_smooth:
-    wp.copy(d_out.qacc_smooth, d.qacc_smooth)
+    fields.append("qacc_smooth")
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   if skip_smooth or sleep_enabled:
     # Factorization skips sleeping blocks and disabled smooth solves.
-    wp.copy(d_out.qLD, d.qLD)
-    wp.copy(d_out.qLDiagInv, d.qLDiagInv)
+    fields += ["qLD", "qLDiagInv"]
     if m.opt.integrator == IntegratorType.DISCRETE:
-      wp.copy(d_out.qHLD, d.qHLD)
-      wp.copy(d_out.qHDiagInv, d.qHDiagInv)
+      fields += ["qHLD", "qHDiagInv"]
   if sleep_enabled:
     # Sleep bookkeeping is refreshed only on transitions; kinematics and dynamics skip sleeping
     # trees, whose sensors read them.
-    for name in (
+    fields += [
       "tree_asleep",
       "tree_awake",
       "ntree_awake",
@@ -4205,21 +4204,24 @@ def _copy_state(m: Model, d: Data, d_out: Data):
       "nxn_awake_tp_count",
       "nxn_awake_tp_id",
       "nxn_awake_tp_prefix",
-    ):
-      src = getattr(d, name)
-      if src.size:
-        wp.copy(getattr(d_out, name), src)
+    ]
     if m.opt.integrator == IntegratorType.IMPLICIT:
-      wp.copy(d_out.qLU, d.qLU)
+      fields.append("qLU")
   if not m.opt.run_collision_detection:
     # Contacts are caller-provided inputs when collision detection is skipped.
-    wp.copy(d_out.nacon, d.nacon)
-    wp.copy(d_out.ncollision, d.ncollision)
-    for field in dataclasses.fields(d.contact):
-      src = getattr(d.contact, field.name)
-      if src.size:
-        wp.copy(getattr(d_out.contact, field.name), src)
+    fields += ["nacon", "ncollision"]
+    fields += ["contact." + field.name for field in dataclasses.fields(d_out.contact)]
+  return tuple(fields)
 
+
+def _copy_state(m: Model, d: Data, d_out: Data):
+  """Copies step inputs and values retained by skipped forward stages."""
+  for path in copy_state_fields(m, d_out):
+    src, dst = d, d_out
+    for name in path.split("."):
+      src, dst = getattr(src, name), getattr(dst, name)
+    if src.size:
+      wp.copy(dst, src)
 
 @event_scope
 def step(m: Model, d: Data, d_out: Optional[Data] = None, *, bc: Optional[BackwardContext] = None):
