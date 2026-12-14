@@ -65,8 +65,24 @@ _A = (0.5, 0.5, 1.0)
 _B = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
 # Step outputs whose cotangents seed an Euler step's reverse, and the kinematic outputs.
 _OUT_FIELDS = ("qpos", "qvel", "qacc", "act", "act_dot", "history", "plastic")
-# The forward leaves the last stage's values of these, and of actuator_force, in the step output.
-_KINEMATICS_FIELDS = ("site_xpos", "xpos", "xquat", "site_xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
+# The forward leaves the last stage's values of these, and of the actuator ones, in the step output.
+_KINEMATICS_FIELDS = (
+  "site_xpos",
+  "xpos",
+  "xquat",
+  "site_xquat",
+  "geom_xpos",
+  "geom_xquat",
+  "xanchor",
+  "xipos",
+  "xiquat",
+  "subtree_com",
+  "ten_length",
+  "ten_J",
+  "flexvert_xpos",
+  "flexnode_xpos",
+)
+_ACTUATOR_FIELDS = ("actuator_force", "qfrc_actuator")
 
 
 @dataclasses.dataclass
@@ -76,7 +92,7 @@ class RK4Context:
   out: Data
   kinematics: dict
   sensordata: wp.array
-  actuator_force: wp.array
+  actuator: dict
   qpos: list
   qvel: list
   act: list
@@ -127,7 +143,7 @@ def create_context(m: Model, d: Data) -> RK4Context:
     out=out,
     kinematics={name: grad_like(getattr(d, name)) for name in _KINEMATICS_FIELDS},
     sensordata=grad_like(d.sensordata),
-    actuator_force=grad_like(d.actuator_force),
+    actuator={name: grad_like(getattr(d, name)) for name in _ACTUATOR_FIELDS},
     qpos=[None] + [grad_like(d.qpos) for _ in range(3)],
     qvel=[None] + [grad_like(d.qvel) for _ in range(3)],
     act=[None] + [grad_like(d.act) for _ in range(3)],
@@ -381,7 +397,8 @@ def step_backward(m: Model, d: Data, d_out: Data, bc, stage_backward, kinematics
   plastic = plastic_adjoint.plastic_active(m) and d_out.plastic.grad is not None and d.plastic.grad is not None
   # The forward leaves the first stage's tendon and flex kinematics in d_out for plastic models.
   first_stage_fields = _first_stage_fields(m)
-  actuator_grad = bool(d_out.actuator_force.size) and d_out.actuator_force.grad is not None
+  # The actuator outputs with cotangents.
+  actuator = tuple(name for name in _ACTUATOR_FIELDS if getattr(d_out, name).size and getattr(d_out, name).grad is not None)
 
   sleep = sleep_adjoint.sleep_active(m)
   if sleep:
@@ -399,8 +416,8 @@ def step_backward(m: Model, d: Data, d_out: Data, bc, stage_backward, kinematics
     fields = {}
     if k == 3 and kinematics_grad:
       fields.update({name: a for name, a in ctx.kinematics.items() if name not in first_stage_fields})
-    if k == 3 and actuator_grad:
-      fields["actuator_force"] = ctx.actuator_force
+    if k == 3:
+      fields.update({name: ctx.actuator[name] for name in actuator})
     if k == 0:
       fields.update({name: ctx.kinematics[name] for name in first_stage_fields})
     if k == 0 and sensor_grad:
@@ -626,8 +643,9 @@ def step_backward(m: Model, d: Data, d_out: Data, bc, stage_backward, kinematics
         grad = getattr(d_out, name).grad
         if name not in first_stage_fields and grad is not None and grad.size:
           wp.copy(ctx.kinematics[name].grad, grad)
-    if k == 3 and actuator_grad:
-      wp.copy(ctx.actuator_force.grad, d_out.actuator_force.grad)
+    if k == 3:
+      for name in actuator:
+        wp.copy(ctx.actuator[name].grad, getattr(d_out, name).grad)
     if k == 0:
       residuals = {"ten_length": ctx.res_ten_length, "ten_J": ctx.res_ten_J}
       for name in first_stage_fields:

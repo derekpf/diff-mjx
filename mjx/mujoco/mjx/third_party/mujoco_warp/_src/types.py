@@ -3526,7 +3526,7 @@ class BackwardContext:
     sensor_adj_actuator_length: actuator_length cotangent from sensors      (nworld, nu)
     sensor_adj_actuator_velocity: actuator_velocity cotangent from sensors  (nworld, nu)
     sensor_adj_actuator_force: actuator_force cotangent from sensors        (nworld, nu)
-    sensor_adj_qfrc_actuator: qfrc_actuator cotangent from sensors          (nworld, nv)
+    sensor_adj_qfrc_actuator: qfrc_actuator cotangent of sensors and step   (nworld, nv)
     sensor_adj_dof: DOF-space qpos cotangent from limit sensors             (nworld, nv)
     sensor_energy_bar: potential and kinetic energy sensor cotangents        (nworld,)
     step_qpos_bar: qpos output cotangent with plastic and sleep terms     (nworld, nq)

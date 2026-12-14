@@ -2610,6 +2610,43 @@ def _fresh_sensordata(m: Model, d: Data, d_out: Data, ctx: SensorContext) -> tup
   return fresh, fresh_bar
 
 
+def inertial_backward(m: Model, d_bwd: Data, bc: BackwardContext, res_mass: wp.array | None):
+  """Maps the cotangents in bc.adj_xipos, adj_xiquat, adj_subtree_com and adj_cdof to qpos.
+
+  Also to mocap poses, and to inertial parameters whose gradients are enabled. res_mass, when
+  body_mass gradients are enabled, holds direct body_mass cotangents, and bc.res_body_inertia those
+  of body_inertia; both are written back.
+  """
+  wp.launch(
+    _subtree_com_vjp,
+    dim=(d_bwd.nworld, m.nbody),
+    inputs=[m.body_parentid, m.body_rootid, m.body_mass, m.body_subtreemass, d_bwd.xipos, bc.adj_subtree_com],
+    outputs=[bc.adj_xipos, res_mass],
+  )
+  smooth_kinematics_adjoint.kinematics_qpos_vjp(
+    m,
+    d_bwd,
+    d_bwd.qpos,
+    bc.adj_xipos,
+    bc.adj_xiquat,
+    bc.adj_cdof,
+    bc.adj_subtree_com,
+    bc.smooth_ceff,
+    bc.smooth_res_dof,
+    bc.adj_qpos,
+  )
+  smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc, scale=1.0)
+  ipos_grad = m.body_ipos.requires_grad or m.body_iquat.requires_grad
+  if res_mass is not None or ipos_grad:
+    wp.launch(
+      _root_com_vjp,
+      dim=(d_bwd.nworld, m.nbody),
+      inputs=[m.body_rootid, m.body_mass, m.body_subtreemass, d_bwd.xipos, bc.smooth_ceff],
+      outputs=[res_mass, bc.adj_xipos if ipos_grad else None],
+    )
+  model_adjoint.inertia_vjp(m, d_bwd, bc, scale=1.0)
+
+
 def sensor_backward(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
   """Adds the sensordata cotangent's qpos, qvel, mocap, qacc and xfrc_applied contributions."""
   ctx = bc.sensor_ctx
@@ -3101,34 +3138,7 @@ def _reverse(
       outputs=[bc.adj_qvel, adj_qacc, bc.adj_cdof, bc.sensor_adj_cdof_dot],
     )
   smooth_adjoint.comvel_backward(m, d_bwd, bc.sensor_adj_cvel, bc.sensor_adj_cdof_dot, bc.adj_qvel, bc)
-  wp.launch(
-    _subtree_com_vjp,
-    dim=(d_bwd.nworld, m.nbody),
-    inputs=[m.body_parentid, m.body_rootid, m.body_mass, m.body_subtreemass, d_bwd.xipos, bc.adj_subtree_com],
-    outputs=[bc.adj_xipos, res_mass],
-  )
-  smooth_kinematics_adjoint.kinematics_qpos_vjp(
-    m,
-    d_bwd,
-    d_bwd.qpos,
-    bc.adj_xipos,
-    bc.adj_xiquat,
-    bc.adj_cdof,
-    bc.adj_subtree_com,
-    bc.smooth_ceff,
-    bc.smooth_res_dof,
-    bc.adj_qpos,
-  )
-  smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc, scale=1.0)
-  ipos_grad = m.body_ipos.requires_grad or m.body_iquat.requires_grad
-  if res_mass is not None or ipos_grad:
-    wp.launch(
-      _root_com_vjp,
-      dim=(d_bwd.nworld, m.nbody),
-      inputs=[m.body_rootid, m.body_mass, m.body_subtreemass, d_bwd.xipos, bc.smooth_ceff],
-      outputs=[res_mass, bc.adj_xipos if ipos_grad else None],
-    )
-  model_adjoint.inertia_vjp(m, d_bwd, bc, scale=1.0)
+  inertial_backward(m, d_bwd, bc, res_mass)
   # Later reverses accumulate into these shared buffers.
   for array in shared:
     array.zero_()

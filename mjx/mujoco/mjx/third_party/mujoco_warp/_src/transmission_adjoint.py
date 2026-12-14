@@ -523,7 +523,7 @@ def _actuator_gravcomp_vjp(
     dofid = dof_parentid[dofid]
 
 
-def _gravcomp_active(m: Model) -> bool:
+def gravcomp_active(m: Model) -> bool:
   """Whether any joint takes gravity compensation through its actuators."""
   if m.opt.disableflags & DisableBit.GRAVITY:
     return False
@@ -580,7 +580,7 @@ def actuator_gravcomp_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc
   actuation is off and frozen when the joint's actuator force clamps; this adds back
   d(lam . qfrc_gravcomp) on those DOFs.
   """
-  if not _gravcomp_active(m):
+  if not gravcomp_active(m):
     return
   for array in (bc.trn_adj_xipos, bc.trn_adj_xiquat, bc.trn_adj_cdof, bc.trn_adj_subtree_com):
     array.zero_()
@@ -626,6 +626,6 @@ def joint_actuator_gravcomp_backward(m: Model, d_bwd: Data, qfrc_actuator_bar: w
 
   The cotangent goes to the sensor's bc.adj_xipos, bc.adj_cdof and bc.adj_subtree_com.
   """
-  if not _gravcomp_active(m):
+  if not gravcomp_active(m):
     return
   _launch_gravcomp_vjp(m, d_bwd, qfrc_actuator_bar, True, bc.adj_xipos, bc.adj_cdof, bc.adj_subtree_com, None)

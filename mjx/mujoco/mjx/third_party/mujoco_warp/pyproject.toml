@@ -1,12 +1,12 @@
 # Vendored by mujoco/mjx/codegen/vendor_mujoco_warp.sh from
-# git@github.com:derekpf/mjwarp_st.git b2d962b5 at commit b2d962b524363b85ed19e2a49be69dad887d5fc6.
+# git@github.com:derekpf/mjwarp_st.git f1bb135e at commit f1bb135ebfcaee2fb92711a8b35ed852bd41c183.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name="mujoco-warp"
-version = "4.1.0+b2d962b5"
+version = "4.1.0+f1bb135e"
 # TODO(team): create a distribution list
 authors = [
     {name = "Newton Developers", email = "mujoco@deepmind.com"},

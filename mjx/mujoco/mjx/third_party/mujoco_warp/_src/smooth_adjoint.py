@@ -902,7 +902,7 @@ def _dof_actuator_force_clamped(
 
 @wp.func
 def _force_weight(lam: wp.array2d[float], sensor_qfrc_bar: wp.array2d[float], worldid: int, dofid: int) -> float:
-  """Returns the weight on qfrc_actuator: lam, plus any JOINTACTFRC sensor cotangent."""
+  """Returns the weight on qfrc_actuator: lam, plus any direct (JOINTACTFRC or output) cotangent."""
   weight = lam[worldid, dofid]
   if sensor_qfrc_bar:
     weight += sensor_qfrc_bar[worldid, dofid]

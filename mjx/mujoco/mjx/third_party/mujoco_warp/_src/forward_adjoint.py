@@ -304,6 +304,12 @@ def _kinematics_vjp(nbody: int):
     site_bodyid: wp.array[int],
     site_pos: wp.array2d[wp.vec3],
     site_quat: wp.array2d[wp.quat],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_geomnum: wp.array[int],
+    body_geomadr: wp.array[int],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
     body_subtreenum: wp.array[int],
     mocap_bodyid: wp.array[int],
     # Data in:
@@ -319,6 +325,9 @@ def _kinematics_vjp(nbody: int):
     adj_xpos: wp.array2d[wp.vec3],
     adj_xquat: wp.array2d[wp.quat],
     adj_site_xquat: wp.array2d[wp.quat],
+    adj_xanchor: wp.array2d[wp.vec3],
+    adj_geom_xpos: wp.array2d[wp.vec3],
+    adj_geom_xquat: wp.array2d[wp.quat],
     # Out:
     adj_qpos_out: wp.array2d[float],
     adj_mocap_pos_out: wp.array2d[wp.vec3],
@@ -348,6 +357,20 @@ def _kinematics_vjp(nbody: int):
                   site_rotation = math.mul_quat(rotation, site_quat[worldid % site_quat.shape[0], siteid])
                   torque = adjoint_util._adj_quat_rotation(site_rotation, adj_site_xquat[worldid, siteid])
                   wrench += wp.spatial_vector(torque, wp.vec3())
+          if adj_geom_xpos or adj_geom_xquat:
+            geomadr = body_geomadr[body]
+            for geomid in range(geomadr, geomadr + body_geomnum[body]):
+              if adj_geom_xpos:
+                offset = math.rot_vec_quat(geom_pos[worldid % geom_pos.shape[0], geomid], rotation)
+                wrench += smooth.transform_force(adj_geom_xpos[worldid, geomid], wp.vec3(), -offset)
+              if adj_geom_xquat:
+                geom_rotation = math.mul_quat(rotation, geom_quat[worldid % geom_quat.shape[0], geomid])
+                torque = adjoint_util._adj_quat_rotation(geom_rotation, adj_geom_xquat[worldid, geomid])
+                wrench += wp.spatial_vector(torque, wp.vec3())
+          if adj_xanchor:
+            jntadr = body_jntadr[body]
+            for jntid in range(jntadr, jntadr + body_jntnum[body]):
+              wrench += smooth.transform_force(adj_xanchor[worldid, jntid], wp.vec3(), position - xanchor_in[worldid, jntid])
         wp.tile_assign(positions, wp.tile(position, preserve_type=True), offset=(start,))
         wp.tile_assign(wrenches, wp.tile(wrench, preserve_type=True), offset=(start,))
 
@@ -367,6 +390,15 @@ def _kinematics_vjp(nbody: int):
           force += child_force
           shifted = smooth.transform_force(child_force, wp.spatial_top(wrench), origin - position)
           torque += wp.spatial_top(shifted)
+        if inputid < njnt and adj_xanchor and bodyid >= body_start and bodyid < body_start + wp.static(tile_size):
+          # The forward places a body's joint anchors one joint at a time: a joint moves the anchors
+          # of the body's later joints, and a free joint its own, but neither its own (a slide's is
+          # placed before it slides, a hinge's and a ball's lie on it) nor its earlier joints'.
+          for jntid in range(body_jntadr[bodyid], inputid + 1):
+            if jntid < inputid or jnt_type[jntid] == JointType.SLIDE:
+              anchor_bar = adj_xanchor[worldid, jntid]
+              force -= anchor_bar
+              torque -= wp.cross(xanchor_in[worldid, jntid] - origin, anchor_bar)
         if inputid < njnt:
           qposadr = jnt_qposadr[inputid]
           jnttype = jnt_type[inputid]
@@ -738,6 +770,12 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
       m.site_bodyid,
       m.site_pos,
       m.site_quat,
+      m.body_jntnum,
+      m.body_jntadr,
+      m.body_geomnum,
+      m.body_geomadr,
+      m.geom_pos,
+      m.geom_quat,
       m.body_subtreenum,
       m.mocap_bodyid,
       d_bwd.qpos,
@@ -751,6 +789,9 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
       d_out.xpos.grad,
       d_out.xquat.grad,
       d_out.site_xquat.grad,
+      d_out.xanchor.grad,
+      d_out.geom_xpos.grad,
+      d_out.geom_xquat.grad,
     ],
     outputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
   )

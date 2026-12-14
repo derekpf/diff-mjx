@@ -53,6 +53,7 @@ from mujoco.mjx.third_party.mujoco_warp._src import solver
 from mujoco.mjx.third_party.mujoco_warp._src import tendon_armature_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src import transmission_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src.types import H_ONE_TILE_MAX
+from mujoco.mjx.third_party.mujoco_warp._src.types import MJ_MINVAL
 from mujoco.mjx.third_party.mujoco_warp._src.types import TILE_SIZE_JTDAJ_DENSE
 from mujoco.mjx.third_party.mujoco_warp._src.types import BackwardContext
 from mujoco.mjx.third_party.mujoco_warp._src.types import BiasType
@@ -213,11 +214,15 @@ _FEATURE_FIELDS = {
     "sensor_adj_cdof_dot",
     "sensor_adj_cfrc_int",
     "sensor_adj_cfrc_body",
+    "sensor_adj_dof",
+  ),
+  # Also the step output qfrc_actuator's cotangent, identically zero without actuators or their
+  # gravity compensation.
+  "actuator": (
     "sensor_adj_actuator_length",
     "sensor_adj_actuator_velocity",
     "sensor_adj_actuator_force",
     "sensor_adj_qfrc_actuator",
-    "sensor_adj_dof",
   ),
   # The noslip reverse also works in sensor_adj_efc_force.
   "sensor_force": ("sensor_adj_efc_force",),
@@ -246,6 +251,7 @@ def _context_features(m: Model) -> frozenset[str]:
   flags = {
     "implicit": m.opt.integrator == IntegratorType.IMPLICIT,
     "sensor": sensors,
+    "actuator": sensors or bool(m.nactuator) or (bool(m.njnt) and transmission_adjoint.gravcomp_active(m)),
     "sensor_force": sensors or noslip_adjoint.noslip_active(m),
     "sensor_contact": contact_sensors,
     "adhesion": bool(m.flg_adhesion or m.nacttrnbody),
@@ -770,11 +776,16 @@ _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "
 # Outputs differentiated when `requires_grad` is enabled, or a cotangent is seeded after recording;
 # _default_sensor_fields enables sensordata whenever the model's sensors support it.
 _SENSOR_OUT_FIELDS = ("sensordata",)
-_ACTUATOR_OUT_FIELDS = ("actuator_force",)
-_SITE_ROTATION_OUT_FIELDS = ("site_xquat",)
-_STEP_OPTIONAL_OUT_FIELDS = _SENSOR_OUT_FIELDS + _ACTUATOR_OUT_FIELDS + _SITE_ROTATION_OUT_FIELDS
+_ACTUATOR_OUT_FIELDS = ("actuator_force", "qfrc_actuator")
+# Poses of frames and points fixed to bodies, which the kinematics reverse maps as body poses.
+_FRAME_OUT_FIELDS = ("site_xquat", "geom_xpos", "geom_xquat", "xanchor")
+# Inertial frames and subtree centers of mass, which also depend on inertial parameters.
+_INERTIAL_OUT_FIELDS = ("xipos", "xiquat", "subtree_com")
+_STEP_OPTIONAL_OUT_FIELDS = _SENSOR_OUT_FIELDS + _ACTUATOR_OUT_FIELDS + _FRAME_OUT_FIELDS + _INERTIAL_OUT_FIELDS
 # Kinematic outputs whose cotangents the kinematics reverse maps to qpos and mocap poses.
-_KINEMATICS_GRAD_FIELDS = _KINEMATICS_OUT_FIELDS + _SITE_ROTATION_OUT_FIELDS
+_KINEMATICS_GRAD_FIELDS = _KINEMATICS_OUT_FIELDS + _FRAME_OUT_FIELDS
+# Step outputs computed from the step input's kinematics, whose cotangents need them replayed.
+_STEP_KINEMATICS_FIELDS = _KINEMATICS_GRAD_FIELDS + _INERTIAL_OUT_FIELDS
 # Fields smooth.kinematics, smooth.com_pos, smooth.tendon and the tendon velocity write: the step
 # backward replays them when the output's kinematics may have been recomputed, else borrows them.
 _REPLAY_FIELDS = (
@@ -817,9 +828,9 @@ def _scratch_field(path: str) -> bool:
   return path in _SCRATCH_FIELDS or path.startswith(("flex", "face_"))
 
 
-def _has_kinematics_grad(d: Data) -> bool:
-  """Returns whether a nonempty kinematic output has a gradient buffer."""
-  return any(getattr(d, name).size and getattr(d, name).requires_grad for name in _KINEMATICS_GRAD_FIELDS)
+def _has_kinematics_grad(d: Data, fields: tuple[str, ...] = _KINEMATICS_GRAD_FIELDS) -> bool:
+  """Returns whether a nonempty kinematic output among `fields` has a gradient buffer."""
+  return any(getattr(d, name).size and getattr(d, name).requires_grad for name in fields)
 
 
 def _default_sensor_fields(
@@ -933,14 +944,6 @@ def _accum_kinematics_adjoints(
   adj_qpos_out: wp.array2d[float],
   adj_mocap_pos_out: wp.array2d[wp.vec3],
   adj_mocap_quat_out: wp.array2d[wp.quat],
-  adj_site_xpos_out: wp.array2d[wp.vec3],
-  adj_xpos_out: wp.array2d[wp.vec3],
-  adj_xquat_out: wp.array2d[wp.quat],
-  adj_ten_length_out: wp.array2d[float],
-  adj_ten_J_out: wp.array2d[float],
-  adj_flexvert_xpos_out: wp.array2d[wp.vec3],
-  adj_flexnode_xpos_out: wp.array2d[wp.vec3],
-  adj_site_xquat_out: wp.array2d[wp.quat],
 ):
   w, i = wp.tid()
   if adj_qpos_out and i < adj_qpos_out.shape[1]:
@@ -949,44 +952,114 @@ def _accum_kinematics_adjoints(
     adj_mocap_pos_out[w, i] += adj_mocap_pos[w, i]
   if adj_mocap_quat_out and i < adj_mocap_quat_out.shape[1]:
     adj_mocap_quat_out[w, i] += adj_mocap_quat[w, i]
-  if adj_site_xpos_out and i < adj_site_xpos_out.shape[1]:
-    adj_site_xpos_out[w, i] = wp.vec3()
-  if adj_xpos_out and i < adj_xpos_out.shape[1]:
-    adj_xpos_out[w, i] = wp.vec3()
-  if adj_xquat_out and i < adj_xquat_out.shape[1]:
-    adj_xquat_out[w, i] = wp.quat(0.0, 0.0, 0.0, 0.0)
-  if adj_ten_length_out and i < adj_ten_length_out.shape[1]:
-    adj_ten_length_out[w, i] = 0.0
-  if adj_ten_J_out and i < adj_ten_J_out.shape[1]:
-    adj_ten_J_out[w, i] = 0.0
-  if adj_flexvert_xpos_out and i < adj_flexvert_xpos_out.shape[1]:
-    adj_flexvert_xpos_out[w, i] = wp.vec3()
-  if adj_flexnode_xpos_out and i < adj_flexnode_xpos_out.shape[1]:
-    adj_flexnode_xpos_out[w, i] = wp.vec3()
-  if adj_site_xquat_out and i < adj_site_xquat_out.shape[1]:
-    adj_site_xquat_out[w, i] = wp.quat(0.0, 0.0, 0.0, 0.0)
 
 
 def _write_kinematics_adjoints(d: Data, bc: BackwardContext):
   """Accumulates FK input gradients and consumes its overwritten output cotangents."""
-  grads = [d.qpos.grad, d.mocap_pos.grad, d.mocap_quat.grad, *(getattr(d, name).grad for name in _KINEMATICS_GRAD_FIELDS)]
+  grads = [d.qpos.grad, d.mocap_pos.grad, d.mocap_quat.grad]
   wp.launch(
     _accum_kinematics_adjoints,
     dim=(d.nworld, max((grad.shape[1] for grad in grads if grad is not None), default=0)),
     inputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
     outputs=grads,
   )
+  _clear_adjoints(d, _KINEMATICS_GRAD_FIELDS)
 
 
-def _clear_kinematics_adjoints(d: Data):
-  """Clears kinematic output gradients after step backward."""
-  grads = [getattr(d, name).grad for name in _KINEMATICS_GRAD_FIELDS]
-  wp.launch(
-    _accum_kinematics_adjoints,
-    dim=(d.nworld, max((grad.shape[1] for grad in grads if grad is not None), default=0)),
-    inputs=[None, None, None],
-    outputs=[None, None, None, *grads],
-  )
+def _clear_adjoints(d: Data, fields: tuple[str, ...]):
+  """Clears the gradients of the consumed outputs `fields`."""
+  for name in fields:
+    grad = getattr(d, name).grad
+    if grad is not None and grad.size:
+      grad.zero_()
+
+
+@wp.kernel(enable_backward=False)
+def _world_com_vjp(
+  # Model:
+  body_rootid: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  # In:
+  adj_subtree_com: wp.array2d[wp.vec3],
+  # Out:
+  adj_subtree_com_out: wp.array2d[wp.vec3],
+  res_body_mass_out: wp.array2d[float],
+):
+  """Spreads the world's subtree COM cotangent over its trees' COMs, which the COM reverse maps.
+
+  The world's COM is its trees' COMs weighted by the trees' masses over the total mass.
+  """
+  worldid, bodyid = wp.tid()
+  if bodyid == 0:
+    return
+  mass_id = worldid % body_subtreemass.shape[0]
+  total = body_subtreemass[mass_id, 0]
+  if total < MJ_MINVAL:
+    return  # The world's COM is then its own inertial position, which is fixed.
+  com_bar = adj_subtree_com[worldid, 0]
+  root = body_rootid[bodyid]
+  if root == bodyid:
+    adj_subtree_com_out[worldid, bodyid] += (body_subtreemass[mass_id, bodyid] / total) * com_bar
+  if res_body_mass_out:
+    # The tree weights' mass dependence: the COM reverse maps that of the tree COMs.
+    mass_bar = wp.dot(com_bar, subtree_com_in[worldid, root] - subtree_com_in[worldid, 0]) / total
+    wp.atomic_add(res_body_mass_out, worldid % res_body_mass_out.shape[0], bodyid, mass_bar)  # kernel_analyzer: ignore[atomic]
+
+
+def _inertial_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
+  """Adds the cotangents of the inertial frames, subtree COMs and qfrc_actuator in d_out.
+
+  They take the sensors' reverses: qfrc_actuator's goes to the actuator reverse with those of
+  JOINTACTFRC sensors, and the gravity compensation part of it and the inertial outputs' map to
+  qpos, mocap poses and inertial parameters as the sensors' inertial cotangents do.
+  """
+  # Without the context's actuator scratch, qfrc_actuator is identically zero.
+  qfrc_bar = d_out.qfrc_actuator.grad if "actuator" in bc.features else None
+  if qfrc_bar is not None:
+    if not bc.sensor_actuator_cotangent:
+      for array in (
+        bc.sensor_adj_actuator_length,
+        bc.sensor_adj_actuator_velocity,
+        bc.sensor_adj_actuator_force,
+        bc.sensor_adj_qfrc_actuator,
+      ):
+        array.zero_()
+      bc.sensor_actuator_cotangent = True
+    wp.launch(_accum_user_adjoint, dim=qfrc_bar.shape, inputs=[qfrc_bar], outputs=[bc.sensor_adj_qfrc_actuator])
+  gravcomp = qfrc_bar is not None and transmission_adjoint.gravcomp_active(m)
+  grads = {name: getattr(d_out, name).grad for name in _INERTIAL_OUT_FIELDS}
+  grads = {name: grad for name, grad in grads.items() if grad is not None and grad.size}
+  if not grads and not gravcomp:
+    return
+  shared = (bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com, bc.adj_cdof)
+  for array in shared:
+    array.zero_()
+  # Direct inertial parameter cotangents, written back before the IFT reuses these buffers.
+  res_mass = bc.res_body_mass if m.body_mass.requires_grad else None
+  res_inertia = bc.res_body_inertia if m.body_inertia.requires_grad else None
+  for array in (res_mass, res_inertia):
+    if array is not None:
+      array.zero_()
+  if "xipos" in grads:
+    wp.copy(bc.adj_xipos, grads["xipos"])
+  if "xiquat" in grads:
+    wp.copy(bc.adj_xiquat, grads["xiquat"])
+  if "subtree_com" in grads:
+    wp.copy(bc.adj_subtree_com, grads["subtree_com"])
+    wp.launch(
+      _world_com_vjp,
+      dim=(d_bwd.nworld, m.nbody),
+      inputs=[m.body_rootid, m.body_subtreemass, d_bwd.subtree_com, grads["subtree_com"]],
+      outputs=[bc.adj_subtree_com, res_mass],
+    )
+  if gravcomp:
+    transmission_adjoint.joint_actuator_gravcomp_backward(m, d_bwd, qfrc_bar, bc)
+  sensor_adjoint.inertial_backward(m, d_bwd, bc, res_mass)
+  # Later reverses accumulate into these shared buffers.
+  for array in shared:
+    array.zero_()
 
 
 def _awake_fields(m: Model, d_out: Data, bc: BackwardContext) -> dict:
@@ -1009,7 +1082,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
   # The forward leaves d_out's kinematics at the step input, and the step contract keeps them until
   # backward. Only a later fwd_kinematics may recompute them from d_out.qpos; recording one enables
   # d_out's kinematic output gradients, so replay them from d.qpos exactly when those are enabled.
-  kinematics_grad = _has_kinematics_grad(d_out)
+  kinematics_grad = _has_kinematics_grad(d_out, _STEP_KINEMATICS_FIELDS)
   d_kin = bc.scratch if kinematics_grad else d_out
   # Borrow read-only state and forward caches; the private scratch allocates the fields the backward
   # computes (_SCRATCH_FIELDS) and leaves the others empty.
@@ -1191,7 +1264,7 @@ def _step_backward_impl(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   bc.sensor_actuator_cotangent = False
   bc.noslip_sensor_force = False
   d_bwd = step_backward_scratch(m, d, d_out, bc)
-  kinematics_grad = _has_kinematics_grad(d_out)
+  kinematics_grad = _has_kinematics_grad(d_out, _STEP_KINEMATICS_FIELDS)
   if kinematics_grad:
     forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
   # Combine direct tendon outputs with residual cotangents before the single geometry reverse.
@@ -1239,6 +1312,7 @@ def _step_backward_impl(m: Model, d: Data, d_out: Data, bc: BackwardContext):
     if sleep:
       # Sleeping trees' qacc is zero.
       sleep_adjoint.mask_qacc(m, d_out, bc, adj_qacc, False)
+  _inertial_backward(m, d_out, d_bwd, bc)
   if _noslip_reverse(m, d):
     noslip_adjoint.backward(m, d, d_out, d_bwd, adj_qacc, bc, forward_backward_ift)
   else:
@@ -1247,7 +1321,7 @@ def _step_backward_impl(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
   if kinematics_grad:
-    _clear_kinematics_adjoints(d_out)
+    _clear_adjoints(d_out, _STEP_KINEMATICS_FIELDS)
   # These values overwrite their output buffers. Shared user inputs keep their accumulated
   # cotangents; distinct copies must be consumed before an earlier call receives them.
   for name in _STEP_OUT_FIELDS + _STEP_USER_FIELDS + _STEP_OPTIONAL_USER_FIELDS + _SENSOR_OUT_FIELDS + _ACTUATOR_OUT_FIELDS:
@@ -1259,7 +1333,7 @@ def _step_backward_impl(m: Model, d: Data, d_out: Data, bc: BackwardContext):
 
 def _rk4_step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   """Reverses the RK4 stages with Euler step adjoints, then consumes d_out's cotangents."""
-  kinematics_grad = _has_kinematics_grad(d_out)
+  kinematics_grad = _has_kinematics_grad(d_out, _STEP_KINEMATICS_FIELDS)
   sensor_grad = _has_sensor_grad(m, d_out)
   if sensor_grad:
     reasons = bc.sensor_ctx.flags.reasons
@@ -1272,7 +1346,7 @@ def _rk4_step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
     if src.grad is not None and dst.grad is not None and src.grad.ptr != dst.grad.ptr:
       wp.launch(_accum_user_adjoint, dim=src.shape, inputs=[dst.grad], outputs=[src.grad])
   if kinematics_grad:
-    _clear_kinematics_adjoints(d_out)
+    _clear_adjoints(d_out, _STEP_KINEMATICS_FIELDS)
   for name in _STEP_OUT_FIELDS + _STEP_USER_FIELDS + _STEP_OPTIONAL_USER_FIELDS + _SENSOR_OUT_FIELDS + _ACTUATOR_OUT_FIELDS:
     output = getattr(d_out, name)
     source = getattr(d, name)
@@ -1334,8 +1408,8 @@ def _register_adjoints() -> None:
     fwd_kinematics_backward,
     in_fields=_KINEMATICS_IN_FIELDS,
     out_fields=_KINEMATICS_OUT_FIELDS,
-    optional_out_fields=_SITE_ROTATION_OUT_FIELDS,
-    # These fields affect inertial caches, but not the differentiated body and site poses.
+    optional_out_fields=_FRAME_OUT_FIELDS,
+    # These fields affect inertial caches, but not the differentiated body and frame poses.
     model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
     supported=_context_supported,
   )
