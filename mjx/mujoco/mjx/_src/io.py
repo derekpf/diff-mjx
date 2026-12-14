@@ -547,6 +547,34 @@ def _put_model_jax(
   return _strip_weak_type(model)
 
 
+def _check_warp_features(m: mujoco.MjModel):
+  """Raises for MuJoCo features that the vendored MJWarp ignores silently.
+
+  The vendored mujoco_warp may predate MuJoCo features that its put_model does
+  not reject: contact parameter mixing (opt.fricmix, opt.solmix) and wrapping
+  chains (consecutive geoms in a spatial tendon).
+
+  Args:
+    m: the model to check.
+  """
+  mjw_option = mjwp_types.Option.__annotations__
+  mjw_model = mjwp_types.Model.__annotations__
+  if 'fricmix' not in mjw_option and m.opt.fricmix:
+    raise NotImplementedError(
+        f'{mujoco.mjtFricMix(m.opt.fricmix).name} is unsupported by Warp.'
+    )
+  if 'solmix' not in mjw_option and m.opt.solmix:
+    raise NotImplementedError(
+        f'{mujoco.mjtSolMix(m.opt.solmix).name} is unsupported by Warp.'
+    )
+  wrap_geom = (mujoco.mjtWrap.mjWRAP_SPHERE, mujoco.mjtWrap.mjWRAP_CYLINDER)
+  is_wrap_geom = np.isin(m.wrap_type, wrap_geom)
+  if 'wrap_chain_adr' not in mjw_model and np.any(
+      is_wrap_geom[1:] & is_wrap_geom[:-1]
+  ):
+    raise NotImplementedError('Wrapping chains are unsupported by Warp.')
+
+
 def _put_model_warp(
     m: mujoco.MjModel,
     graph_mode: mjxw.types.GraphMode,
@@ -554,6 +582,7 @@ def _put_model_warp(
     batch_sizes: Optional[Dict[str, int]] = None,
 ) -> types.Model:
   """Puts mujoco.MjModel onto a device, resulting in mjx.Model."""
+  _check_warp_features(m)
   with wp.ScopedDevice('cpu'):  # pylint: disable=undefined-variable
     mw = mjwp.put_model(m, batch_sizes=batch_sizes)  # pylint: disable=undefined-variable
 
@@ -580,6 +609,12 @@ def _put_model_warp(
   # always compatible with MJXW (e.g. cam_mat0/geom_aabb).
   for k in fields:
     if not hasattr(mw, k) or k in ('stat', 'opt'):
+      continue
+    if types.Model.__annotations__[k] in (bool, int, float) and isinstance(
+        getattr(mw, k), wp.array  # pylint: disable=undefined-variable
+    ):
+      # Keep public Python scalars that MJW stores in device arrays (e.g.
+      # flg_gravcomp) static; the Warp shims fill the arrays from them.
       continue
     field = _wp_to_np_type(getattr(mw, k), k)
     if (  # pylint: disable=protected-access
@@ -872,6 +907,23 @@ def _get_nested_attr(obj: Any, attr_name: str, split: str) -> Any:
   return obj
 
 
+def _drop_world_dim(field: np.ndarray) -> np.ndarray:
+  """Drops the leading world dimension of a Warp Data field with nworld=1.
+
+  MJWarp allocates per-world arrays that a model does not use with a leading
+  dimension of 0 instead of nworld; those become zeros of the per-world shape.
+
+  Args:
+    field: batched Data field of an MJWarp Data with nworld=1.
+
+  Returns:
+    The field for one world.
+  """
+  if field.shape[0] == 0:
+    return np.zeros(field.shape[1:], dtype=field.dtype)
+  return field.reshape(field.shape[1:])
+
+
 def _make_data_warp(
     m: Union[types.Model, mujoco.MjModel],
     device: Optional[jax.Device] = None,
@@ -914,7 +966,7 @@ def _make_data_warp(
       raise ValueError(f'Public data field {k} not found in Warp data.')
     field = _wp_to_np_type(getattr(dw, k))
     if mjxw.types._BATCH_DIM['Data'][k]:  # pylint: disable=protected-access
-      field = field.reshape(field.shape[1:])
+      field = _drop_world_dim(field)
     fields[k] = field
 
   impl_fields = {}
@@ -924,7 +976,7 @@ def _make_data_warp(
     field = _get_nested_attr(dw, k, split='__')
     field = _wp_to_np_type(field)
     if mjxw.types._BATCH_DIM['Data'][k]:  # pylint: disable=protected-access
-      field = field.reshape(field.shape[1:])
+      field = _drop_world_dim(field)
     impl_fields[k] = field
 
   data = types.Data(
@@ -1329,7 +1381,7 @@ def _put_data_warp(
       continue
     field = _wp_to_np_type(getattr(dw, k))
     if mjxw.types._BATCH_DIM['Data'][k]:  # pylint: disable=protected-access
-      field = field.reshape(field.shape[1:])
+      field = _drop_world_dim(field)
     fields[k] = field
 
   impl_fields = {}
@@ -1339,7 +1391,7 @@ def _put_data_warp(
     field = _get_nested_attr(dw, k, split='__')
     field = _wp_to_np_type(field)
     if mjxw.types._BATCH_DIM['Data'][k]:  # pylint: disable=protected-access
-      field = field.reshape(field.shape[1:])
+      field = _drop_world_dim(field)
     impl_fields[k] = field
 
   data = types.Data(

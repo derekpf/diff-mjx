@@ -352,6 +352,12 @@ class ModelIOTest(parameterized.TestCase):
     mx_jax = mjx.put_model(m, impl='jax')
     self.assertEqual(mx_jax.opt.fricmix, m.opt.fricmix)
     if mjxw.WARP_INSTALLED and mjx_io.has_cuda_gpu_device():
+      warp_option = mjxw.mjwp_types.Option.__annotations__
+      if m.opt.fricmix and 'fricmix' not in warp_option:
+        # The vendored mujoco_warp does not have fricmix yet.
+        with self.assertRaises(NotImplementedError):
+          mjx.put_model(m, impl='warp')
+        return
       mx_warp = mjx.put_model(m, impl='warp')
       self.assertEqual(mx_warp.opt.fricmix, m.opt.fricmix)
 
@@ -367,6 +373,12 @@ class ModelIOTest(parameterized.TestCase):
     mx_jax = mjx.put_model(m, impl='jax')
     self.assertEqual(mx_jax.opt.solmix, m.opt.solmix)
     if mjxw.WARP_INSTALLED and mjx_io.has_cuda_gpu_device():
+      warp_option = mjxw.mjwp_types.Option.__annotations__
+      if m.opt.solmix and 'solmix' not in warp_option:
+        # The vendored mujoco_warp does not have solmix yet.
+        with self.assertRaises(NotImplementedError):
+          mjx.put_model(m, impl='warp')
+        return
       mx_warp = mjx.put_model(m, impl='warp')
       self.assertEqual(mx_warp.opt.solmix, m.opt.solmix)
 
