@@ -566,7 +566,10 @@ def main(argv):
 
   write_core_cls(
       'Option', target_fpath, mjx_types_fpath,
-      extra_annotations={'graph_mode': GraphMode},
+      # adjoint_key: the mujoco.mjx.warp.adjoint registry key of the model's
+      # MjModel, which the step's reverse builds its backward context from.
+      extra_annotations={'graph_mode': GraphMode, 'adjoint_key': int},
+      defaults={'adjoint_key': -1},
   )
   write_core_cls('Model', target_fpath, mjx_types_fpath)
   token_default = ast.parse(

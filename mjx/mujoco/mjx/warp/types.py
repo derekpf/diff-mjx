@@ -212,6 +212,7 @@ class OptionWarp(PyTreeNode):
   sdf_iterations: int
   sleep_tolerance: jax.Array
   warn_overflow: int
+  adjoint_key: int = -1
 
 
 class ModelWarp(PyTreeNode):

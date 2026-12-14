@@ -598,10 +598,15 @@ def _put_model_warp(
   option_keys = {f.name for f in mjxw.types.OptionWarp.fields()} - {
       f.name for f in types.Option.fields()
   }
-  # graph_mode is MJX-specific, not from mujoco.mjx.third_party.mujoco_warp.
-  option_keys = option_keys - {'graph_mode'}
+  # graph_mode and adjoint_key are MJX-specific, not from
+  # mujoco.mjx.third_party.mujoco_warp.
+  option_keys = option_keys - {'graph_mode', 'adjoint_key'}
   private_options = {k: getattr(mw.opt, k) for k in option_keys}
   private_options['graph_mode'] = graph_mode
+  # The step's reverse builds its backward context from the registered MjModel.
+  from mujoco.mjx.warp import adjoint as mjxw_adjoint  # pylint: disable=g-import-not-at-top
+
+  private_options['adjoint_key'] = mjxw_adjoint.register_model(m)
   fields['opt'] = _put_option(m.opt, types.Impl.WARP, private_options)
   fields['stat'] = _put_statistic(m.stat)
 

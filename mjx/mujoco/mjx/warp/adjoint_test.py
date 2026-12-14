@@ -1,0 +1,215 @@
+# Copyright 2026 DeepMind Technologies Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Tests for the reverse mode of the Warp step."""
+
+import copy
+import os
+
+from absl.testing import absltest
+from absl.testing import parameterized
+import jax
+import jax.numpy as jp
+import mujoco
+from mujoco import mjx
+from mujoco.mjx._src import io
+import mujoco.mjx.warp as mjxw
+import numpy as np
+
+try:
+  import mujoco.mjx.third_party.mujoco_warp as mjw  # pylint: disable=g-import-not-at-top
+  from mujoco.mjx.warp import warp as wp  # pylint: disable=g-import-not-at-top,g-importing-member
+except ImportError:
+  mjw, wp = None, None
+
+_FORCE_TEST = os.environ.get('MJX_WARP_FORCE_TEST', '0') == '1'
+
+# A free box resting on a plane (contacts and friction), a damped hinge with a
+# motor, a frame sensor on the box and a joint sensor.
+_XML = """
+<mujoco>
+  <option timestep=".01" integrator="{integrator}"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 .1"/>
+    <body pos="0 0 .1" euler="4 -3 10">
+      <freejoint/>
+      <geom name="box" type="box" size=".1 .08 .05" mass="1"/>
+      <site name="imu" pos=".02 .01 .03"/>
+    </body>
+    <body name="arm" pos="1 0 .5">
+      <joint name="hinge" type="hinge" axis="0 1 0" damping=".1"/>
+      <geom type="capsule" fromto="0 0 0 .2 0 0" size=".02" mass=".5"
+            contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator><motor joint="hinge"/></actuator>
+  <sensor>
+    <framepos objtype="site" objname="imu"/>
+    <jointpos joint="hinge"/>
+  </sensor>
+</mujoco>
+"""
+_NACONMAX, _NJMAX = 64, 64
+# Outputs whose cotangents the losses below seed.
+_OUTPUTS = ('qpos', 'qvel', 'sensordata', 'actuator_force', 'xpos')
+
+
+class AdjointTest(parameterized.TestCase):
+
+  def _skip(self):
+    if not _FORCE_TEST:
+      if not mjxw.WARP_INSTALLED:
+        self.skipTest('Warp not installed.')
+      if not io.has_cuda_gpu_device():
+        self.skipTest('No CUDA GPU device available.')
+
+  def _setup(self, integrator, nworld, horizon):
+    mjm = mujoco.MjModel.from_xml_string(_XML.format(integrator=integrator))
+    mjd = mujoco.MjData(mjm)
+    for _ in range(10):
+      mujoco.mj_step(mjm, mjd)
+    self.assertGreater(mjd.ncon, 0)
+    rng = np.random.default_rng(0)
+    qvel = mjd.qvel + rng.uniform(-0.3, 0.3, (nworld, mjm.nv))
+    ctrls = rng.uniform(-1.0, 1.0, (horizon, nworld, mjm.nu))
+    weights = {
+        'qpos': (nworld, mjm.nq),
+        'qvel': (nworld, mjm.nv),
+        'sensordata': (nworld, mjm.nsensordata),
+        'actuator_force': (nworld, mjm.nu),
+        'xpos': (nworld, mjm.nbody, 3),
+    }
+    weights = {k: rng.uniform(-1.0, 1.0, s) for k, s in weights.items()}
+    f32 = lambda x: np.asarray(x, np.float32)
+    return mjm, mjd, f32(qvel), f32(ctrls), {k: f32(w) for k, w in weights.items()}
+
+  def _tape_gradients(self, mjm, mjd, qvel, ctrls, weights):
+    """Returns the loss and its qvel and ctrl gradients by MuJoCo Warp's tape."""
+    nworld, horizon = qvel.shape[0], ctrls.shape[0]
+    m = mjw.put_model(mjm)
+    kw = dict(nworld=nworld, naconmax=_NACONMAX, njmax=_NJMAX)
+    datas = [mjw.make_data(mjm, **kw) for _ in range(horizon + 1)]
+    src = mjw.put_data(mjm, mjd, **kw)
+    for name in ('qpos', 'act', 'qacc_warmstart', 'time'):
+      wp.copy(getattr(datas[0], name), getattr(src, name))
+    datas[0].qvel.assign(qvel)
+    bc = mjw.create_backward_context(m, datas[0])
+    datas[0].qvel.requires_grad = True
+    ctrl = [wp.array(c, dtype=float, requires_grad=True) for c in ctrls]
+    for name in _OUTPUTS:
+      getattr(datas[-1], name).requires_grad = True
+    with wp.Tape() as tape:
+      for k in range(horizon):
+        d_in = copy.copy(datas[k])
+        d_in.ctrl = ctrl[k]
+        mjw.step(m, d_in, datas[k + 1], bc=bc)
+    loss = sum(
+        float(np.sum(w * getattr(datas[-1], k).numpy()))
+        for k, w in weights.items()
+    )
+    tape.backward(
+        grads={
+            getattr(datas[-1], k): wp.array(
+                w, dtype=getattr(datas[-1], k).dtype
+            )
+            for k, w in weights.items()
+        }
+    )
+    return (
+        loss,
+        datas[0].qvel.grad.numpy(),
+        np.stack([c.grad.numpy() for c in ctrl]),
+    )
+
+  @parameterized.product(
+      integrator=('Euler', 'implicitfast', 'RK4'), horizon=(1, 4)
+  )
+  def test_grad_matches_warp_tape(self, integrator, horizon):
+    """jit(grad) of a vmapped, scanned step matches MuJoCo Warp's tape."""
+    self._skip()
+    nworld = 4
+    mjm, mjd, qvel, ctrls, weights = self._setup(integrator, nworld, horizon)
+    m = mjx.put_model(mjm, impl='warp')
+    dx = mjx.put_data(
+        mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
+    )
+
+    def loss(qvel, ctrls):
+      d = jax.vmap(lambda v: dx.replace(qvel=v))(qvel)
+
+      def body(d, c):
+        d = jax.vmap(mjx.step, in_axes=(None, 0))(m, d.replace(ctrl=c))
+        return d, None
+
+      d, _ = jax.lax.scan(body, d, ctrls)
+      return sum(jp.sum(w * getattr(d, k)) for k, w in weights.items())
+
+    grad = jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))
+    # The second call replays the backward's captured graph, which must not
+    # change the cotangents it was given.
+    for _ in range(2):
+      value, (g_qvel, g_ctrl) = grad(qvel, ctrls)
+      expected = self._tape_gradients(mjm, mjd, qvel, ctrls, weights)
+      # MJX's in-place RK4 step and MuJoCo Warp's separate-output one round
+      # differently over a few contact steps.
+      tol = 1e-4 if integrator == 'RK4' else 1e-5
+      np.testing.assert_allclose(value, expected[0], rtol=tol)
+      for actual, want in ((g_qvel, expected[1]), (g_ctrl, expected[2])):
+        scale = np.abs(want).max()
+        self.assertGreater(scale, 0.0)
+        np.testing.assert_allclose(actual, want, rtol=0, atol=tol * scale)
+
+  def test_unbatched_grad(self):
+    """A single world differentiates like a batch of one."""
+    self._skip()
+    mjm, mjd, qvel, ctrls, weights = self._setup('Euler', 1, 1)
+    m = mjx.put_model(mjm, impl='warp')
+    dx = mjx.put_data(
+        mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
+    )
+
+    def loss(qvel, ctrl):
+      d = mjx.step(m, dx.replace(qvel=qvel, ctrl=ctrl))
+      return sum(jp.sum(w[0] * getattr(d, k)) for k, w in weights.items())
+
+    g_qvel, g_ctrl = jax.jit(jax.grad(loss, argnums=(0, 1)))(
+        qvel[0], ctrls[0, 0]
+    )
+    _, want_qvel, want_ctrl = self._tape_gradients(
+        mjm, mjd, qvel, ctrls, weights
+    )
+    np.testing.assert_allclose(g_qvel, want_qvel[0], atol=1e-5)
+    np.testing.assert_allclose(g_ctrl, want_ctrl[0, 0], atol=1e-5)
+
+  def test_primal_matches_forward_step(self):
+    """The differentiable step computes what the Warp step does under vmap."""
+    self._skip()
+    from mujoco.mjx.warp import forward  # pylint: disable=g-import-not-at-top
+
+    mjm, mjd, qvel, _, _ = self._setup('Euler', 4, 1)
+    m = mjx.put_model(mjm, impl='warp')
+    dx = mjx.put_data(
+        mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
+    )
+    d = jax.vmap(lambda v: dx.replace(qvel=v))(qvel)
+    step = lambda f: jax.jit(jax.vmap(f, in_axes=(None, 0)))(m, d)
+    from mujoco.mjx.warp import adjoint  # pylint: disable=g-import-not-at-top
+
+    a, b = step(forward.step), step(adjoint.step)
+    for k in ('qpos', 'qvel', 'qacc', 'sensordata'):
+      np.testing.assert_array_equal(getattr(a, k), getattr(b, k))
+
+
+if __name__ == '__main__':
+  absltest.main()
