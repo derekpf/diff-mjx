@@ -51,6 +51,7 @@ import dataclasses
 import functools
 import inspect
 import itertools
+import math
 import threading
 import types as pytypes
 from typing import Any, Callable
@@ -244,38 +245,108 @@ def _context(key: int, nworld: int, sizes: tuple[tuple[str, int], ...]):
   return bc
 
 
+# The backward receives the arrays it reads as views of three packed buffers:
+# its residual (the step's input and output Data), its output cotangents and
+# its input cotangents. Each array is a run of 32-bit words starting at a 16-byte
+# boundary; one buffer per role costs one copy where an argument per array
+# costs one each.
+_WORD = 4
+_ALIGN = 4
+
+
+def _words(x: jax.Array) -> jax.Array:
+  """Returns x's bytes as 32-bit words, padded to a 16-byte multiple."""
+  if x.dtype.itemsize == _WORD:
+    w = jax.lax.bitcast_convert_type(x, jp.uint32).ravel()
+  elif x.dtype.itemsize == 1:
+    b = x.astype(jp.uint8) if x.dtype == jp.bool_ else x
+    b = jax.lax.bitcast_convert_type(b, jp.uint8).ravel()
+    b = jp.pad(b, (0, -b.size % _WORD))
+    w = jax.lax.bitcast_convert_type(b.reshape(-1, _WORD), jp.uint32)
+  else:
+    raise NotImplementedError(f'cannot pack {x.dtype} arrays')
+  return jp.pad(w, (0, -w.size % _ALIGN))
+
+
+def _num_words(shape: tuple[int, ...], itemsize: int) -> int:
+  n = -(-math.prod(shape) * itemsize // _WORD)
+  return n + -n % _ALIGN
+
+
+def _offsets(arrays: list[jax.Array]) -> tuple[int, ...]:
+  sizes = [_num_words(x.shape, x.dtype.itemsize) for x in arrays]
+  return tuple(itertools.accumulate(sizes, initial=0))
+
+
+def _pack(arrays: list[jax.Array]) -> jax.Array:
+  if not arrays:
+    return jp.zeros((0,), jp.uint32)
+  return jp.concatenate([_words(x) for x in arrays])
+
+
+def _view(buf: wp.array, offset: int, shape: tuple[int, ...], annotation: Any):
+  """Returns the Warp array of a JAX shape at a word offset of a packed buffer."""
+  dtype, ndim = annotation.dtype, annotation.ndim
+  if math.prod(shape[ndim:]) != wp.types.type_size(dtype):
+    raise ValueError(f'shape {shape} does not hold {ndim}d {dtype} arrays')
+  if not math.prod(shape):
+    return wp.zeros(shape[:ndim], dtype=dtype, device=buf.device)
+  return wp.array(
+      ptr=buf.ptr + _WORD * offset,
+      dtype=dtype,
+      shape=shape[:ndim],
+      device=buf.device,
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Layout:
+  """The static layout of the backward's packed residual.
+
+  Attributes:
+    arrays: the word offset and shape of each packed array
+    refs: for each Data parameter of the step shim, its input and output
+      values, each ('a', index into arrays) or ('s', a static int)
+  """
+
+  arrays: tuple[tuple[int, tuple[int, ...]], ...]
+  refs: tuple[tuple[tuple[str, int], tuple[str, int]], ...]
+
+
+jax.tree_util.register_static(_Layout)
+
+_Fields = tuple[tuple[str, int, tuple[int, ...]], ...]
+
+
 def _backward_callable(
     key: int,
     nworld: int,
     sizes: tuple[tuple[str, int], ...],
     graph_mode: Any,
-    out_fields: tuple[str, ...],
-    in_fields: tuple[str, ...],
+    layout: _Layout,
+    bar_fields: _Fields,
+    adj_fields: _Fields,
 ):
-  """Returns the FFI callable of the step backward for a model and sizes."""
-  cache_key = (key, nworld, sizes, graph_mode, out_fields, in_fields)
+  """Returns the FFI callable of the step backward for a model and layout.
+
+  Its arguments are the step shim's Model parameters and the packed residual,
+  output cotangents (bar_fields: name, word offset, shape) and input cotangents
+  (adj_fields), which it writes.
+  """
+  cache_key = (key, nworld, sizes, graph_mode, layout, bar_fields, adj_fields)
   with _LOCK:
     fn = _CALLABLES.get(cache_key)
   if fn is not None:
     return fn
   mw, dw, bc = _context(key, nworld, sizes)
   params = _step_params()
+  model = [p for p in params if p.target == 'm']
   data = [p for p in params if p.target == 'd']
   by_field = {p.path[0]: p for p in data if len(p.path) == 1}
   kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
-  sig = [inspect.Parameter(p.name, kind, annotation=p.annotation) for p in params]
-  sig += [
-      inspect.Parameter('out__' + p.name, kind, annotation=p.annotation)
-      for p in data
-  ]
-  sig += [
-      inspect.Parameter('bar__' + f, kind, annotation=by_field[f].annotation)
-      for f in out_fields
-  ]
-  sig += [
-      inspect.Parameter('adj__' + f, kind, annotation=by_field[f].annotation)
-      for f in in_fields
-  ]
+  sig = [inspect.Parameter(p.name, kind, annotation=p.annotation) for p in model]
+  words = wp.array(dtype=wp.uint32)
+  sig += [inspect.Parameter(n, kind, annotation=words) for n in ('res', 'bar', 'adj')]
   names = [s.name for s in sig]
 
   def backward(*args):
@@ -284,6 +355,8 @@ def _backward_callable(
     # shim does not pass: those come from the registered model.
     m = copy.copy(mw)
     m.opt = copy.copy(mw.opt)
+    for p in model:
+      _assign(m, p.path, values[p.name])
     # The step shim passes the Data fields the in-place step reads or writes.
     # Others, such as userdata, which out-of-place steps of the RK4 reverse
     # copy, come from the context's Data.
@@ -291,29 +364,40 @@ def _backward_callable(
     for obj in (d, d_out):
       obj.contact = copy.copy(dw.contact)
       obj.efc = copy.copy(dw.efc)
-    for p in params:
-      if p.target == 'm':
-        _assign(m, p.path, values[p.name])
-      else:
-        _assign(d, p.path, values[p.name])
-        _assign(d_out, p.path, values['out__' + p.name])
-    for f in out_fields:
-      getattr(d_out, f).grad = values['bar__' + f]
-    for f in in_fields:
-      grad = values['adj__' + f]
-      grad.zero_()
-      getattr(d, f).grad = grad
+    views = {}
+
+    def value(ref, p):
+      kind, v = ref
+      if kind == 's':
+        return v
+      if v not in views:
+        offset, shape = layout.arrays[v]
+        views[v] = _view(values['res'], offset, shape, p.annotation)
+      return views[v]
+
+    for p, (ref_in, ref_out) in zip(data, layout.refs):
+      _assign(d, p.path, value(ref_in, p))
+      _assign(d_out, p.path, value(ref_out, p))
+    for f, offset, shape in bar_fields:
+      getattr(d_out, f).grad = _view(
+          values['bar'], offset, shape, by_field[f].annotation
+      )
+    values['adj'].zero_()
+    for f, offset, shape in adj_fields:
+      getattr(d, f).grad = _view(
+          values['adj'], offset, shape, by_field[f].annotation
+      )
     mjwarp_adjoint._step_backward(m, d, d_out, bc)  # pylint: disable=protected-access
 
   backward.__signature__ = inspect.Signature(sig)
   backward.__annotations__ = {s.name: s.annotation for s in sig}
-  # The backward consumes (zeroes) its output cotangents: in-out arguments give
-  # it buffers of its own rather than XLA's inputs, which may be shared.
+  # The backward consumes (zeroes) its output cotangents: an in-out argument
+  # gives it a buffer of its own rather than XLA's input, which may be shared.
   fn = ffi.jax_callable_variadic_tuple(
       ffi.format_args_for_warp(backward),
-      num_outputs=len(out_fields) + len(in_fields),
+      num_outputs=2,
       graph_mode=graph_mode,
-      in_out_argnames=['bar__' + f for f in out_fields],
+      in_out_argnames=['bar'],
   )
   with _LOCK:
     _CALLABLES[cache_key] = fn
@@ -321,38 +405,6 @@ def _backward_callable(
 
 
 _SIZES = ('naconmax', 'naccdmax', 'njmax', 'nvmax')
-
-
-def _backward_impl(
-    m: types.Model,
-    d: types.Data,
-    d_out: types.Data,
-    bars: dict[str, jax.Array],
-) -> dict[str, jax.Array]:
-  """Runs the backward FFI on Data with a leading world dimension."""
-  paths = _field_paths()
-  out_fields = tuple(f for f in _OUT_FIELDS if f in bars)
-  in_fields = tuple(f for f in _IN_FIELDS if _attr(d, paths[f]).size)
-  nworld = d.qpos.shape[0]
-  sizes = tuple((s, int(getattr(d._impl, s))) for s in _SIZES)  # pylint: disable=protected-access
-  fn = _backward_callable(
-      m.opt._impl.adjoint_key,  # pylint: disable=protected-access
-      nworld,
-      sizes,
-      m.opt._impl.graph_mode,  # pylint: disable=protected-access
-      out_fields,
-      in_fields,
-  )
-  params = _step_params()
-  data = [p for p in params if p.target == 'd']
-  args = [_value(p, m, d) for p in params]
-  args += [_value(p, m, d_out) for p in data]
-  args += [bars[f] for f in out_fields]
-  output_dims = {
-      'adj__' + f: _attr(d, paths[f]).shape for f in in_fields
-  }
-  out = fn(*args, output_dims=output_dims)
-  return dict(zip(in_fields, out[len(out_fields) :]))
 
 
 def _zero_cotangent(x: Any) -> Any:
@@ -371,8 +423,26 @@ def _world_step_fwd(m, d):
   d_out = mjxw_forward._step_jax_impl(m, d)  # pylint: disable=protected-access
   # The step reads only these input fields; the backward reads the rest of the
   # input Data from the output, which saves a copy of the whole input Data.
-  inputs = {path: _attr(d, path) for path in _input_paths(m, d)}
-  return d_out, (m, inputs, d_out)
+  d_in = d_out.tree_replace({p: _attr(d, p) for p in _input_paths(m, d)})
+  arrays, index, refs = [], {}, []
+
+  def ref(x):
+    if isinstance(x, int):
+      return ('s', x)
+    # Fields the step does not change are the same arrays in d_in and d_out.
+    if id(x) not in index:
+      index[id(x)] = len(arrays)
+      arrays.append(x)
+    return ('a', index[id(x)])
+
+  for p in _step_params():
+    if p.target == 'd':
+      refs.append((ref(_value(p, m, d_in)), ref(_value(p, m, d_out))))
+  offsets = _offsets(arrays)
+  layout = _Layout(
+      tuple((o, x.shape) for o, x in zip(offsets, arrays)), tuple(refs)
+  )
+  return d_out, (m, _pack(arrays), layout)
 
 
 @functools.cache
@@ -398,20 +468,37 @@ def _dropped(ct: types.Data) -> jax.Array | None:
 
 
 def _world_step_bwd(res, ct):
-  m, inputs, d_out = res
-  d = d_out.tree_replace(inputs)
+  m, packed, layout = res
   paths = _field_paths()
-  bars = {}
-  for f in _OUT_FIELDS:
-    bar = _attr(ct, paths[f])
-    if bar.size:
-      bars[f] = bar
-  grads = _backward_impl(m, d, d_out, bars)
+  bars = [(f, _attr(ct, paths[f])) for f in _OUT_FIELDS]
+  bars = [(f, x) for f, x in bars if x.size]
+  adjs = [(f, _attr(ct, paths[f])) for f in _IN_FIELDS]
+  adjs = [(f, x) for f, x in adjs if x.size]
+  bar_offsets = _offsets([x for _, x in bars])
+  adj_offsets = _offsets([x for _, x in adjs])
+  fn = _backward_callable(
+      m.opt._impl.adjoint_key,  # pylint: disable=protected-access
+      ct.qpos.shape[0],
+      tuple((s, int(getattr(ct._impl, s))) for s in _SIZES),  # pylint: disable=protected-access
+      m.opt._impl.graph_mode,  # pylint: disable=protected-access
+      layout,
+      tuple((f, o, x.shape) for (f, x), o in zip(bars, bar_offsets)),
+      tuple((f, o, x.shape) for (f, x), o in zip(adjs, adj_offsets)),
+  )
+  args = [_value(p, m, ct) for p in _step_params() if p.target == 'm']
+  args += [packed, _pack([x for _, x in bars])]
+  _, adj = fn(*args, output_dims={'adj': (adj_offsets[-1],)})
+  grads = {
+      f: jax.lax.bitcast_convert_type(
+          adj[o : o + x.size], x.dtype
+      ).reshape(x.shape)
+      for (f, x), o in zip(adjs, adj_offsets)
+  }
   dropped = _dropped(ct)
   if dropped is not None:
     nan = jp.where(dropped, jp.nan, 0.0)
     grads = {f: g + nan.astype(g.dtype) for f, g in grads.items()}
-  ct_d = jax.tree.map(_zero_cotangent, d)
+  ct_d = jax.tree.map(_zero_cotangent, ct)
   ct_d = ct_d.tree_replace({paths[f]: g for f, g in grads.items()})
   return jax.tree.map(_zero_cotangent, m), ct_d
 
