@@ -34,10 +34,12 @@ through them earlier steps. Differentiated outputs are the state, qacc,
 act_dot, the user input copies, sensordata, actuator_force and the kinematic
 outputs xpos, xquat, site_xpos, site_xquat (and through sync_warp_xmat xmat and
 site_xmat), ten_length, ten_J, flexvert_xpos and flexnode_xpos. A nonzero
-cotangent on any other floating-point output but time, such as geom_xpos,
-subtree_com or contact.dist, would be dropped: it makes the cotangents of all
-the step's inputs NaN instead, so such a loss must stop its gradient. Model
-parameters receive no cotangents.
+cotangent on another floating-point output a loss reads through MJX (a public
+Data field but time, such as geom_xpos, geom_xmat or subtree_com, or a contact
+field) would be dropped: it makes the cotangents of all the step's inputs NaN
+instead, so such a loss must stop its gradient. Cotangents on Warp's solver
+internals in Data._impl (constraint Jacobians, factorizations) are not checked.
+Model parameters receive no cotangents.
 
 The step differentiates under one vmap over worlds, as MJX environments batch
 it, or unbatched; nested vmaps of a differentiated step are not supported.
@@ -445,23 +447,42 @@ def _world_step_fwd(m, d):
   return d_out, (m, _pack(arrays), layout)
 
 
+# The rotation matrices sync_warp_xmat recomputes from quaternions after the
+# step: the step's own outputs of them carry no cotangent, and the quaternions
+# carry theirs.
+_SYNCED_MATRICES = frozenset(('xmat', 'ximat', 'geom_xmat', 'site_xmat'))
+_SYNCED_QUATERNIONS = frozenset(('_impl.xiquat', '_impl.geom_xquat'))
+
+
 @functools.cache
-def _differentiated_paths() -> frozenset[str]:
-  """Returns the MJX paths of the outputs whose cotangents the backward maps."""
-  paths = _field_paths()
+def _checked_paths(paths: tuple[str, ...]) -> tuple[bool, ...]:
+  """Returns which Data paths hold outputs whose dropped cotangents are checked.
+
+  These are the outputs a loss reads through MJX, the public fields and the
+  contacts, that the backward does not differentiate.
+  """
+  fields = _field_paths()
   # time depends on no differentiable input.
-  return frozenset([paths[f] for f in _OUT_FIELDS] + ['time'])
+  differentiated = {fields[f] for f in _OUT_FIELDS} | {'time'}
+
+  def checked(path):
+    if path in differentiated or path in _SYNCED_MATRICES:
+      return False
+    if path.startswith('_impl.'):
+      return path.startswith('_impl.contact__') or path in _SYNCED_QUATERNIONS
+    return True
+
+  return tuple(checked(p) for p in paths)
 
 
 def _dropped(ct: types.Data) -> jax.Array | None:
   """Returns whether a cotangent the backward ignores is nonzero, or None."""
-  differentiated = _differentiated_paths()
+  leaves = jax.tree_util.tree_flatten_with_path(ct)[0]
+  paths = tuple('.'.join(k.name for k in p) for p, _ in leaves)
   dropped = [
       x.ravel()
-      for p, x in jax.tree_util.tree_flatten_with_path(ct)[0]
-      if x.size
-      and jp.issubdtype(x.dtype, jp.inexact)
-      and '.'.join(k.name for k in p) not in differentiated
+      for (_, x), checked in zip(leaves, _checked_paths(paths))
+      if checked and x.size and jp.issubdtype(x.dtype, jp.inexact)
   ]
   # One reduction of the concatenation costs far less than one per field.
   return jp.any(jp.concatenate(dropped) != 0) if dropped else None

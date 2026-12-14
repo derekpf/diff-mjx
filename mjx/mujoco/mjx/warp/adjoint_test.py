@@ -15,6 +15,7 @@
 """Tests for the reverse mode of the Warp step."""
 
 import copy
+import functools
 import os
 
 from absl.testing import absltest
@@ -192,7 +193,9 @@ class AdjointTest(parameterized.TestCase):
     np.testing.assert_allclose(g_qvel, want_qvel[0], atol=1e-5)
     np.testing.assert_allclose(g_ctrl, want_ctrl[0, 0], atol=1e-5)
 
-  @parameterized.parameters('geom_xpos', 'geom_xmat', 'subtree_com')
+  @parameterized.parameters(
+      'geom_xpos', 'geom_xmat', 'subtree_com', '_impl.contact__dist'
+  )
   def test_dropped_cotangent_is_nan(self, field):
     """A loss on an output the backward ignores makes the gradients NaN."""
     self._skip()
@@ -214,13 +217,31 @@ class AdjointTest(parameterized.TestCase):
       # differentiated.
       value = jp.sum(d.qpos) + jp.sum(d.time) + jp.sum(d.xmat)
       value += jp.sum(d.site_xmat)
-      return value + scale * jp.sum(getattr(d, field))
+      return value + scale * jp.sum(functools.reduce(getattr, field.split('.'), d))
 
     grad = jax.jit(jax.grad(loss, argnums=(0, 1)))
     for g in grad(qvel, ctrls, 0.0):
       self.assertTrue(np.all(np.isfinite(g)))
     for g in grad(qvel, ctrls, 1.0):
       self.assertTrue(np.all(np.isnan(g)))
+
+  def test_synced_matrices(self):
+    """The matrices the guard skips are those sync_warp_xmat recomputes."""
+    self._skip()
+    from mujoco.mjx._src import support  # pylint: disable=g-import-not-at-top
+    from mujoco.mjx.warp import adjoint  # pylint: disable=g-import-not-at-top
+
+    mjm, mjd, _, _, _ = self._setup('Euler', 1, 1)
+    d = mjx.put_data(mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX)
+    synced = support.sync_warp_xmat(d)
+    changed = {
+        '.'.join(k.name for k in p)
+        for (p, x), y in zip(
+            jax.tree_util.tree_flatten_with_path(d)[0], jax.tree.leaves(synced)
+        )
+        if x is not y
+    }
+    self.assertEqual(changed, adjoint._SYNCED_MATRICES)  # pylint: disable=protected-access
 
   def test_primal_matches_forward_step(self):
     """The differentiable step computes what the Warp step does under vmap."""
