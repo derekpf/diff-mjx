@@ -423,6 +423,11 @@ def _world_step(m: types.Model, d: types.Data) -> types.Data:
 
 def _world_step_fwd(m, d):
   d_out = mjxw_forward._step_jax_impl(m, d)  # pylint: disable=protected-access
+  return d_out, _residual(m, d, d_out)
+
+
+def _residual(m: types.Model, d: types.Data, d_out: types.Data):
+  """Returns the backward's residual: the step's input and output Data in one buffer."""
   # The step reads only these input fields; the backward reads the rest of the
   # input Data from the output, which saves a copy of the whole input Data.
   d_in = d_out.tree_replace({p: _attr(d, p) for p in _input_paths(m, d)})
@@ -444,7 +449,7 @@ def _world_step_fwd(m, d):
   layout = _Layout(
       tuple((o, x.shape) for o, x in zip(offsets, arrays)), tuple(refs)
   )
-  return d_out, (m, _pack(arrays), layout)
+  return m, _pack(arrays), layout
 
 
 # The rotation matrices sync_warp_xmat recomputes from quaternions after the
@@ -489,7 +494,23 @@ def _dropped(ct: types.Data) -> jax.Array | None:
 
 
 def _world_step_bwd(res, ct):
-  m, packed, layout = res
+  return _cotangents(res[0], _grads(*res, ct), ct)
+
+
+def _cotangents(m: types.Model, grads: dict[str, jax.Array], ct: types.Data):
+  """Returns the step's input cotangents from the backward's grads, NaN if ct is dropped."""
+  dropped = _dropped(ct)
+  if dropped is not None:
+    nan = jp.where(dropped, jp.nan, 0.0)
+    grads = {f: g + nan.astype(g.dtype) for f, g in grads.items()}
+  paths = _field_paths()
+  ct_d = jax.tree.map(_zero_cotangent, ct)
+  ct_d = ct_d.tree_replace({paths[f]: g for f, g in grads.items()})
+  return jax.tree.map(_zero_cotangent, m), ct_d
+
+
+def _grads(m, packed, layout, ct) -> dict[str, jax.Array]:
+  """Runs the backward: the cotangents of the step's inputs from those of its outputs."""
   paths = _field_paths()
   bars = [(f, _attr(ct, paths[f])) for f in _OUT_FIELDS]
   bars = [(f, x) for f, x in bars if x.size]
@@ -509,19 +530,12 @@ def _world_step_bwd(res, ct):
   args = [_value(p, m, ct) for p in _step_params() if p.target == 'm']
   args += [packed, _pack([x for _, x in bars])]
   _, adj = fn(*args, output_dims={'adj': (adj_offsets[-1],)})
-  grads = {
+  return {
       f: jax.lax.bitcast_convert_type(
           adj[o : o + x.size], x.dtype
       ).reshape(x.shape)
       for (f, x), o in zip(adjs, adj_offsets)
   }
-  dropped = _dropped(ct)
-  if dropped is not None:
-    nan = jp.where(dropped, jp.nan, 0.0)
-    grads = {f: g + nan.astype(g.dtype) for f, g in grads.items()}
-  ct_d = jax.tree.map(_zero_cotangent, ct)
-  ct_d = ct_d.tree_replace({paths[f]: g for f, g in grads.items()})
-  return jax.tree.map(_zero_cotangent, m), ct_d
 
 
 _world_step.defvjp(_world_step_fwd, _world_step_bwd)
@@ -533,7 +547,8 @@ _world_step.defvjp(_world_step_fwd, _world_step_bwd)
 # tracers. The vmap rule calls the custom VJP itself, not _vmapped_step again:
 # differentiating a nested custom vmap would close over this rule's tangents.
 # So a nested vmap is unsupported, and the unbatched body, whose derivative JAX
-# takes through its jaxpr, cannot be differentiated: step() vmaps it instead.
+# takes through its jaxpr, cannot be differentiated: _unbatched_step wraps it
+# in a custom VJP instead.
 @jax.custom_batching.custom_vmap
 @ffi.marshal_jax_warp_callable
 def _vmapped_step(m: types.Model, d: types.Data) -> types.Data:
@@ -554,27 +569,81 @@ def _batched(tree: Any) -> bool:
   )
 
 
+def _worlds(tree: Any, cls: str) -> Any:
+  """Expands the fields of an unbatched Model or Data to one world."""
+  ndim = mjxw_types._NDIM[cls]  # pylint: disable=protected-access
+  return jax.tree.map_with_path(
+      lambda p, x: ffi._expand_dim_from_path(p, x, ndim), tree  # pylint: disable=protected-access
+  )
+
+
+def _world_grads(m, d, d_out, ct) -> types.Data:
+  """Returns d with the cotangents of the step's inputs, for Data with world dims."""
+  grads = _grads(*_residual(m, d, d_out), ct)
+  return d.tree_replace({_field_paths()[f]: g for f, g in grads.items()})
+
+
+@jax.custom_batching.custom_vmap
+def _vmapped_grads(m, d, d_out, ct):
+  out = _world_grads(_worlds(m, 'Model'), *(_worlds(x, 'Data') for x in (d, d_out, ct)))
+  return jax.tree.map(ffi._squeeze_dim, out, d)  # pylint: disable=protected-access
+
+
+@_vmapped_grads.def_vmap
+def _vmapped_grads_rule(axis_size, is_batched, m, d, d_out, ct):
+  def broadcast(x, batched):
+    x = jax.tree.map_with_path(
+        lambda p, x, b: ffi._maybe_broadcast_to(p, x, b, axis_size, 'Data'),  # pylint: disable=protected-access
+        x,
+        batched,
+    )
+    return _worlds(x, 'Data')
+
+  d, d_out, ct = map(broadcast, (d, d_out, ct), is_batched[1:])
+  out = _world_grads(_worlds(m, 'Model'), d, d_out, ct)
+  batch_dim = mjxw_types._BATCH_DIM['Data']  # pylint: disable=protected-access
+  out_batched = jax.tree.map_with_path(
+      lambda p, b: bool(ffi._get_mapping_from_tree_path(p, batch_dim)) or b,  # pylint: disable=protected-access
+      is_batched[1],
+  )
+  return out, out_batched
+
+
+# step() takes this when it cannot tell that d will be batched: inside a scan
+# that is vmapped later, the scan body is traced before the vmap batches it.
+# The custom VJP is outside the forward's and backward's custom vmaps, so the
+# later vmap reaches their rules and differentiation reaches the custom VJP.
+# Its residual is the input and output Data, not one buffer: under a vmap the
+# packed buffer would have no batch dimension.
+@jax.custom_vjp
+def _unbatched_step(m: types.Model, d: types.Data) -> types.Data:
+  return _vmapped_step(m, d)
+
+
+def _unbatched_step_fwd(m, d):
+  d_out = _vmapped_step(m, d)
+  return d_out, (m, d, d_out)
+
+
+def _unbatched_step_bwd(res, ct):
+  m, d, d_out = res
+  paths = _field_paths()
+  # The backward reads only these cotangents; the others may be float0.
+  bars = d_out.tree_replace({paths[f]: _attr(ct, paths[f]) for f in _OUT_FIELDS})
+  out = _vmapped_grads(m, d, d_out, bars)
+  grads = {f: _attr(out, paths[f]) for f in _IN_FIELDS if _attr(ct, paths[f]).size}
+  return _cotangents(m, grads, ct)
+
+
+_unbatched_step.defvjp(_unbatched_step_fwd, _unbatched_step_bwd)
+
+
 def step(m: types.Model, d: types.Data) -> types.Data:
   """Advances the simulation with the Warp step, differentiable in reverse mode.
 
-  Differentiable under one vmap over worlds, or unbatched; not under nested vmaps.
+  Differentiable unbatched and under one vmap over worlds, including a vmap of a
+  scan of steps; not under nested vmaps.
   """
   if _batched(d) or _batched(m):
     return _vmapped_step(m, d)
-  # Contacts are shared by the worlds of a batch: they take no batch axis.
-  flat, tree = jax.tree_util.tree_flatten_with_path(d)
-  paths, leaves = [p for p, _ in flat], [x for _, x in flat]
-  batch_dim = mjxw_types._BATCH_DIM['Data']  # pylint: disable=protected-access
-  axes = [
-      0 if batch_dim.get(types.tree_path_to_attr_str(p), True) else None
-      for p in paths
-  ]
-
-  def flat_step(*leaves):
-    out = _vmapped_step(m, jax.tree.unflatten(tree, leaves))
-    return tuple(jax.tree.leaves(out))
-
-  leaves = [x if a is None else x[None] for x, a in zip(leaves, axes)]
-  out = jax.vmap(flat_step, in_axes=axes, out_axes=tuple(axes))(*leaves)
-  out = [x if a is None else x[0] for x, a in zip(out, axes)]
-  return jax.tree.unflatten(tree, out)
+  return _unbatched_step(m, d)

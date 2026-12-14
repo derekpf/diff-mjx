@@ -193,6 +193,46 @@ class AdjointTest(parameterized.TestCase):
     np.testing.assert_allclose(g_qvel, want_qvel[0], atol=1e-5)
     np.testing.assert_allclose(g_ctrl, want_ctrl[0, 0], atol=1e-5)
 
+  @parameterized.parameters(False, True)
+  def test_vmap_of_scanned_steps(self, vmap_of_grad):
+    """A vmap of a scan of unbatched steps runs and differentiates.
+
+    The scan body is traced before the vmap batches it, so the steps in it see
+    unbatched Data.
+
+    Args:
+      vmap_of_grad: whether to vmap the gradient instead of differentiating the
+        vmap.
+    """
+    self._skip()
+    nworld, horizon = 2, 2
+    mjm, mjd, qvel, ctrls, weights = self._setup('Euler', nworld, horizon)
+    m = mjx.put_model(mjm, impl='warp')
+    dx = mjx.put_data(
+        mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
+    )
+
+    def world_loss(qvel, ctrls, weights):
+      def body(d, c):
+        return mjx.step(m, d.replace(ctrl=c)), None
+
+      d, _ = jax.lax.scan(body, dx.replace(qvel=qvel), ctrls)
+      return sum(jp.sum(w * getattr(d, k)) for k, w in weights.items())
+
+    ctrls_w = ctrls.swapaxes(0, 1)
+    if vmap_of_grad:
+      grad = jax.vmap(jax.grad(world_loss, argnums=(0, 1)))
+    else:
+      grad = jax.grad(
+          lambda *a: jp.sum(jax.vmap(world_loss)(*a)), argnums=(0, 1)
+      )
+    g_qvel, g_ctrl = jax.jit(grad)(qvel, ctrls_w, weights)
+    _, want_qvel, want_ctrl = self._tape_gradients(
+        mjm, mjd, qvel, ctrls, weights
+    )
+    np.testing.assert_allclose(g_qvel, want_qvel, atol=1e-5)
+    np.testing.assert_allclose(g_ctrl.swapaxes(0, 1), want_ctrl, atol=1e-5)
+
   @parameterized.parameters(
       'geom_xpos', 'geom_xmat', 'subtree_com', '_impl.contact__dist'
   )
