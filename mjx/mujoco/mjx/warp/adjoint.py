@@ -33,8 +33,11 @@ user inputs (ctrl, qfrc_applied, xfrc_applied, mocap_pos, mocap_quat), and
 through them earlier steps. Differentiated outputs are the state, qacc,
 act_dot, the user input copies, sensordata, actuator_force and the kinematic
 outputs xpos, xquat, site_xpos, site_xquat (and through sync_warp_xmat xmat and
-site_xmat), ten_length, ten_J, flexvert_xpos and flexnode_xpos. Cotangents on
-other outputs are ignored. Model parameters receive no cotangents.
+site_xmat), ten_length, ten_J, flexvert_xpos and flexnode_xpos. A nonzero
+cotangent on any other floating-point output but time, such as geom_xpos,
+subtree_com or contact.dist, would be dropped: it makes the cotangents of all
+the step's inputs NaN instead, so such a loss must stop its gradient. Model
+parameters receive no cotangents.
 
 The step differentiates under one vmap over worlds, as MJX environments batch
 it, or unbatched; nested vmaps of a differentiated step are not supported.
@@ -372,6 +375,28 @@ def _world_step_fwd(m, d):
   return d_out, (m, inputs, d_out)
 
 
+@functools.cache
+def _differentiated_paths() -> frozenset[str]:
+  """Returns the MJX paths of the outputs whose cotangents the backward maps."""
+  paths = _field_paths()
+  # time depends on no differentiable input.
+  return frozenset([paths[f] for f in _OUT_FIELDS] + ['time'])
+
+
+def _dropped(ct: types.Data) -> jax.Array | None:
+  """Returns whether a cotangent the backward ignores is nonzero, or None."""
+  differentiated = _differentiated_paths()
+  dropped = [
+      x.ravel()
+      for p, x in jax.tree_util.tree_flatten_with_path(ct)[0]
+      if x.size
+      and jp.issubdtype(x.dtype, jp.inexact)
+      and '.'.join(k.name for k in p) not in differentiated
+  ]
+  # One reduction of the concatenation costs far less than one per field.
+  return jp.any(jp.concatenate(dropped) != 0) if dropped else None
+
+
 def _world_step_bwd(res, ct):
   m, inputs, d_out = res
   d = d_out.tree_replace(inputs)
@@ -382,6 +407,10 @@ def _world_step_bwd(res, ct):
     if bar.size:
       bars[f] = bar
   grads = _backward_impl(m, d, d_out, bars)
+  dropped = _dropped(ct)
+  if dropped is not None:
+    nan = jp.where(dropped, jp.nan, 0.0)
+    grads = {f: g + nan.astype(g.dtype) for f, g in grads.items()}
   ct_d = jax.tree.map(_zero_cotangent, d)
   ct_d = ct_d.tree_replace({paths[f]: g for f, g in grads.items()})
   return jax.tree.map(_zero_cotangent, m), ct_d

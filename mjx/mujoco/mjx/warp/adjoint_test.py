@@ -192,6 +192,36 @@ class AdjointTest(parameterized.TestCase):
     np.testing.assert_allclose(g_qvel, want_qvel[0], atol=1e-5)
     np.testing.assert_allclose(g_ctrl, want_ctrl[0, 0], atol=1e-5)
 
+  @parameterized.parameters('geom_xpos', 'geom_xmat', 'subtree_com')
+  def test_dropped_cotangent_is_nan(self, field):
+    """A loss on an output the backward ignores makes the gradients NaN."""
+    self._skip()
+    mjm, mjd, qvel, ctrls, _ = self._setup('Euler', 2, 2)
+    m = mjx.put_model(mjm, impl='warp')
+    dx = mjx.put_data(
+        mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
+    )
+
+    def loss(qvel, ctrls, scale):
+      d = jax.vmap(lambda v: dx.replace(qvel=v))(qvel)
+
+      def body(d, c):
+        d = jax.vmap(mjx.step, in_axes=(None, 0))(m, d.replace(ctrl=c))
+        return d, None
+
+      d, _ = jax.lax.scan(body, d, ctrls)
+      # time, xmat (through xquat) and site_xmat (through site_xquat) are
+      # differentiated.
+      value = jp.sum(d.qpos) + jp.sum(d.time) + jp.sum(d.xmat)
+      value += jp.sum(d.site_xmat)
+      return value + scale * jp.sum(getattr(d, field))
+
+    grad = jax.jit(jax.grad(loss, argnums=(0, 1)))
+    for g in grad(qvel, ctrls, 0.0):
+      self.assertTrue(np.all(np.isfinite(g)))
+    for g in grad(qvel, ctrls, 1.0):
+      self.assertTrue(np.all(np.isnan(g)))
+
   def test_primal_matches_forward_step(self):
     """The differentiable step computes what the Warp step does under vmap."""
     self._skip()
