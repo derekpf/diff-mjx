@@ -63,7 +63,18 @@ _XML = """
 """
 _NACONMAX, _NJMAX = 64, 64
 # Outputs whose cotangents the losses below seed.
-_OUTPUTS = ('qpos', 'qvel', 'sensordata', 'actuator_force', 'xpos')
+_OUTPUTS = (
+    'qpos',
+    'qvel',
+    'sensordata',
+    'actuator_force',
+    'qfrc_actuator',
+    'xpos',
+    'xipos',
+    'geom_xpos',
+    'xanchor',
+    'subtree_com',
+)
 
 
 class AdjointTest(parameterized.TestCase):
@@ -89,7 +100,12 @@ class AdjointTest(parameterized.TestCase):
         'qvel': (nworld, mjm.nv),
         'sensordata': (nworld, mjm.nsensordata),
         'actuator_force': (nworld, mjm.nu),
+        'qfrc_actuator': (nworld, mjm.nv),
         'xpos': (nworld, mjm.nbody, 3),
+        'xipos': (nworld, mjm.nbody, 3),
+        'geom_xpos': (nworld, mjm.ngeom, 3),
+        'xanchor': (nworld, mjm.njnt, 3),
+        'subtree_com': (nworld, mjm.nbody, 3),
     }
     weights = {k: rng.uniform(-1.0, 1.0, s) for k, s in weights.items()}
     f32 = lambda x: np.asarray(x, np.float32)
@@ -234,7 +250,7 @@ class AdjointTest(parameterized.TestCase):
     np.testing.assert_allclose(g_ctrl.swapaxes(0, 1), want_ctrl, atol=1e-5)
 
   @parameterized.parameters(
-      'geom_xpos', 'geom_xmat', 'subtree_com', '_impl.contact__dist'
+      'cvel', 'qfrc_bias', 'qfrc_passive', '_impl.contact__dist'
   )
   def test_dropped_cotangent_is_nan(self, field):
     """A loss on an output the backward ignores makes the gradients NaN."""
@@ -253,10 +269,10 @@ class AdjointTest(parameterized.TestCase):
         return d, None
 
       d, _ = jax.lax.scan(body, d, ctrls)
-      # time, xmat (through xquat) and site_xmat (through site_xquat) are
-      # differentiated.
+      # time and the matrices sync_warp_xmat recomputes from differentiated
+      # quaternions are differentiated.
       value = jp.sum(d.qpos) + jp.sum(d.time) + jp.sum(d.xmat)
-      value += jp.sum(d.site_xmat)
+      value += jp.sum(d.site_xmat) + jp.sum(d.geom_xmat) + jp.sum(d.ximat)
       return value + scale * jp.sum(functools.reduce(getattr, field.split('.'), d))
 
     grad = jax.jit(jax.grad(loss, argnums=(0, 1)))

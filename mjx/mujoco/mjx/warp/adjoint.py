@@ -31,15 +31,16 @@ similar terms on or off.
 Cotangents reach the step's state (qpos, qvel, act, history, plastic), its
 user inputs (ctrl, qfrc_applied, xfrc_applied, mocap_pos, mocap_quat), and
 through them earlier steps. Differentiated outputs are the state, qacc,
-act_dot, the user input copies, sensordata, actuator_force and the kinematic
-outputs xpos, xquat, site_xpos, site_xquat (and through sync_warp_xmat xmat and
-site_xmat), ten_length, ten_J, flexvert_xpos and flexnode_xpos. A nonzero
-cotangent on another floating-point output a loss reads through MJX (a public
-Data field but time, such as geom_xpos, geom_xmat or subtree_com, or a contact
-field) would be dropped: it makes the cotangents of all the step's inputs NaN
-instead, so such a loss must stop its gradient. Cotangents on Warp's solver
-internals in Data._impl (constraint Jacobians, factorizations) are not checked.
-Model parameters receive no cotangents.
+act_dot, the user input copies, sensordata, actuator_force, qfrc_actuator and
+the kinematic outputs xpos, xquat, xipos, xiquat, geom_xpos, geom_xquat,
+site_xpos, site_xquat (and through sync_warp_xmat xmat, ximat, geom_xmat and
+site_xmat), xanchor, subtree_com, ten_length, ten_J, flexvert_xpos and
+flexnode_xpos. A nonzero cotangent on another floating-point output a loss
+reads through MJX (a public Data field but time, such as cvel or qfrc_bias, or
+a contact field) would be dropped: it makes the cotangents of all the step's
+inputs NaN instead, so such a loss must stop its gradient. Cotangents on Warp's
+solver internals in Data._impl (constraint Jacobians, factorizations) are not
+checked. Model parameters receive no cotangents.
 
 The step differentiates under one vmap over worlds, as MJX environments batch
 it, or unbatched; nested vmaps of a differentiated step are not supported.
@@ -456,7 +457,6 @@ def _residual(m: types.Model, d: types.Data, d_out: types.Data):
 # step: the step's own outputs of them carry no cotangent, and the quaternions
 # carry theirs.
 _SYNCED_MATRICES = frozenset(('xmat', 'ximat', 'geom_xmat', 'site_xmat'))
-_SYNCED_QUATERNIONS = frozenset(('_impl.xiquat', '_impl.geom_xquat'))
 
 
 @functools.cache
@@ -474,7 +474,7 @@ def _checked_paths(paths: tuple[str, ...]) -> tuple[bool, ...]:
     if path in differentiated or path in _SYNCED_MATRICES:
       return False
     if path.startswith('_impl.'):
-      return path.startswith('_impl.contact__') or path in _SYNCED_QUATERNIONS
+      return path.startswith('_impl.contact__')
     return True
 
   return tuple(checked(p) for p in paths)
