@@ -1,0 +1,762 @@
+# Copyright 2025 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""VJPs for time integration, smooth dynamics, and forward kinematics."""
+
+import dataclasses
+
+import warp as wp
+
+from mujoco.mjx.third_party.mujoco_warp._src import adhesion_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import adjoint_util
+from mujoco.mjx.third_party.mujoco_warp._src import fluid_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import forward
+from mujoco.mjx.third_party.mujoco_warp._src import math
+from mujoco.mjx.third_party.mujoco_warp._src import model_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import smooth
+from mujoco.mjx.third_party.mujoco_warp._src import smooth_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import smooth_flex_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import smooth_tendon_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import support
+from mujoco.mjx.third_party.mujoco_warp._src import tendon_armature_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import transmission_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import util_misc
+from mujoco.mjx.third_party.mujoco_warp._src.types import BackwardContext
+from mujoco.mjx.third_party.mujoco_warp._src.types import Data
+from mujoco.mjx.third_party.mujoco_warp._src.types import DisableBit
+from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType
+from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
+from mujoco.mjx.third_party.mujoco_warp._src.types import Model
+from mujoco.mjx.third_party.mujoco_warp._src.types import mat66
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec6
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec10
+from mujoco.mjx.third_party.mujoco_warp._src.warp_util import cache_kernel
+from mujoco.mjx.third_party.mujoco_warp._src.warp_util import event_scope
+
+# Adjoint reductions use unordered atomics; deterministic backward execution is deferred.
+wp.set_module_options({"enable_backward": True})
+
+
+@wp.func
+def _next_velocity3(
+  # Model:
+  opt_timestep: wp.array[float],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofadr: int,
+  # Data out:
+  qvel_out: wp.array2d[float],
+) -> wp.vec3:
+  """Writes and returns the next velocities of three consecutive dofs."""
+  vel = wp.vec3(
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr, 1.0),
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 1, 1.0),
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 2, 1.0),
+  )
+  qvel_out[worldid, dofadr] = vel[0]
+  qvel_out[worldid, dofadr + 1] = vel[1]
+  qvel_out[worldid, dofadr + 2] = vel[2]
+  return vel
+
+
+@wp.kernel
+def _advance_state(
+  # Model:
+  opt_timestep: wp.array[float],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  # Data out:
+  qpos_out: wp.array2d[float],
+  qvel_out: wp.array2d[float],
+):
+  """Replays forward state integration; launched with adjoint=True for its VJP."""
+  worldid, jntid = wp.tid()
+  dt = opt_timestep[worldid % opt_timestep.shape[0]]
+  jnttype = jnt_type[jntid]
+  qadr = jnt_qposadr[jntid]
+  dadr = jnt_dofadr[jntid]
+  qvel_lin = wp.vec3(0.0, 0.0, 0.0)
+  qvel_ang = wp.vec3(0.0, 0.0, 0.0)
+
+  if jnttype == JointType.FREE:
+    qvel_lin = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr, qvel_out)
+    qvel_ang = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr + 3, qvel_out)
+  elif jnttype == JointType.BALL:
+    qvel_ang = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr, qvel_out)
+  else:
+    v = forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dadr, 1.0)
+    qvel_out[worldid, dadr] = v
+    qvel_lin = wp.vec3(v, 0.0, 0.0)
+
+  forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)
+
+
+@wp.kernel(enable_backward=False)
+def _xfrc_applied_vjp(
+  # Model:
+  nv: int,
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  dof_bodyid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  lam: wp.array2d[float],
+  # Out:
+  adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
+):
+  worldid, bodyid = wp.tid()
+  force = wp.vec3(0.0)
+  torque = wp.vec3(0.0)
+  for dofid in range(nv):
+    jacp, jacr = support.jac_dof(
+      body_parentid,
+      body_rootid,
+      dof_bodyid,
+      body_isdofancestor,
+      subtree_com_in,
+      cdof_in,
+      xipos_in[worldid, bodyid],
+      bodyid,
+      dofid,
+      worldid,
+    )
+    force += lam[worldid, dofid] * jacp
+    torque += lam[worldid, dofid] * jacr
+  # xfrc_applied stores force followed by torque, unlike motion-space spatial vectors.
+  adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, torque)
+
+
+@wp.func
+def _damping_contract(velocity: float, damping: float, poly: wp.vec2, dt: float, acceleration: float, solve_bar: float):
+  """Contracts the velocity-dependent integration matrix with its solve cotangent."""
+  phi = dt * util_misc._poly_force_deriv(damping, poly, velocity, 1) * acceleration
+  return solve_bar * phi
+
+
+@wp.kernel(enable_backward=False)
+def _damping_vjp(
+  # Model:
+  opt_timestep: wp.array[float],
+  jnt_actuatorid: wp.array[int],
+  dof_jntid: wp.array[int],
+  dof_damping: wp.array2d[float],
+  dof_dampingpoly: wp.array2d[wp.vec2],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_damping: wp.array2d[float],
+  actuator_dampingpoly: wp.array2d[wp.vec2],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  # In:
+  y: wp.array2d[float],
+  # Out:
+  adj_qvel_out: wp.array2d[float],
+  dof_damping_grad_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  dt = opt_timestep[worldid % opt_timestep.shape[0]]
+  damping, poly = util_misc.dof_damping_total(
+    jnt_actuatorid,
+    dof_jntid,
+    dof_damping,
+    dof_dampingpoly,
+    actuator_trntype,
+    actuator_trnid,
+    actuator_damping,
+    actuator_dampingpoly,
+    actuator_gear,
+    worldid,
+    dofid,
+  )
+  derivatives = wp.grad(_damping_contract)(
+    qvel_in[worldid, dofid], damping, poly, dt, qacc_in[worldid, dofid], -y[worldid, dofid]
+  )
+  adj_qvel_out[worldid, dofid] += derivatives[0]
+  if dof_damping_grad_out:
+    # dof_damping_total adds the DOF coefficient to the actuator contribution.
+    wp.atomic_add(
+      dof_damping_grad_out, worldid % dof_damping.shape[0], dofid, derivatives[1]
+    )  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(enable_backward=False)
+def _implicit_free_body_backward(
+  # Model:
+  opt_timestep: wp.array[float],
+  body_dofadr: wp.array[int],
+  body_freeadr: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  xpos_in: wp.array2d[wp.vec3],
+  xquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  crb_in: wp.array2d[vec10],
+  # In:
+  free_block_full: wp.array2d[mat66],
+  qacc_advance: wp.array2d[float],
+  adj_qacc: wp.array2d[float],
+  # Out:
+  y_out: wp.array2d[float],
+  adj_qvel_out: wp.array2d[float],
+  adj_dof_out: wp.array2d[float],
+):
+  """Transposes the free-body solve and contracts its gyroscopic state derivatives."""
+  worldid, freeid = wp.tid()
+  bodyid = body_freeadr[freeid]
+  dofadr = body_dofadr[bodyid]
+  dt = opt_timestep[worldid % opt_timestep.shape[0]]
+  R = math.quat_to_mat(xquat_in[worldid, bodyid])
+  crb = crb_in[worldid, bodyid]
+  mass = crb[9]
+  Iw = wp.mat33(crb[0], crb[3], crb[4], crb[3], crb[1], crb[5], crb[4], crb[5], crb[2])
+  s = subtree_com_in[worldid, bodyid] - xpos_in[worldid, bodyid]
+  velocity = wp.vec3(qvel_in[worldid, dofadr + 3], qvel_in[worldid, dofadr + 4], qvel_in[worldid, dofadr + 5])
+  lin, rot = math.free_bias_vel_blocks(mass, R, Iw, s, velocity)
+
+  # forward._implicit_free_body's completed block: damping, gyroscopic and fluid derivatives.
+  # fluid_adjoint differentiates the fluid part. The replay sees every tree awake; sleeping trees'
+  # cotangents are masked before this reverse.
+  A = free_block_full[worldid, freeid]
+
+  factor, pivot, ok = math.lu_factor_6x6(wp.transpose(A))
+  if not ok:
+    return
+  qacc_bar = vec6(0.0)
+  for r in range(6):
+    qacc_bar[r] = adj_qacc[worldid, dofadr + r]
+  y = math.lu_solve_6x6(factor, pivot, qacc_bar)
+  for r in range(6):
+    y_out[worldid, dofadr + r] = y[r]
+
+  y_lin = wp.vec3(y[0], y[1], y[2])
+  y_rot = wp.vec3(y[3], y[4], y[5])
+  acceleration = wp.vec3(
+    qacc_advance[worldid, dofadr + 3], qacc_advance[worldid, dofadr + 4], qacc_advance[worldid, dofadr + 5]
+  )
+  # Bias is quadratic in velocity, so d(B(v)*a)/dv = B(a).
+  lin_acc, rot_acc = math.free_bias_vel_blocks(mass, R, Iw, s, acceleration)
+  velocity_bar = dt * (mass * (wp.transpose(lin_acc) @ y_lin) - wp.transpose(rot_acc) @ y_rot)
+  # R, Iw and s rotate together for a rigid subtree. Only the linear block changes
+  # in world coordinates; the angular block is invariant in the body's frame.
+  rotation_bar = wp.transpose(R) @ wp.cross(y_lin, -dt * mass * (lin @ acceleration))
+  for r in range(3):
+    adj_qvel_out[worldid, dofadr + 3 + r] += velocity_bar[r]
+    adj_dof_out[worldid, dofadr + 3 + r] += rotation_bar[r]
+
+
+@wp.func
+def _body_wrench(
+  # In:
+  rotation: wp.quat,
+  adj_xpos: wp.array2d[wp.vec3],
+  adj_xquat: wp.array2d[wp.quat],
+  worldid: int,
+  bodyid: int,
+) -> wp.spatial_vector:
+  """Converts Cartesian position/orientation cotangents to a wrench about the body origin."""
+  force, torque = wp.vec3(), wp.vec3()
+  if adj_xpos:
+    force = adj_xpos[worldid, bodyid]
+  if adj_xquat:
+    torque = adjoint_util._adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
+  return wp.spatial_vector(torque, force)
+
+
+@cache_kernel
+def _kinematics_vjp(nbody: int):
+  """Projects joint and mocap subtree wrenches in bounded body chunks."""
+  tile_size = adjoint_util._body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    njnt: int,
+    nsite: int,
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
+    site_pos: wp.array2d[wp.vec3],
+    site_quat: wp.array2d[wp.quat],
+    body_subtreenum: wp.array[int],
+    mocap_bodyid: wp.array[int],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    mocap_quat_in: wp.array2d[wp.quat],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
+    xanchor_in: wp.array2d[wp.vec3],
+    xaxis_in: wp.array2d[wp.vec3],
+    # In:
+    ninput: int,
+    adj_site_xpos: wp.array2d[wp.vec3],
+    adj_xpos: wp.array2d[wp.vec3],
+    adj_xquat: wp.array2d[wp.quat],
+    adj_site_xquat: wp.array2d[wp.quat],
+    # Out:
+    adj_qpos_out: wp.array2d[float],
+    adj_mocap_pos_out: wp.array2d[wp.vec3],
+    adj_mocap_quat_out: wp.array2d[wp.quat],
+  ):
+    worldid, lane = wp.tid()
+    site_worldid = worldid % site_pos.shape[0]
+    positions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
+    wrenches = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    for body_start in range(0, wp.static(nbody), wp.static(tile_size)):
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        body = body_start + start + lane
+        position, wrench = wp.vec3(), wp.spatial_vector()
+        if body < wp.static(nbody):
+          position = xpos_in[worldid, body]
+          rotation = xquat_in[worldid, body]
+          wrench = _body_wrench(rotation, adj_xpos, adj_xquat, worldid, body)
+          if adj_site_xpos or adj_site_xquat:
+            for siteid in range(nsite):
+              if site_bodyid[siteid] == body:
+                if adj_site_xpos:
+                  pos_bar = adj_site_xpos[worldid, siteid]
+                  offset = math.rot_vec_quat(site_pos[site_worldid, siteid], rotation)
+                  wrench += smooth.transform_force(pos_bar, wp.vec3(), -offset)
+                if adj_site_xquat:
+                  # A site turns with its body: site_xquat = xquat * site_quat.
+                  site_rotation = math.mul_quat(rotation, site_quat[worldid % site_quat.shape[0], siteid])
+                  torque = adjoint_util._adj_quat_rotation(site_rotation, adj_site_xquat[worldid, siteid])
+                  wrench += wp.spatial_vector(torque, wp.vec3())
+        wp.tile_assign(positions, wp.tile(position, preserve_type=True), offset=(start,))
+        wp.tile_assign(wrenches, wp.tile(wrench, preserve_type=True), offset=(start,))
+
+      for inputid in range(lane, ninput, wp.block_dim()):
+        if inputid < njnt:
+          bodyid = jnt_bodyid[inputid]
+          origin = xanchor_in[worldid, inputid]
+        else:
+          bodyid = mocap_bodyid[inputid - njnt]
+          origin = xpos_in[worldid, bodyid]
+        subtree_end = wp.min(bodyid + body_subtreenum[bodyid], body_start + wp.static(tile_size))
+        force, torque = wp.vec3(), wp.vec3()
+        for child in range(wp.max(bodyid, body_start), subtree_end):
+          position = positions[child - body_start]
+          wrench = wrenches[child - body_start]
+          child_force = wp.spatial_bottom(wrench)
+          force += child_force
+          shifted = smooth.transform_force(child_force, wp.spatial_top(wrench), origin - position)
+          torque += wp.spatial_top(shifted)
+        if inputid < njnt:
+          qposadr = jnt_qposadr[inputid]
+          jnttype = jnt_type[inputid]
+          if jnttype == JointType.FREE or jnttype == JointType.BALL:
+            if jnttype == JointType.FREE:
+              for i in range(3):
+                value = force[i]
+                if body_start > 0:
+                  value += adj_qpos_out[worldid, qposadr + i]
+                adj_qpos_out[worldid, qposadr + i] = value
+              qposadr += 3
+            torque_local = math.rot_vec_quat(torque, math.quat_inv(xquat_in[worldid, bodyid]))
+            qpos_quat = wp.quat(
+              qpos_in[worldid, qposadr],
+              qpos_in[worldid, qposadr + 1],
+              qpos_in[worldid, qposadr + 2],
+              qpos_in[worldid, qposadr + 3],
+            )
+            quat_grad = smooth_kinematics_adjoint._joint_quat_vjp(qpos_quat, torque_local)
+            for i in range(4):
+              value = quat_grad[i]
+              if body_start > 0:
+                value += adj_qpos_out[worldid, qposadr + i]
+              adj_qpos_out[worldid, qposadr + i] = value
+          else:
+            value = wp.dot(xaxis_in[worldid, inputid], torque)
+            if jnttype == JointType.SLIDE:
+              value = wp.dot(xaxis_in[worldid, inputid], force)
+            if body_start > 0:
+              value += adj_qpos_out[worldid, qposadr]
+            adj_qpos_out[worldid, qposadr] = value
+        else:
+          mocapid = inputid - njnt
+          quat_grad = smooth_kinematics_adjoint._mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
+          if body_start > 0:
+            force += adj_mocap_pos_out[worldid, mocapid]
+            quat_grad += adj_mocap_quat_out[worldid, mocapid]
+          adj_mocap_pos_out[worldid, mocapid] = force
+          adj_mocap_quat_out[worldid, mocapid] = quat_grad
+      if wp.static(nbody > tile_size):
+        # Self-copy synchronizes all readers before the next chunk overwrites shared tiles.
+        wp.tile_assign(positions, positions)
+
+  return kernel
+
+
+def _implicit_solve(m: Model) -> bool:
+  """Returns whether the integrator advances with Q^-1 M qacc for Q = M - dt * dforce/dqvel."""
+  if m.opt.integrator == IntegratorType.EULER:
+    return not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
+  if m.opt.integrator == IntegratorType.IMPLICITFAST:
+    flags = DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
+    return (m.opt.disableflags & flags) != flags
+  # Q also holds the RNE velocity derivatives.
+  return m.opt.integrator == IntegratorType.IMPLICIT
+
+
+@wp.kernel
+def _transpose_d(d_transpose: wp.array[int], qlu: wp.array2d[float], qlut_out: wp.array2d[float]):
+  worldid, k = wp.tid()
+  qlut_out[worldid, k] = qlu[worldid, d_transpose[k]]
+
+
+@wp.kernel
+def _shifted_velocity(
+  # Model:
+  nv: int,
+  opt_timestep: wp.array[float],
+  body_dofadr: wp.array[int],
+  body_freeadr: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  # In:
+  sign: float,
+  qacc_advance: wp.array2d[float],
+  y: wp.array2d[float],
+  # Out:
+  shifted_qvel_out: wp.array2d[float],
+  lam_out: wp.array2d[float],
+):
+  """Writes qvel + sign * a and +-dt/2 * y, unshifted and zero on standalone free bodies."""
+  worldid = wp.tid()
+  weight = 0.5 * sign * opt_timestep[worldid % opt_timestep.shape[0]]
+  for i in range(nv):
+    shifted_qvel_out[worldid, i] = qvel_in[worldid, i] + sign * qacc_advance[worldid, i]
+    lam_out[worldid, i] = weight * y[worldid, i]
+  for freeid in range(body_freeadr.shape[0]):
+    dofadr = body_dofadr[body_freeadr[freeid]]
+    for r in range(6):
+      shifted_qvel_out[worldid, dofadr + r] = qvel_in[worldid, dofadr + r]
+      lam_out[worldid, dofadr + r] = 0.0
+
+
+def _rne_velocity_backward(m: Model, d_bwd: Data, qacc_advance: wp.array, bc: BackwardContext):
+  """Adds the VJP of -dt * y' D a, for Q's RNE term D = d(qfrc_bias)/dqvel and a = qacc_advance.
+
+  qfrc_bias is quadratic in qvel, so D a = (bias(v + a) - bias(v - a)) / 2 exactly: two RNE
+  reverses at zero acceleration and shifted velocities, weighted +-dt/2, give the VJP. Standalone
+  free bodies, whose rows the free-body block solve replaces, are left out.
+  """
+  shared = (bc.adj_cdof, bc.adj_cdof_dot, bc.adj_cvel, bc.adj_cinert, bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com)
+  bc.implicit_qacc.zero_()
+  for sign in (1.0, -1.0):
+    for array in shared:
+      array.zero_()
+    wp.launch(
+      _shifted_velocity,
+      dim=d_bwd.nworld,
+      inputs=[m.nv, m.opt.timestep, m.body_dofadr, m.body_freeadr, d_bwd.qvel, sign, qacc_advance, bc.y_remap],
+      outputs=[bc.implicit_qvel, bc.implicit_lam],
+    )
+    d_shift = dataclasses.replace(
+      d_bwd, qvel=bc.implicit_qvel, qacc=bc.implicit_qacc, cvel=bc.implicit_cvel, cdof_dot=bc.implicit_cdof_dot
+    )
+    smooth.com_vel(m, d_shift)
+    smooth_adjoint.rne_backward(m, d_shift, bc.implicit_lam, None, None, bc.res_qpos, bc.res_qvel, bc)
+    model_adjoint.inertia_vjp(m, d_shift, bc)
+  for array in shared:
+    array.zero_()
+
+
+def advance_acceleration(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext) -> wp.array:
+  """Solves for the acceleration that advances the velocity, a_int = Q^-1 M qacc.
+
+  Without an implicit solve that is d_bwd.qacc. With one, Q is factored in place, so call this
+  once per step, before advance_backward, which reuses the factors for its adjoint solve.
+  """
+  if not _implicit_solve(m):
+    return d_bwd.qacc
+  Ma = d_out.efc.Ma
+  nworld, nv = d_bwd.nworld, m.nv
+  implicitfast = m.opt.integrator == IntegratorType.IMPLICITFAST
+  implicit = m.opt.integrator == IntegratorType.IMPLICIT
+  eulerdamp = m.opt.integrator == IntegratorType.EULER
+  qacc_advance = bc.qacc_advance
+  wp.launch(
+    forward._compute_damping_deriv(),
+    dim=(nworld, nv),
+    inputs=[
+      m.jnt_actuatorid,
+      m.dof_jntid,
+      m.dof_treeid,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      d_bwd.qvel,
+      d_bwd.tree_awake,
+    ],
+    outputs=[bc.damp_deriv],
+  )
+  if implicitfast:
+    wp.launch(
+      forward._implicit_free_body_reset_m(),
+      dim=(nworld, m.body_freeadr.size),
+      inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
+      outputs=[bc.qDeriv],
+    )
+  elif eulerdamp:
+    wp.copy(bc.qDeriv, d_bwd.M)
+    wp.launch(
+      forward._euler_damp_qfrc(),
+      dim=(nworld, nv),
+      inputs=[m.opt.timestep, m.dof_treeid, m.M_rownnz, m.M_rowadr, d_bwd.tree_awake, bc.damp_deriv],
+      outputs=[bc.qDeriv],
+    )
+    support.mul_m(m, d_bwd, bc.Ma, d_bwd.qacc)
+    Ma = bc.Ma
+  if implicit:
+    # Q is not symmetric: keep Q' for the adjoint solve before factoring Q in place.
+    wp.launch(_transpose_d, dim=(nworld, m.nD), inputs=[bc.D_transpose, bc.qLU], outputs=[bc.qLUT])
+    smooth.factor_solve_lu(m, d_bwd, bc.qLU, qacc_advance, Ma)
+  else:
+    smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, qacc_advance, Ma, store_factor=True)
+  if implicitfast or implicit:
+    forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_advance, solve=True, block_out=bc.free_block_full)
+  return qacc_advance
+
+
+@event_scope
+def advance_backward(m: Model, d_out: Data, d_bwd: Data, qvel_new: wp.array, bc: BackwardContext):
+  """Propagates state cotangents, using the new velocity for implicit integration.
+
+  qvel_new is the velocity the step integrated positions with, d_out.qvel unless sleep zeroed
+  some; advance_acceleration must have solved for the advancing acceleration.
+  """
+  nworld, nv = d_bwd.nworld, m.nv
+  adj_qpos, adj_qvel, adj_qacc = bc.adj_qpos, bc.adj_qvel, bc.adj_qacc
+  implicit_solve = _implicit_solve(m)
+  implicitfast = implicit_solve and m.opt.integrator == IntegratorType.IMPLICITFAST
+  implicit = m.opt.integrator == IntegratorType.IMPLICIT
+  qacc_advance = d_bwd.qacc
+  qvel = d_bwd.qvel
+
+  if implicit_solve:
+    # The state VJP depends on qvel + dt*qacc only through the next velocity.
+    # Replay it at (qvel_new, 0) to use the forward's velocity.
+    qvel, qacc_advance = qvel_new, bc.qacc_zero
+
+  wp.launch(
+    _advance_state,
+    dim=(nworld, m.njnt),
+    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, qvel, qacc_advance],
+    # next_position writes through its output array during the reverse replay.
+    outputs=[bc.scratch.qpos, bc.scratch.qvel],
+    adj_inputs=[None, None, None, None, adj_qpos, adj_qvel, adj_qacc],
+    # Plastic references and sleeping trees adjust the new state's cotangents.
+    adj_outputs=[bc.step_qpos_bar, bc.step_qvel_bar] if bc.step_output_override else [d_out.qpos.grad, d_out.qvel.grad],
+    adjoint=True,
+  )
+
+  if implicit_solve:
+    qacc_advance = bc.qacc_advance
+    if implicit:
+      # Q is not symmetric: advance_acceleration solved with Q, the adjoint solves with Q'.
+      smooth.factor_solve_lu(m, d_bwd, bc.qLUT, bc.y_remap, adj_qacc)
+    else:
+      smooth.solve_LD(m, d_bwd, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
+    if implicitfast or implicit:
+      wp.launch(
+        _implicit_free_body_backward,
+        dim=(nworld, m.body_freeadr.size),
+        inputs=[
+          m.opt.timestep,
+          m.body_dofadr,
+          m.body_freeadr,
+          d_bwd.qvel,
+          d_bwd.xpos,
+          d_bwd.xquat,
+          d_bwd.subtree_com,
+          d_bwd.crb,
+          bc.free_block_full,
+          qacc_advance,
+          adj_qacc,
+        ],
+        outputs=[bc.y_remap, adj_qvel, bc.adj_dof],
+      )
+      model_adjoint.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
+      wp.launch(
+        smooth_kinematics_adjoint._dof_to_qpos,
+        dim=(nworld, m.njnt),
+        inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
+        outputs=[adj_qpos],
+      )
+    if implicit:
+      _rne_velocity_backward(m, d_bwd, qacc_advance, bc)
+    support.mul_m(m, d_bwd, bc.adj_qacc_root, bc.y_remap)
+
+    # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
+    # Position and parameter reverses consume this for both implicitfast and Euler damping.
+    wp.launch(adjoint_util._sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
+
+    if not (m.opt.disableflags & DisableBit.DAMPER):
+      # Q = M + dt*D, where D = -d(force_damper)/dv. Its VJP affects velocity and,
+      # when optimized, damping itself. Use a negative cotangent because qacc = Q^-1 Ma.
+      wp.launch(
+        _damping_vjp,
+        dim=(nworld, nv),
+        inputs=[
+          m.opt.timestep,
+          m.jnt_actuatorid,
+          m.dof_jntid,
+          m.dof_damping,
+          m.dof_dampingpoly,
+          m.actuator_trntype,
+          m.actuator_trnid,
+          m.actuator_damping,
+          m.actuator_dampingpoly,
+          m.actuator_gear,
+          d_bwd.qvel,
+          qacc_advance,
+          bc.y_remap,
+        ],
+        outputs=[adj_qvel, m.dof_damping.grad if m.dof_damping.requires_grad else None],
+      )
+
+    adj_qacc = bc.adj_qacc_root
+  else:
+    # Later VJPs have no direct integration-mass contribution without a solve.
+    bc.y_remap.zero_()
+    bc.w_dir.zero_()
+
+  if d_out.qacc.grad is not None:
+    wp.launch(adjoint_util._accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
+  return adj_qpos, adj_qvel, adj_qacc
+
+
+@event_scope
+def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
+  """Accumulates smooth-force VJPs for qvel, controls, activations, and applied forces."""
+  nworld = d.nworld
+  smooth_adjoint.damping_velocity_backward(m, d, lam, adj_qvel)
+  smooth_adjoint.actuation_backward(m, d, d_bwd, lam, adj_qvel, bc)
+  transmission_adjoint.transmission_backward(m, d, d_bwd, bc)
+  smooth_tendon_adjoint.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
+  if d.qfrc_applied.requires_grad:
+    # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
+    wp.launch(adjoint_util._accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
+  if d.xfrc_applied.requires_grad:
+    wp.launch(
+      _xfrc_applied_vjp,
+      dim=(nworld, m.nbody),
+      inputs=[
+        m.nv,
+        m.body_parentid,
+        m.body_rootid,
+        m.dof_bodyid,
+        m.body_isdofancestor,
+        d_bwd.xipos,
+        d_bwd.subtree_com,
+        d_bwd.cdof,
+        lam,
+      ],
+      outputs=[d.xfrc_applied.grad],
+    )
+
+
+@event_scope
+def smooth_qpos_backward(
+  m: Model, d: Data, d_bwd: Data, lam: wp.array, res_qpos: wp.array, res_qvel: wp.array, bc: BackwardContext
+):
+  """Accumulates RNE, spring, and actuator residual VJPs, with inertial and mocap gradients."""
+  mocap_grad = d.mocap_pos.grad is not None or d.mocap_quat.grad is not None
+  implicit_solve = _implicit_solve(m)
+  passive_enabled = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
+  smooth_adjoint.rne_backward(
+    m,
+    d_bwd,
+    lam,
+    bc.y_remap if implicit_solve else None,
+    bc.w_dir if implicit_solve else None,
+    res_qpos,
+    res_qvel,
+    bc,
+    xfrc_applied=d.xfrc_applied,
+    body_gravcomp=m.body_gravcomp if passive_enabled else None,
+  )
+  transmission_adjoint.actuator_gravcomp_backward(m, d, d_bwd, lam, bc)
+  fluid_adjoint.fluid_backward(m, d, d_bwd, lam, res_qpos, res_qvel, bc)
+  tendon_armature_adjoint.spatial_armature_backward(m, d, d_bwd, lam, res_qpos, res_qvel, implicit_solve, bc)
+  adhesion_adjoint.adhesion_backward(m, d, d_bwd, lam, bc)
+  if mocap_grad:
+    smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc)
+  model_adjoint.inertia_vjp(m, d_bwd, bc)
+  smooth_adjoint.spring_qpos_vjp(m, d_bwd, lam, res_qpos, d.plastic, bc.res_plastic)
+  if m.ntendon:
+    smooth_tendon_adjoint.kinematics_backward(m, d_bwd, bc)
+
+
+@event_scope
+def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *, tendons: bool = True):
+  """Maps kinematic output gradients to qpos and mocap inputs."""
+  mocap_grad = d_bwd.mocap_pos.grad is not None or d_bwd.mocap_quat.grad is not None
+  ninput = m.njnt + (m.nmocap if mocap_grad else 0)
+  block_dim = adjoint_util._body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
+  wp.launch_tiled(
+    _kinematics_vjp(m.nbody),
+    dim=d_bwd.nworld,
+    block_dim=block_dim,
+    inputs=[
+      m.njnt,
+      m.nsite,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_bodyid,
+      m.site_bodyid,
+      m.site_pos,
+      m.site_quat,
+      m.body_subtreenum,
+      m.mocap_bodyid,
+      d_bwd.qpos,
+      d_bwd.mocap_quat,
+      d_bwd.xpos,
+      d_bwd.xquat,
+      d_bwd.xanchor,
+      d_bwd.xaxis,
+      ninput,
+      d_out.site_xpos.grad,
+      d_out.xpos.grad,
+      d_out.xquat.grad,
+      d_out.site_xquat.grad,
+    ],
+    outputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
+  )
+  if tendons and m.ntendon:
+    smooth_tendon_adjoint.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, bc.adj_qpos, bc)
+  if m.nflex and d_out.flexvert_xpos.grad is not None:
+    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexvert_xpos.grad, bc.adj_qpos, bc=bc)
+  if m.nflexnode and d_out.flexnode_xpos.grad is not None:
+    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexnode_xpos.grad, bc.adj_qpos, bc=bc, nodes=True)

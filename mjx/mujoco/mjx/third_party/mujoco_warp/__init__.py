@@ -29,8 +29,10 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import Data as Data
 # isort: on
 
 
+from mujoco.mjx.third_party.mujoco_warp._src.adjoint import create_backward_context as create_backward_context
 from mujoco.mjx.third_party.mujoco_warp._src.bvh import refit_bvh as refit_bvh
 from mujoco.mjx.third_party.mujoco_warp._src.bvh import refit_splat_bvh as refit_splat_bvh
+from mujoco.mjx.third_party.mujoco_warp._src.collision_adjoint import unmatched_contacts as unmatched_contacts
 from mujoco.mjx.third_party.mujoco_warp._src.collision_driver import collision as collision
 from mujoco.mjx.third_party.mujoco_warp._src.collision_driver import nxn_broadphase as nxn_broadphase
 from mujoco.mjx.third_party.mujoco_warp._src.collision_driver import sap_broadphase as sap_broadphase
@@ -63,6 +65,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.io import put_data as put_data
 from mujoco.mjx.third_party.mujoco_warp._src.io import put_model as put_model
 from mujoco.mjx.third_party.mujoco_warp._src.io import reset_data as reset_data
 from mujoco.mjx.third_party.mujoco_warp._src.io import reset_data_keyframe as reset_data_keyframe
+from mujoco.mjx.third_party.mujoco_warp._src.ipc import ipc as ipc
 from mujoco.mjx.third_party.mujoco_warp._src.island import island as island
 from mujoco.mjx.third_party.mujoco_warp._src.passive import passive as passive
 from mujoco.mjx.third_party.mujoco_warp._src.ray import ray as ray
@@ -101,6 +104,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.support import jac as jac
 from mujoco.mjx.third_party.mujoco_warp._src.support import mul_m as mul_m
 from mujoco.mjx.third_party.mujoco_warp._src.support import set_state as set_state
 from mujoco.mjx.third_party.mujoco_warp._src.support import xfrc_accumulate as xfrc_accumulate
+from mujoco.mjx.third_party.mujoco_warp._src.types import BackwardContext as BackwardContext
 from mujoco.mjx.third_party.mujoco_warp._src.types import BiasType as BiasType
 from mujoco.mjx.third_party.mujoco_warp._src.types import BroadphaseFilter as BroadphaseFilter
 from mujoco.mjx.third_party.mujoco_warp._src.types import BroadphaseType as BroadphaseType
@@ -115,7 +119,6 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import DeterminismType as Det
 from mujoco.mjx.third_party.mujoco_warp._src.types import DisableBit as DisableBit
 from mujoco.mjx.third_party.mujoco_warp._src.types import DynType as DynType
 from mujoco.mjx.third_party.mujoco_warp._src.types import EnableBit as EnableBit
-from mujoco.mjx.third_party.mujoco_warp._src.types import FricMix as FricMix
 from mujoco.mjx.third_party.mujoco_warp._src.types import GainType as GainType
 from mujoco.mjx.third_party.mujoco_warp._src.types import GeomType as GeomType
 from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType as IntegratorType
@@ -126,7 +129,8 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import OverflowType as Overfl
 from mujoco.mjx.third_party.mujoco_warp._src.types import RayDataField as RayDataField
 from mujoco.mjx.third_party.mujoco_warp._src.types import RenderContext as RenderContext
 from mujoco.mjx.third_party.mujoco_warp._src.types import SetConstGroup as SetConstGroup
-from mujoco.mjx.third_party.mujoco_warp._src.types import SolMix as SolMix
+from mujoco.mjx.third_party.mujoco_warp._src.types import SleepPolicy as SleepPolicy
+from mujoco.mjx.third_party.mujoco_warp._src.types import SleepState as SleepState
 from mujoco.mjx.third_party.mujoco_warp._src.types import SolverType as SolverType
 from mujoco.mjx.third_party.mujoco_warp._src.types import State as State
 from mujoco.mjx.third_party.mujoco_warp._src.types import TrnType as TrnType

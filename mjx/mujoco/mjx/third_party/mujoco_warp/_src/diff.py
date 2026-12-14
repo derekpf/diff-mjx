@@ -59,17 +59,17 @@ def _is_float(arr: wp.array) -> bool:
   return wp_types.type_is_float(wp_types.type_scalar_type(arr.dtype))
 
 
-def _accessed(launches: Sequence[list | Callable]) -> set[int]:
-  """Returns `id(arr)` for arrays that recorded launches read or write."""
+def _accessed(launches: Sequence[list | Callable], read: bool = True) -> set[int]:
+  """Returns `id(arr)` for arrays that recorded launches write, and read unless `read` is False."""
   arrays = []
   for l in launches:
     if isinstance(l, list) and all(
       (l[1],) if isinstance(l[1], int) else l[1]
     ):  # kernel launch: [kernel, dim, max_blocks, inputs, outputs, ...]
-      arrays += [*l[3], *l[4]]
+      arrays += [*(l[3] if read else ()), *l[4]]
     elif inspect.isfunction(l):  # wp.copy(dest, src) records a closure over `dest` and `src`
       cells = inspect.getclosurevars(l).nonlocals
-      arrays += [cells.get("src"), cells.get("dest")]
+      arrays += [cells.get("src") if read else None, cells.get("dest")]
   return {id(a) for a in arrays if isinstance(a, wp.array)}
 
 
@@ -101,6 +101,22 @@ def get(obj: object, path: str) -> object:
   return obj
 
 
+def _snapshot(obj: object, memo: dict[int, object]) -> object:
+  """Retains dataclass bindings for backward without copying array storage."""
+  if isinstance(obj, types.BackwardContext):
+    return obj  # Mutable scratch is shared by recorded calls, not saved forward state.
+  if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+    return obj
+  if id(obj) not in memo:
+    result = dataclasses.replace(obj)
+    memo[id(obj)] = result
+    for field in dataclasses.fields(obj):
+      value = getattr(obj, field.name)
+      if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        setattr(result, field.name, _snapshot(value, memo))
+  return memo[id(obj)]
+
+
 @dataclasses.dataclass(frozen=True)
 class AdjointRule:
   """Reverse-mode rule for an API function.
@@ -108,9 +124,11 @@ class AdjointRule:
   The rule lists the arrays the function differentiates. It must also list every field with
   gradients that the forward reads or overwrites: kernel launches and copies between arrays with
   gradients are detected and raise when the field is not listed, while `zero_()`, `fill_()`,
-  `assign()`, and copies involving an array without gradients are not detected. Listed Data and
-  RenderContext fields and array arguments that are non-empty float arrays get gradients enabled
-  automatically; Model fields only when the user enables them.
+  `assign()`, and copies involving an array without gradients are not detected. A custom backward
+  raises when a field the forward writes but no rule lists has a gradient by then, such as a seed,
+  which would otherwise be dropped. Listed Data and RenderContext fields and array arguments that
+  are non-empty float arrays get gradients enabled automatically; Model fields and optional Data
+  fields only when the user enables them.
 
   `backward` is called with the forward arguments and the tape paused. Like a kernel adjoint, it
   must accumulate (`+=`) into the input gradients and then consume the output gradients: each must
@@ -120,6 +138,9 @@ class AdjointRule:
   allocations rather than `Data` gradients, and should recompute intermediates from its inputs
   rather than rely on outputs that later calls may overwrite.
 
+  Custom backward calls retain the forward's dataclass bindings, including nested containers.
+  Array contents are not copied and must remain available until backward or be recomputed.
+
   Attributes:
     backward: accumulates input gradients from output gradients; if None, the forward's launches
       are recorded natively and its kernels must be compiled with `enable_backward=True`
@@ -128,8 +149,16 @@ class AdjointRule:
     model_fields: Model fields that can receive gradients when the user enables `requires_grad`
     render_fields: differentiable fields of the RenderContext argument
     array_args: names of differentiable standalone array arguments
-    supported: called untaped with the forward arguments, except during CUDA graph capture;
-      returns reasons differentiation is not supported
+    supported: called untaped with the forward arguments, including during CUDA graph capture;
+      returns reasons differentiation is not supported. Must avoid device synchronization during
+      capture, for example by using metadata cached beforehand.
+    optional_in_fields: fields of the first Data argument that, like Model fields, receive
+      gradients only when `requires_grad` is enabled on them
+    optional_out_fields: fields of the last Data argument that, like Model fields, receive
+      gradients only when `requires_grad` is enabled on them
+    default_optional: called untaped with the forward arguments; returns the
+      `optional_out_fields` to enable for this call, which are enabled only once `supported`
+      passes. Same capture constraints as `supported`.
   """
 
   backward: Callable[..., None] | None = None
@@ -139,6 +168,9 @@ class AdjointRule:
   render_fields: tuple[str, ...] = ()
   array_args: tuple[str, ...] = ()
   supported: Callable[..., Sequence[str] | str | None] | None = None
+  optional_in_fields: tuple[str, ...] = ()
+  optional_out_fields: tuple[str, ...] = ()
+  default_optional: Callable[..., Sequence[str]] | None = None
 
 
 RULES: dict[str, AdjointRule | None] = {}  # wrapped function name -> rule
@@ -155,6 +187,9 @@ def register_adjoint(
   render_fields: Sequence[str] = (),
   array_args: Sequence[str] = (),
   supported: Callable[..., Sequence[str] | str | None] | None = None,
+  optional_in_fields: Sequence[str] = (),
+  optional_out_fields: Sequence[str] = (),
+  default_optional: Callable[..., Sequence[str]] | None = None,
 ) -> Callable:
   """Registers the `AdjointRule` for API function `fn` (a function or its name).
 
@@ -168,6 +203,8 @@ def register_adjoint(
   for seq, valid, label in (
     (in_fields, _FIELDS[types.Data], "Data fields"),
     (out_fields, _FIELDS[types.Data], "Data fields"),
+    (optional_in_fields, _FIELDS[types.Data], "Data fields"),
+    (optional_out_fields, _FIELDS[types.Data], "Data fields"),
     (model_fields, _FIELDS[types.Model], "Model fields"),
     (render_fields, _FIELDS[types.RenderContext], "RenderContext fields"),
     (array_args, _PARAMS[name], "array_args"),
@@ -177,7 +214,8 @@ def register_adjoint(
 
   def register(bwd: Callable[..., None] | None) -> Callable[..., None] | None:
     fields = (in_fields, out_fields, model_fields, render_fields, array_args)
-    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported)
+    optional = (tuple(optional_in_fields), tuple(optional_out_fields))
+    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported, *optional, default_optional)
     return bwd
 
   # Register now so a direct call with `backward=None` records natively; as a decorator, the
@@ -212,7 +250,19 @@ def _wrap(fn: Callable) -> Callable:
     roles = ((data[:1], rule.in_fields), (data[-1:], rule.out_fields), (rc, rule.render_fields))
     auto = [*(get(c, p) for cs, fs in roles for c in cs for p in fs), *(bound.get(k) for k in rule.array_args)]
     promote = [a for a in auto if isinstance(a, wp.array) and a.size > 0 and _is_float(a)]
-    tracked = [*(get(c, p) for c in m for p in rule.model_fields), *auto]
+    # Optional output fields the rule enables for this call, like `promote` once supported:
+    default_on = []
+    if rule.default_optional is not None:
+      for path in _call(None, rule.default_optional, *args, **kwargs):
+        for c in data[-1:]:
+          arr = get(c, path)
+          if isinstance(arr, wp.array) and arr.size > 0 and _is_float(arr) and not arr.requires_grad:
+            default_on.append(arr)
+    optional = [
+      *(get(c, p) for c in data[:1] for p in rule.optional_in_fields),
+      *(get(c, p) for c in data[-1:] for p in rule.optional_out_fields),
+    ]
+    tracked = [*(get(c, p) for c in m for p in rule.model_fields), *optional, *auto]
     allowed = {id(a) for a in tracked}
 
     # Standalone arrays with (or about to get) gradients must be float `array_args`:
@@ -238,12 +288,12 @@ def _wrap(fn: Callable) -> Callable:
             raise NotImplementedError(f"Differentiation of '{name}' with {label} is not supported.")
           foreign.append((label, arr))
 
-    reasons = None if rule.supported is None or wp.get_device().is_capturing else _call(None, rule.supported, *args, **kwargs)
+    reasons = None if rule.supported is None else _call(None, rule.supported, *args, **kwargs)
     if reasons:
       msg = reasons if isinstance(reasons, str) else ", ".join(reasons)
       raise NotImplementedError(f"Differentiation of '{name}' is not supported: {msg}.")
 
-    for arr in promote:
+    for arr in (*promote, *default_on):
       if not arr.requires_grad:
         arr.requires_grad = True
 
@@ -272,12 +322,31 @@ def _wrap(fn: Callable) -> Callable:
       # backward (as in a captured graph) zeroes them:
       tape.gradients.update({**fwd_tape.gradients, **{a: a.grad for a in arrays}})
     else:
+      memo = {}
+      backward_args = tuple(_snapshot(arg, memo) for arg in args)
+      backward_kwargs = {key: _snapshot(value, memo) for key, value in kwargs.items()}
+      # Float fields this call writes but does not differentiate. A gradient attached to one after
+      # recording that no recorded rule manages, such as a seed, would be dropped: backward raises.
+      written = _accessed(launches, read=False)
+      dropped = [
+        (f"{cls.__name__} field '{path}'", arr)
+        for cls, cs in objs.items()
+        for c in cs
+        for path in _FIELDS[cls]
+        if isinstance(arr := get(c, path), wp.array) and id(arr) in written and id(arr) not in allowed and _is_float(arr)
+      ]
 
       def backward():
         # Setting `requires_grad = False` after recording frees `.grad`:
         if any(a.grad is None for a in arrays):
           raise RuntimeError(f"Gradients for '{name}' were disabled after recording.")
-        _call(None, rule.backward, *args, **kwargs)
+        seeded = [label for label, arr in dropped if arr.grad is not None and arr not in tape.gradients]
+        if seeded:
+          raise NotImplementedError(
+            f"Differentiation of '{name}' is not supported: a gradient was set on {', '.join(seeded)}, which it"
+            " writes but does not differentiate."
+          )
+        _call(None, rule.backward, *backward_args, **backward_kwargs)
 
       tape.record_func(backward=backward, arrays=arrays)
     return result

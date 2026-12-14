@@ -34,6 +34,12 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import vec_pluginattr
 from mujoco.mjx.third_party.mujoco_warp._src.util_misc import halton
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import event_scope
 
+# gradient_step's line search: initial step, step floor, shrink factor and Armijo constant.
+LINESEARCH_ALPHA0 = 2.0
+LINESEARCH_AMIN = 1.0e-4
+LINESEARCH_RHO = 0.5
+LINESEARCH_C = 0.1
+
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
@@ -653,9 +659,9 @@ def gradient_step(
   mesh_data1: MeshData,
   mesh_data2: MeshData,
 ) -> Tuple[float, wp.vec3]:
-  amin = 1e-4
-  rho = 0.5
-  c = 0.1
+  amin = LINESEARCH_AMIN
+  rho = LINESEARCH_RHO
+  c = LINESEARCH_C
   dist = float(1e10)
   for i in range(niter):
     alpha = alpha0
@@ -783,8 +789,6 @@ def _sdf_candidates(
 def _sdf_narrowphase(
   # Model:
   nmeshface: int,
-  opt_fricmix: int,
-  opt_solmix: int,
   oct_child: wp.array[vec8i],
   oct_aabb: wp.array2d[wp.vec3],
   oct_coeff: wp.array[vec8],
@@ -828,6 +832,7 @@ def _sdf_narrowphase(
   plugin: wp.array[int],
   plugin_attr: wp.array[vec_pluginattr],
   geom_plugin_index: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -868,8 +873,6 @@ def _sdf_narrowphase(
   type2 = geom_type[g2]
   worldid = collision_worldid_in[contact_tid]
   _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
-    opt_fricmix,
-    opt_solmix,
     geom_condim,
     geom_priority,
     geom_solref,
@@ -910,6 +913,7 @@ def _sdf_narrowphase(
     mesh_polymapadr,
     mesh_polymapnum,
     mesh_polymap,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geoms,
@@ -1088,8 +1092,6 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
     dim=(d.naconmax, m.opt.sdf_initpoints),
     inputs=[
       m.nmeshface,
-      m.opt.fricmix,
-      m.opt.solmix,
       m.oct_child,
       m.oct_aabb,
       m.oct_coeff,
@@ -1133,6 +1135,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.plugin,
       m.plugin_attr,
       m.geom_plugin_index,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,
@@ -1143,7 +1146,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       ctx.sdf_collisionid,
       m.opt.sdf_iterations,
       # initial line-search step; passed at launch so NVRTC 13.1+ cannot unroll the line search
-      2.0,
+      LINESEARCH_ALPHA0,
     ],
     outputs=[
       d.contact.dist,

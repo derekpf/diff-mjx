@@ -1,10 +1,12 @@
+# Vendored by mujoco/mjx/codegen/vendor_mujoco_warp.sh from
+# git@github.com:derekpf/mjwarp_st.git feature/ift-adjoint at commit cda44b1d2a80b4669d837f940765444bd67d69a6.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name="mujoco-warp"
-version = "4.0.1"
+version = "4.1.0+cda44b1d"
 # TODO(team): create a distribution list
 authors = [
     {name = "Newton Developers", email = "mujoco@deepmind.com"},
@@ -30,7 +32,9 @@ dependencies = [
     "etils[epath]",
     "mujoco-core>=4.0.0",
     "numpy",
-    "warp-lang>=1.15",
+    # Capped until mesh-mesh CCD is checked against Warp 1.20, which reports touching meshes where MuJoCo
+    # reports penetration (collision_driver_test.test_mesh_mesh_common_translation); 1.19 passes the suite.
+    "warp-lang>=1.15,<1.20",
 ]
 
 [[tool.uv.index]]
@@ -42,22 +46,18 @@ name = "nvidia"
 url = "https://pypi.nvidia.com/"
 explicit = true
 
-[[tool.uv.index]]
-name = "mujoco"
-url = "https://py.mujoco.org/"
-
 [tool.uv.sources]
+# MuJoCo resolves from PyPI releases: uv applies a path dependency's sources, so a py.mujoco.org pin
+# would stop projects that depend on this fork from locking a release, and the dev builds it serves
+# rotate out.
 warp-lang = {index = "nvidia"}
-mujoco-core = {index = "mujoco"}
-mujoco-studio = {index = "mujoco"}
-mujoco-studio-wasm = {index = "mujoco"}
 
 [project.optional-dependencies]
 # mjwarp-viewer and mjwarp-record
 viewer = [
     "mujoco-core[rendering]>=4.0.0",
     "mujoco-studio>=4.0.0",
-    # Listed explicitly so [tool.uv.sources] resolves dev builds from py.mujoco.org.
+    # Also a dependency of mujoco-studio.
     "mujoco-studio-wasm>=4.0.0",
     "pillow",
 ]
@@ -69,7 +69,7 @@ dev = [
     "pygls>=1.0.0,<2.0.0",
     "lsprotocol>=2023.0.1,<2024.0.0",
     "mujoco-warp[viewer]",
-    "warp-lang>=1.15",
+    "warp-lang>=1.15,<1.20",
 ]
 # TODO(team): cpu and cuda JAX optional dependencies are temporary, remove after we land MJX:Warp
 cpu = [

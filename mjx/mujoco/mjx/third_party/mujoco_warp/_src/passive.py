@@ -28,12 +28,12 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import ContactType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Data
 from mujoco.mjx.third_party.mujoco_warp._src.types import DeterminismType
 from mujoco.mjx.third_party.mujoco_warp._src.types import DisableBit
+from mujoco.mjx.third_party.mujoco_warp._src.types import EnableBit
 from mujoco.mjx.third_party.mujoco_warp._src.types import GeomType
 from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType
 from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
 from mujoco.mjx.third_party.mujoco_warp._src.types import ObjType
-from mujoco.mjx.third_party.mujoco_warp._src.types import TendonType
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat43
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat63
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat66
@@ -250,7 +250,6 @@ def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = F
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
-    tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
     tendon_plasticadr: wp.array[int],
     ten_J_rownnz: wp.array[int],
@@ -309,33 +308,19 @@ def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = F
     if not has_stiffness and not has_damping:
       return
 
-    length = ten_length_in[worldid, tenid]
-    v = ten_velocity_in[worldid, tenid]
-    padr = tendon_plasticadr[tenid]
-    if padr >= 0:
-      lower = plastic_in[worldid, padr + 0]
-      upper = plastic_in[worldid, padr + 1]
-    else:
-      lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
-      lower = lengthspring[0]
-      upper = lengthspring[1]
-
     frc_spring = float(0.0)
-    frc_damper = float(0.0)
-
-    # cable: pull-only spring-damper
-    if tendon_type[tenid] == TendonType.SPATIAL and lower == 0.0 and upper > 0.0:
-      if has_stiffness:
-        _is_cable, _frc, cable_spring, cable_damper, _dTdx, _dTdv = util_misc.tendon_cable(
-          TendonType.SPATIAL, lower, upper, length, v, stiffness, spoly, damping, dpoly, dsbl_spring, dsbl_damper
-        )
-        frc_spring = cable_spring
-        frc_damper = cable_damper
-      has_stiffness = False
-      has_damping = False
-
     if has_stiffness:
       # compute spring force along tendon
+      length = ten_length_in[worldid, tenid]
+      padr = tendon_plasticadr[tenid]
+      if padr >= 0:
+        lower = plastic_in[worldid, padr + 0]
+        upper = plastic_in[worldid, padr + 1]
+      else:
+        lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+        lower = lengthspring[0]
+        upper = lengthspring[1]
+
       x = wp.where(
         length > upper,
         length - upper,
@@ -343,8 +328,10 @@ def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = F
       )
       frc_spring = -x * util_misc._poly_force(stiffness, spoly, x, 0)
 
+    frc_damper = float(0.0)
     if has_damping:
       # compute damper force along tendon
+      v = ten_velocity_in[worldid, tenid]
       frc_damper = -v * util_misc._poly_force(damping, dpoly, v, 1)
 
     if frc_spring == 0.0 and frc_damper == 0.0:
@@ -451,6 +438,7 @@ def _gravity_force(
   body_mass: wp.array2d[float],
   body_gravcomp: wp.array2d[float],
   dof_bodyid: wp.array[int],
+  flg_gravcomp: wp.array[int],
   body_subtreenum: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   # Data in:
@@ -461,6 +449,9 @@ def _gravity_force(
   qfrc_gravcomp_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if flg_gravcomp[0] == 0:
+    qfrc_gravcomp_out[worldid, dofid] = 0.0
+    return
   gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
   # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
@@ -778,13 +769,16 @@ def _qfrc_adhesion(nv: int, deterministic: bool = False):
     contact_frame_in: wp.array[wp.mat33],
     contact_geom_in: wp.array[wp.vec2i],
     contact_worldid_in: wp.array[int],
+    contact_type_in: wp.array[int],
     contact_adhesion_in: wp.array[float],
     nacon_in: wp.array[int],
     # Data out:
     qfrc_adhesion_out: wp.array2d[float],
   ):
     cid = wp.tid()
-    if cid >= nacon_in[0]:
+    if cid >= wp.min(nacon_in[0], contact_type_in.shape[0]):
+      return
+    if not (contact_type_in[cid] & ContactType.CONSTRAINT):
       return
 
     adhesion = contact_adhesion_in[cid]
@@ -855,6 +849,7 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
     # Model:
     jnt_actgravcomp: wp.array[int],
     dof_jntid: wp.array[int],
+    flg_gravcomp: wp.array[int],
     # Data in:
     qfrc_spring_in: wp.array2d[float],
     qfrc_damper_in: wp.array2d[float],
@@ -870,8 +865,9 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
 
     # add gravcomp unless added by actuators
     if wp.static(gravity_enabled):
-      if not jnt_actgravcomp[dof_jntid[dofid]]:
-        qfrc_passive += qfrc_gravcomp_in[worldid, dofid]
+      if flg_gravcomp[0] != 0:
+        if not jnt_actgravcomp[dof_jntid[dofid]]:
+          qfrc_passive += qfrc_gravcomp_in[worldid, dofid]
 
     # add fluid force
     if wp.static(has_fluid):
@@ -1238,6 +1234,12 @@ def stretch_edge_vectors(vert_xpos: mat43, dim: int) -> mat63:
 
 
 @wp.func
+def stretch_elongation_scalar(deformed: float, reference: float) -> float:
+  """Squared-length change without subtracting nearly equal rounded squares."""
+  return (deformed - reference) * (deformed + reference)
+
+
+@wp.func
 def stretch_elongation(
   # Model:
   flex_elemedge: wp.array[int],
@@ -1257,7 +1259,7 @@ def stretch_elongation(
     e_idx = edge_adr + flex_elemedge[elemedge_adr + e]
     deformed = flexedge_length_in[worldid, e_idx]
     reference = flexedge_length0[e_idx]
-    val = deformed * deformed - reference * reference
+    val = stretch_elongation_scalar(deformed, reference)
     if padr >= 0:
       val -= plastic_in[worldid, padr + e]
     elongation[e] = val
@@ -2722,7 +2724,8 @@ def _flex_hessian_elem(deterministic: bool = False):
     ee_base = flex_elemedgeadr[f] + local_elemid * nedge
     stiffness_adr = flex_stiffnessadr[f] + local_elemid * (FLEX_STIFFNESS_3D if dim == 3 else 21)
     snh = dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
-    padr = flex_plasticadr[f] + local_elemid * nedge if (flex_plasticmode[f] & 2) != 0 else -1
+    padr_base = flex_plasticadr[f]
+    padr = padr_base + local_elemid * nedge if padr_base >= 0 and (flex_plasticmode[f] & 2) != 0 else -1
 
     elem_verts = wp.vec4i(-1, -1, -1, -1)
     vert_xpos = mat43()
@@ -3710,7 +3713,8 @@ def _flex_elasticity(deterministic: bool = False):
 
     elemedge_adr = flex_elemedgeadr[f] + local_elemid * nedge
     edge_adr = flex_edgeadr[f]
-    padr = flex_plasticadr[f] + local_elemid * nedge if (flex_plasticmode[f] & 2) != 0 else -1
+    padr_base = flex_plasticadr[f]
+    padr = padr_base + local_elemid * nedge if padr_base >= 0 and (flex_plasticmode[f] & 2) != 0 else -1
 
     elongation_spring = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     if not dsbl_spring:
@@ -3731,7 +3735,7 @@ def _flex_elasticity(deterministic: bool = False):
       tension_spring = _snh_cubic(tension_spring, elongation_spring, flex_stiffness[stiffness_adr + 21])
 
     tension_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    if kD > 0.0 and not snh:
+    if kD != 0.0 and not snh:
       elongation_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
       for e in range(nedge):
         e_idx = edge_adr + flex_elemedge[elemedge_adr + e]
@@ -3752,7 +3756,7 @@ def _flex_elasticity(deterministic: bool = False):
           g_val = edgevec[ed2, x] if i == 0 else -edgevec[ed2, x]
           if not dsbl_spring:
             force_spring[vi, x] -= s_val * g_val
-          if kD > 0.0 and not snh:
+          if kD != 0.0 and not snh:
             force_damper[vi, x] -= d_val * g_val
 
     if snh and not dsbl_spring:
@@ -3773,7 +3777,7 @@ def _flex_elasticity(deterministic: bool = False):
           frc_s = force_spring[v]
           spatial_frc_s = wp.spatial_vector(frc_s, -wp.cross(offset, frc_s))
           wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, spatial_frc_s)
-        if kD > 0.0 and not snh:
+        if kD != 0.0 and not snh:
           frc_d = force_damper[v]
           spatial_frc_d = wp.spatial_vector(frc_d, -wp.cross(offset, frc_d))
           wp.atomic_add(flex_damper_body_force_out, worldid, bodyid, spatial_frc_d)
@@ -4126,7 +4130,7 @@ def _flex_bending(deterministic: bool = False):
 
     has_spring = not dsbl_spring
     damping = flex_damping[f]
-    has_damper = not dsbl_damper and damping > 0.0
+    has_damper = not dsbl_damper and damping != 0.0
     if not has_spring and not has_damper:
       return
 
@@ -4153,9 +4157,11 @@ def _flex_bending(deterministic: bool = False):
     bbase = bendingadr + 17 * eid
     c16 = flex_bending[bbase + 16]
     padr_base = flex_plasticadr[f]
-    if (flex_plasticmode[f] & 1) != 0:
-      stretch_pnum = 3 * flex_elemnum[f] if (flex_plasticmode[f] & 2) != 0 else 0
-      c16 += plastic_in[worldid, padr_base + stretch_pnum + eid]
+    if padr_base >= 0:
+      mode = flex_plasticmode[f]
+      if (mode & 1) != 0:
+        stretch_pnum = 3 * flex_elemnum[f] if (mode & 2) != 0 else 0
+        c16 += plastic_in[worldid, padr_base + stretch_pnum + eid]
     frc = mat43()
     if has_spring and c16 != 0.0:
       ed0 = vpos[1] - vpos[0]
@@ -4927,9 +4933,11 @@ def _add_body_frame_jac(
 
 
 def flex_passive_contact(m: Model) -> bool:
-  """Returns True if passive flex contacts are active."""
+  """Returns True if passive flex contacts are active (IPC owns flex contact when enabled)."""
   return bool(
-    m.has_flex_passive and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
+    m.has_flex_passive
+    and not (m.opt.enableflags & EnableBit.IPC)
+    and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   )
 
 
@@ -5614,7 +5622,6 @@ def passive(m: Model, d: Data):
     _spring_damper_tendon_passive(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
     dim=(d.nworld, m.ntendon),
     inputs=[
-      m.tendon_type,
       m.tendon_actuatorid,
       m.tendon_plasticadr,
       m.ten_J_rownnz,
@@ -5750,6 +5757,7 @@ def passive(m: Model, d: Data):
         flex_spring_body_force,
         flex_damper_body_force,
       ],
+      block_dim=m.block_dim.flex_elasticity,
     )
 
     wp.launch(
@@ -5825,6 +5833,7 @@ def passive(m: Model, d: Data):
         m.body_mass,
         m.body_gravcomp,
         m.dof_bodyid,
+        m.flg_gravcomp,
         m.body_subtreenum,
         m.body_isdofancestor,
         d.xipos,
@@ -5934,6 +5943,7 @@ def passive(m: Model, d: Data):
         d.contact.frame,
         d.contact.geom,
         d.contact.worldid,
+        d.contact.type,
         d.contact.adhesion,
         d.nacon,
       ],
@@ -5948,6 +5958,7 @@ def passive(m: Model, d: Data):
     inputs=[
       m.jnt_actgravcomp,
       m.dof_jntid,
+      m.flg_gravcomp,
       d.qfrc_spring,
       d.qfrc_damper,
       d.qfrc_gravcomp,

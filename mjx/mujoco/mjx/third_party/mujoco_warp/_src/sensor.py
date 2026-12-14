@@ -121,6 +121,18 @@ def _write_vector(
 
 
 @wp.func
+def cutoff_clamped(value: float, cutoff: float, datatype: int) -> bool:
+  """Returns whether _write_scalar or _write_vector clamped a (non-GEOMFROMTO) component."""
+  if cutoff <= 0.0:
+    return False
+  if datatype == DataType.REAL:
+    return wp.abs(value) >= cutoff
+  if datatype == DataType.POSITIVE:
+    return value >= cutoff
+  return False
+
+
+@wp.func
 def _clamp_real(val: float, cutoff: float) -> float:
   if cutoff > 0.0:
     return wp.clamp(val, -cutoff, cutoff)
@@ -1078,6 +1090,14 @@ def sensor_pos(m: Model, d: Data):
     outputs=[d.sensordata],
   )
 
+  # limit position sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitpos_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitpos_adr],
+    outputs=[d.sensordata],
+  )
+
   # jointlimitpos and tendonlimitpos
   wp.launch(
     _limit_pos,
@@ -1632,6 +1652,14 @@ def sensor_vel(m: Model, d: Data):
     outputs=[d.sensordata],
   )
 
+  # limit velocity sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitvel_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitvel_adr],
+    outputs=[d.sensordata],
+  )
+
   wp.launch(
     _limit_vel,
     dim=(d.nworld, d.njmax, m.sensor_limitvel_adr.size),
@@ -1668,6 +1696,7 @@ def sensor_vel(m: Model, d: Data):
         m.weld_tactile_id,
         d.contact.geom,
         d.contact.worldid,
+        d.contact.type,
         d.nacon,
       ],
       outputs=[weld_geom_seen],
@@ -1855,20 +1884,22 @@ def _tendon_actuator_force(deterministic: bool = False):
 
 
 @wp.kernel
-def _tendon_actuator_force_cutoff(
+def _sensor_cutoff(
   # Model:
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_adr: wp.array[int],
   sensor_cutoff: wp.array[float],
-  sensor_tendonactfrc_adr: wp.array[int],
   # Data in:
   sensordata_in: wp.array2d[float],
+  # In:
+  sensor_ids: wp.array[int],
   # Data out:
   sensordata_out: wp.array2d[float],
 ):
-  worldid, tenactfrcid = wp.tid()
-  sensorid = sensor_tendonactfrc_adr[tenactfrcid]
+  """Applies the cutoff to scalar sensors that kernels accumulated."""
+  worldid, idx = wp.tid()
+  sensorid = sensor_ids[idx]
   adr = sensor_adr[sensorid]
   val = sensordata_in[worldid, adr]
 
@@ -2084,6 +2115,19 @@ def _sensor_acc(
     _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
 
 
+@wp.kernel
+def _zero_sensor(
+  # Model:
+  sensor_adr: wp.array[int],
+  # In:
+  sensorid_in: wp.array[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+):
+  worldid, i = wp.tid()
+  sensordata_out[worldid, sensor_adr[sensorid_in[i]]] = 0.0
+
+
 @cache_kernel
 def _sensor_touch(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2094,10 +2138,20 @@ def _sensor_touch(deterministic: bool = False):
   def kernel(
     # Model:
     opt_cone: int,
+    body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
     site_bodyid: wp.array[int],
     site_size: wp.array[wp.vec3],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_elem: wp.array[int],
     sensor_objid: wp.array[int],
     sensor_adr: wp.array[int],
     sensor_touch_adr: wp.array[int],
@@ -2108,6 +2162,9 @@ def _sensor_touch(deterministic: bool = False):
     contact_frame_in: wp.array[wp.mat33],
     contact_dim_in: wp.array[int],
     contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_elem_in: wp.array[wp.vec2i],
+    contact_vert_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     efc_force_in: wp.array2d[float],
@@ -2128,8 +2185,26 @@ def _sensor_touch(deterministic: bool = False):
     # find contact in sensor zone, add normal force
 
     # contacting bodies
-    geom = contact_geom_in[conid]
-    conbody = wp.vec2i(geom_bodyid[geom[0]], geom_bodyid[geom[1]])
+    conbody = wp.vec2i()
+    for side in range(2):
+      conbody[side] = support.contact_body(
+        body_treeid,
+        geom_bodyid,
+        flex_dim,
+        flex_interp,
+        flex_nodeadr,
+        flex_nodenum,
+        flex_vertadr,
+        flex_elemdataadr,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        flex_elem,
+        contact_geom_in[conid],
+        contact_flex_in[conid],
+        contact_elem_in[conid],
+        contact_vert_in[conid],
+        side,
+      )
 
     # select contacts involving sensorized body
     worldid = contact_worldid_in[conid]
@@ -2185,12 +2260,15 @@ def _mark_tactile_contacts(
   # Data in:
   contact_geom_in: wp.array[wp.vec2i],
   contact_worldid_in: wp.array[int],
+  contact_type_in: wp.array[int],
   nacon_in: wp.array[int],
   # Out:
   weld_geom_seen_out: wp.array3d[wp.uint32],
 ):
   conid = wp.tid()
   if conid >= wp.min(nacon_in[0], contact_geom_in.shape[0]):
+    return
+  if not (contact_type_in[conid] & (ContactType.CONSTRAINT | ContactType.PASSIVE)):
     return
 
   contact_geom = contact_geom_in[conid]
@@ -2976,15 +3054,29 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
+  # clear sensors that accumulate or only write when active
+  for sensorid in (m.sensor_touch_adr, m.sensor_tendonactfrc_adr, m.sensor_limitfrc_adr):
+    wp.launch(_zero_sensor, dim=(d.nworld, sensorid.size), inputs=[m.sensor_adr, sensorid], outputs=[d.sensordata])
+
   wp.launch(
     _sensor_touch(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
     dim=(d.naconmax, m.sensor_touch_adr.size),
     inputs=[
       m.opt.cone,
+      m.body_treeid,
       m.geom_bodyid,
       m.site_type,
       m.site_bodyid,
       m.site_size,
+      m.flex_dim,
+      m.flex_interp,
+      m.flex_nodeadr,
+      m.flex_nodenum,
+      m.flex_vertadr,
+      m.flex_elemdataadr,
+      m.flex_nodebodyid,
+      m.flex_vertbodyid,
+      m.flex_elem,
       m.sensor_objid,
       m.sensor_adr,
       m.sensor_touch_adr,
@@ -2994,6 +3086,9 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
       d.contact.frame,
       d.contact.dim,
       d.contact.geom,
+      d.contact.flex,
+      d.contact.elem,
+      d.contact.vert,
       d.contact.efc_address,
       d.contact.worldid,
       d.efc.force,
@@ -3002,6 +3097,14 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
     outputs=[
       d.sensordata,
     ],
+  )
+
+  # As MuJoCo, touch sensors clip their sums at the cutoff.
+  wp.launch(
+    _sensor_cutoff,
+    dim=(d.nworld, m.sensor_touch_adr.size),
+    inputs=[m.sensor_type, m.sensor_datatype, m.sensor_adr, m.sensor_cutoff, d.sensordata, m.sensor_touch_adr],
+    outputs=[d.sensordata],
   )
 
   _eval_sensor_contact(m, d, m.sensor_contact_acc_adr)
@@ -3058,16 +3161,9 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   )
 
   wp.launch(
-    _tendon_actuator_force_cutoff,
+    _sensor_cutoff,
     dim=(d.nworld, m.sensor_tendonactfrc_adr.size),
-    inputs=[
-      m.sensor_type,
-      m.sensor_datatype,
-      m.sensor_adr,
-      m.sensor_cutoff,
-      m.sensor_tendonactfrc_adr,
-      d.sensordata,
-    ],
+    inputs=[m.sensor_type, m.sensor_datatype, m.sensor_adr, m.sensor_cutoff, d.sensordata, m.sensor_tendonactfrc_adr],
     outputs=[d.sensordata],
   )
 

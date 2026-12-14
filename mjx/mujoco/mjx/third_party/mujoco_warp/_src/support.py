@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
 from typing import Optional, Tuple
 
 import warp as wp
@@ -914,24 +915,24 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
-@cache_kernel
-def mul_m_kernel(check_skip: bool):
-  @wp.kernel(module="unique", grid_stride=False)
-  def _mul_m(
+@functools.lru_cache(maxsize=None)
+def mul_m_kernel_func(check_skip: bool):
+  @wp.func
+  def mul_m_kernel_fn(
     # Model:
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
     # Data in:
     M_in: wp.array2d[float],
     # In:
+    worldid: int,
+    dofid: int,
     vec: wp.array2d[float],
     skip: wp.array[bool],
     # Out:
     res: wp.array2d[float],
   ):
     """Sparse matmul: one thread per DOF, gather-based (no atomics)."""
-    worldid, dofid = wp.tid()
-
     if wp.static(check_skip):
       if skip[worldid]:
         return
@@ -945,6 +946,29 @@ def mul_m_kernel(check_skip: bool):
       acc += M_in[worldid, madr] * vec[worldid, col]
 
     res[worldid, dofid] = acc
+
+  return mul_m_kernel_fn
+
+
+@cache_kernel
+def mul_m_kernel(check_skip: bool):
+  mul_m_kernel_fn = mul_m_kernel_func(check_skip)
+
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    # In:
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    mul_m_kernel_fn(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, vec, skip, res)
 
   return _mul_m
 
@@ -1163,6 +1187,53 @@ def _decode_pyramid(pyramid: wp.array[float], efc_address: int, mu: vec5, condim
     force[i + 1] = (dir1 - dir2) * mu[i]
 
   return force
+
+
+@wp.func
+def contact_body(
+  # Model:
+  body_treeid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  # In:
+  geom: wp.vec2i,
+  flex: wp.vec2i,
+  elem: wp.vec2i,
+  vert: wp.vec2i,
+  side: int,
+) -> int:
+  """Body of a contact side; for a flex, MuJoCo's mj_flexBody."""
+  if geom[side] >= 0:
+    return geom_bodyid[geom[side]]
+  f = flex[side]
+  vertadr = flex_vertadr[f]
+  if flex_interp[f] == 0:
+    # a vertex's body, or an element's first dynamic vertex body
+    if vert[side] >= 0:
+      return flex_vertbodyid[vertadr + vert[side]]
+    if elem[side] >= 0:
+      dim = flex_dim[f]
+      adr = flex_elemdataadr[f] + elem[side] * (dim + 1)
+      for j in range(dim + 1):
+        body = flex_vertbodyid[vertadr + flex_elem[adr + j]]
+        if body_treeid[body] >= 0:
+          return body
+      return flex_vertbodyid[vertadr + flex_elem[adr]]
+  # interpolated: the first dynamic node body
+  nodeadr = flex_nodeadr[f]
+  for j in range(flex_nodenum[f]):
+    body = flex_nodebodyid[nodeadr + j]
+    if body_treeid[body] >= 0:
+      return body
+  return flex_nodebodyid[nodeadr]
 
 
 @wp.func
