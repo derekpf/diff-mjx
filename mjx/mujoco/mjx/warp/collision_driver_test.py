@@ -140,9 +140,6 @@ class CollisionTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
     """)
-    warp_option = mjxw.mjwp_types.Option.__annotations__
-    if m.opt.fricmix and 'fricmix' not in warp_option:
-      self.skipTest('The vendored mujoco_warp does not have fricmix.')
     d = mujoco.MjData(m)
     mujoco.mj_forward(m, d)
     mx = mjx.put_model(m, impl='warp')
@@ -161,8 +158,6 @@ class CollisionTest(parameterized.TestCase):
         self.skipTest('Warp not installed.')
       if not io.has_cuda_gpu_device():
         self.skipTest('No CUDA GPU device available.')
-    if 'solmix' not in mjxw.mjwp_types.Option.__annotations__:
-      self.skipTest('The vendored mujoco_warp does not have solmix.')
 
     for solmix in ('average', 'series'):
       xml = f"""

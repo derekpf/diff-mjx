@@ -554,34 +554,6 @@ def _put_model_jax(
   return _strip_weak_type(model)
 
 
-def _check_warp_features(m: mujoco.MjModel):
-  """Raises for MuJoCo features that the vendored MJWarp ignores silently.
-
-  The vendored mujoco_warp may predate MuJoCo features that its put_model does
-  not reject: contact parameter mixing (opt.fricmix, opt.solmix) and wrapping
-  chains (consecutive geoms in a spatial tendon).
-
-  Args:
-    m: the model to check.
-  """
-  mjw_option = mjwp_types.Option.__annotations__
-  mjw_model = mjwp_types.Model.__annotations__
-  if 'fricmix' not in mjw_option and m.opt.fricmix:
-    raise NotImplementedError(
-        f'{mujoco.mjtFricMix(m.opt.fricmix).name} is unsupported by Warp.'
-    )
-  if 'solmix' not in mjw_option and m.opt.solmix:
-    raise NotImplementedError(
-        f'{mujoco.mjtSolMix(m.opt.solmix).name} is unsupported by Warp.'
-    )
-  wrap_geom = (mujoco.mjtWrap.mjWRAP_SPHERE, mujoco.mjtWrap.mjWRAP_CYLINDER)
-  is_wrap_geom = np.isin(m.wrap_type, wrap_geom)
-  if 'wrap_chain_adr' not in mjw_model and np.any(
-      is_wrap_geom[1:] & is_wrap_geom[:-1]
-  ):
-    raise NotImplementedError('Wrapping chains are unsupported by Warp.')
-
-
 def _put_model_warp(
     m: mujoco.MjModel,
     graph_mode: mjxw.types.GraphMode,
@@ -589,7 +561,6 @@ def _put_model_warp(
     batch_sizes: Optional[Dict[str, int]] = None,
 ) -> types.Model:
   """Puts mujoco.MjModel onto a device, resulting in mjx.Model."""
-  _check_warp_features(m)
   with wp.ScopedDevice('cpu'):  # pylint: disable=undefined-variable
     mw = mjwp.put_model(m, batch_sizes=batch_sizes)  # pylint: disable=undefined-variable
 
