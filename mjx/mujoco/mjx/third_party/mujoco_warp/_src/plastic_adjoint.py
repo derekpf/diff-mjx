@@ -181,7 +181,7 @@ def _plastic_tendon_vjp(
   tendon_springyield: wp.array2d[float],
   wrap_type: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
@@ -212,7 +212,7 @@ def _plastic_tendon_vjp(
   length = float(0.0)
   if fixed:
     for j in range(tendon_num[tenid]):
-      length += wrap_prm[adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
+      length += wrap_prm[worldid % wrap_prm.shape[0], adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
   else:
     dt = opt_timestep[worldid % opt_timestep.shape[0]]
     length = ten_length_in[worldid, tenid]
@@ -230,7 +230,9 @@ def _plastic_tendon_vjp(
   if fixed:
     for j in range(tendon_num[tenid]):
       qadr = jnt_qposadr[wrap_objid[adr + j]]
-      wp.atomic_add(adj_qpos_out, worldid, qadr, length_bar * wrap_prm[adr + j])  # kernel_analyzer: ignore[atomic]
+      wp.atomic_add(
+        adj_qpos_out, worldid, qadr, length_bar * wrap_prm[worldid % wrap_prm.shape[0], adr + j]
+      )  # kernel_analyzer: ignore[atomic]
   else:
     dt = opt_timestep[worldid % opt_timestep.shape[0]]
     # Residual buffers enter input gradients with a minus sign.

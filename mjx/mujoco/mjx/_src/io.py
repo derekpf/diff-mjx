@@ -250,6 +250,13 @@ def _wp_to_np_type(wp_field: Any, name: str = '') -> Any:
         )
         for i in range(len(wp_field))
     )
+  if isinstance(wp_field, tuple) and isinstance(
+      wp_field[0], mjwp_types.LaneSet
+  ):
+    return tuple(
+        mjxw.types.LaneSet(f.lane.numpy(), f.ancestorid.numpy(), f.group)
+        for f in wp_field
+    )
   if isinstance(wp_field, mjwp_types.BlockDim):
     return mjxw.types.BlockDim(**wp_field.__dict__)
   if isinstance(wp_field, mjwp_types.Callback):

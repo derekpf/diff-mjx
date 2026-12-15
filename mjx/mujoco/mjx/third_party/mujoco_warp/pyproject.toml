@@ -1,12 +1,12 @@
 # Vendored by mujoco/mjx/codegen/vendor_mujoco_warp.sh from
-# git@github.com:derekpf/mjwarp_st.git f1bb135e at commit f1bb135ebfcaee2fb92711a8b35ed852bd41c183.
+# git@github.com:derekpf/mjwarp_st.git f63d2199 at commit f63d2199c763c5dfc7224bdd939b8131c59e9c59.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name="mujoco-warp"
-version = "4.1.0+f1bb135e"
+version = "4.1.0+f63d2199"
 # TODO(team): create a distribution list
 authors = [
     {name = "Newton Developers", email = "mujoco@deepmind.com"},
@@ -30,7 +30,7 @@ requires-python = ">=3.11"
 dependencies = [
     "absl-py",
     "etils[epath]",
-    "mujoco-core>=4.0.0",
+    "mujoco-core>=4.1.0",
     "numpy",
     # Capped until mesh-mesh CCD is checked against Warp 1.20, which reports touching meshes where MuJoCo
     # reports penetration (collision_driver_test.test_mesh_mesh_common_translation); 1.19 passes the suite.
@@ -55,10 +55,10 @@ warp-lang = {index = "nvidia"}
 [project.optional-dependencies]
 # mjwarp-viewer and mjwarp-record
 viewer = [
-    "mujoco-core[rendering]>=4.0.0",
-    "mujoco-studio>=4.0.0",
+    "mujoco-core[rendering]>=4.1.0",
+    "mujoco-studio>=4.1.0",
     # Also a dependency of mujoco-studio.
-    "mujoco-studio-wasm>=4.0.0",
+    "mujoco-studio-wasm>=4.1.0",
     "pillow",
 ]
 dev = [

@@ -65,13 +65,19 @@ def _passive_force(
   spring_on: bool,
   damper_on: bool,
 ):
-  """A tendon's spring and damper force, as smooth._cfrc_ext_spatial_tendon adds them."""
+  """A spatial tendon's spring and damper force, as smooth._cfrc_ext_spatial_tendon adds them."""
   force = float(0.0)
-  if spring_on:
-    x = wp.where(length > upper, length - upper, wp.where(length < lower, length - lower, 0.0))
-    force += -x * util_misc._poly_force(stiffness, spoly, x, 0)
-  if damper_on:
-    force += -velocity * util_misc._poly_force(damping, dpoly, velocity, 1)
+  if lower == 0.0 and upper > 0.0:
+    # A cable's pull-only tension.
+    _cable, force, _spring, _damper, _dtdx, _dtdv = util_misc.tendon_cable(
+      TendonType.SPATIAL, lower, upper, length, velocity, stiffness, spoly, damping, dpoly, not spring_on, not damper_on
+    )
+  else:
+    if spring_on:
+      x = wp.where(length > upper, length - upper, wp.where(length < lower, length - lower, 0.0))
+      force += -x * util_misc._poly_force(stiffness, spoly, x, 0)
+    if damper_on:
+      force += -velocity * util_misc._poly_force(damping, dpoly, velocity, 1)
   return force
 
 
@@ -303,7 +309,7 @@ def _tendon_wrench_vjp(
   tendon_lengthspring: wp.array2d[wp.vec2],
   wrap_type: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   actuator_trntype: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_damping: wp.array2d[float],
@@ -423,7 +429,7 @@ def _tendon_wrench_vjp(
   for j in range(num):
     kind = wrap_type[adr + j]
     if kind == WrapType.PULLEY:
-      inv_divisor = 1.0 / wrap_prm[adr + j]
+      inv_divisor = 1.0 / wrap_prm[worldid % wrap_prm.shape[0], adr + j]
       prevbody = -1
       continue
     if kind == WrapType.SPHERE or kind == WrapType.CYLINDER:
@@ -444,7 +450,7 @@ def _tendon_wrench_vjp(
       gpos = xipos_in[worldid, bodyg] + math.rot_vec_quat(local_g, xiquat_in[worldid, bodyg])
       gquat = math.mul_quat(xiquat_in[worldid, bodyg], local_qg)
       radius = geom_size[worldid % geom_size.shape[0], geom][0]
-      sideid = int(wp.round(wrap_prm[adr + j]))
+      sideid = int(wp.round(wrap_prm[worldid % wrap_prm.shape[0], adr + j]))
       side = wp.vec3(MJ_MAXVAL)
       if sideid >= 0:
         side = site_xpos_in[worldid, sideid]

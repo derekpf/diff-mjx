@@ -66,6 +66,9 @@ else:
     def TileSet(self, *args, **kwargs):  # pylint: disable=invalid-name
       pass
 
+    def LaneSet(self, *args, **kwargs):  # pylint: disable=invalid-name
+      pass
+
     def BlockDim(self, *args, **kwargs):  # pylint: disable=invalid-name
       pass
 

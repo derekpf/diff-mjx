@@ -63,6 +63,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import mat83
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec5
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec6i
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec8
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec12
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import cache_kernel
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import event_scope
 
@@ -1269,8 +1270,12 @@ def _hfield_filter(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   hfield_size: wp.array[wp.vec4],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
@@ -1321,8 +1326,12 @@ def _hfield_filter(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -1378,8 +1387,12 @@ def _hfield_pair_buckets(geomtype1: int, geomtype2: int):
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     hfield_size: wp.array[wp.vec4],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
@@ -1413,8 +1426,12 @@ def _hfield_pair_buckets(geomtype1: int, geomtype2: int):
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       hfield_size,
       mesh_graphvert,
       geom_xpos_in,
@@ -1483,6 +1500,8 @@ def ccd_hfield_kernel_builder(
   def eval_hfield_write_contact(
     # Model:
     opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
@@ -1495,8 +1514,12 @@ def ccd_hfield_kernel_builder(
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
@@ -1565,6 +1588,8 @@ def ccd_hfield_kernel_builder(
     g1, g2 = geoms[0], geoms[1]
     tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+      opt_fricmix,
+      opt_solmix,
       geom_condim,
       geom_priority,
       geom_solref,
@@ -1588,8 +1613,12 @@ def ccd_hfield_kernel_builder(
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       mesh_polynum,
       mesh_polyadr,
       mesh_polynormal,
@@ -1900,6 +1929,8 @@ def ccd_hfield_kernel_builder(
   def ccd_hfield_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
@@ -1914,8 +1945,12 @@ def ccd_hfield_kernel_builder(
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
@@ -1999,8 +2034,12 @@ def ccd_hfield_kernel_builder(
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       hfield_size,
       mesh_graphvert,
       geom_xpos_in,
@@ -2016,6 +2055,8 @@ def ccd_hfield_kernel_builder(
 
     eval_hfield_write_contact(
       opt_ccd_tolerance,
+      opt_fricmix,
+      opt_solmix,
       geom_condim,
       geom_dataid,
       geom_priority,
@@ -2028,8 +2069,12 @@ def ccd_hfield_kernel_builder(
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       mesh_polynum,
       mesh_polyadr,
       mesh_polynormal,
@@ -2116,6 +2161,8 @@ def ccd_kernel_builder(
   def eval_ccd_write_contact(
     # Model:
     opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
@@ -2313,6 +2360,8 @@ def ccd_kernel_builder(
         )
 
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+      opt_fricmix,
+      opt_solmix,
       geom_condim,
       geom_priority,
       geom_solref,
@@ -2388,6 +2437,8 @@ def ccd_kernel_builder(
   def ccd_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
@@ -2402,8 +2453,12 @@ def ccd_kernel_builder(
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
@@ -2499,8 +2554,12 @@ def ccd_kernel_builder(
         mesh_vertadr,
         mesh_vertnum,
         mesh_graphadr,
+        mesh_hullvertadr,
         mesh_vert,
         mesh_graph,
+        mesh_hullblk,
+        mesh_hulledge_vert,
+        mesh_hulledge_id,
         mesh_polynum,
         mesh_polyadr,
         mesh_polynormal,
@@ -2521,6 +2580,8 @@ def ccd_kernel_builder(
 
       eval_ccd_write_contact(
         opt_ccd_tolerance,
+        opt_fricmix,
+        opt_solmix,
         geom_condim,
         geom_priority,
         geom_solref,
@@ -2703,7 +2764,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     d.nacon,
   ]
 
-  # Launch heightfield collision kernels (no multiccd args, 72 args total)
+  # Launch heightfield collision kernels (no multiccd args, 74 args total)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
@@ -2723,8 +2784,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.mesh_vertadr,
           m.mesh_vertnum,
           m.mesh_graphadr,
+          m.mesh_hullvertadr,
           m.mesh_vert,
           m.mesh_graph,
+          m.mesh_hullblk,
+          m.mesh_hulledge_vert,
+          m.mesh_hulledge_id,
           m.hfield_size,
           m.pair_margin,
           m.pair_gap,
@@ -2748,6 +2813,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         block_dim=m.block_dim.hfield_ccd,
         inputs=[
           m.opt.ccd_tolerance,
+          m.opt.fricmix,
+          m.opt.solmix,
           m.geom_condim,
           m.geom_dataid,
           m.geom_priority,
@@ -2762,8 +2829,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.mesh_vertadr,
           m.mesh_vertnum,
           m.mesh_graphadr,
+          m.mesh_hullvertadr,
           m.mesh_vert,
           m.mesh_graph,
+          m.mesh_hullblk,
+          m.mesh_hulledge_vert,
+          m.mesh_hulledge_id,
           m.mesh_polynum,
           m.mesh_polyadr,
           m.mesh_polynormal,
@@ -2833,6 +2904,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         block_dim=m.block_dim.convex_ccd,
         inputs=[
           m.opt.ccd_tolerance,
+          m.opt.fricmix,
+          m.opt.solmix,
           m.geom_type,
           m.geom_condim,
           m.geom_dataid,
@@ -2847,8 +2920,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.mesh_vertadr,
           m.mesh_vertnum,
           m.mesh_graphadr,
+          m.mesh_hullvertadr,
           m.mesh_vert,
           m.mesh_graph,
+          m.mesh_hullblk,
+          m.mesh_hulledge_vert,
+          m.mesh_hulledge_id,
           m.mesh_polynum,
           m.mesh_polyadr,
           m.mesh_polynormal,

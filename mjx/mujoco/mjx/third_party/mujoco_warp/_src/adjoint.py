@@ -49,6 +49,7 @@ from mujoco.mjx.third_party.mujoco_warp._src import sleep_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src import smooth
 from mujoco.mjx.third_party.mujoco_warp._src import smooth_flex_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco.mjx.third_party.mujoco_warp._src import smooth_tendon_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src import solver
 from mujoco.mjx.third_party.mujoco_warp._src import tendon_armature_adjoint
 from mujoco.mjx.third_party.mujoco_warp._src import transmission_adjoint
@@ -143,6 +144,8 @@ def _inspect_model(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
           unsupported_parameters.add("body_ipos")
         if not np.isin(np.arange(adr + 3, row + 1), columns).all():
           unsupported_parameters.add("body_iquat")
+  if m.wrap_chain_adr.size and m.max_wrap_chain > smooth_tendon_adjoint.CHAIN_MAX:
+    reasons.append(f"tendon wrapping chains of more than {smooth_tendon_adjoint.CHAIN_MAX} geoms")
   if m.nactuator:
     trntype = m.actuator_trntype.numpy()
     gaintype = m.actuator_gaintype.numpy()
@@ -815,10 +818,7 @@ _REPLAY_FIELDS = (
 # constraint forces and states of the Hessian rebuild, the overflow flags of the solver runs, and
 # the acceleration the flex replays' vertex gathers read.
 _SCRATCH_FIELDS = frozenset(
-  _REPLAY_FIELDS
-  + ("cvel", "cdof_dot", "actuator_velocity")
-  + ("qpos", "qvel", "efc.force", "efc.state")
-  + ("overflow", "qacc")
+  _REPLAY_FIELDS + ("cvel", "cdof_dot", "actuator_velocity") + ("qpos", "qvel", "efc.force", "efc.state") + ("overflow", "qacc")
 )
 
 

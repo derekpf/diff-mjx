@@ -43,6 +43,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import OverflowType
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat43
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec5
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec10
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec12
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"enable_backward": True})
@@ -369,8 +370,12 @@ def _prepare_features(rigid: bool):
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
     mesh_polyvertadr: wp.array[int],
@@ -457,8 +462,12 @@ def _prepare_features(rigid: bool):
         g0.vertadr = mesh_vertadr[mesh]
         g0.vertnum = mesh_vertnum[mesh]
         g0.graphadr = mesh_graphadr[mesh]
+        g0.hullvertadr = mesh_hullvertadr[mesh]
         g0.vert = mesh_vert
         g0.graph = mesh_graph
+        g0.hullblk = mesh_hullblk
+        g0.hulledge_vert = mesh_hulledge_vert
+        g0.hulledge_id = mesh_hulledge_id
         g0.mesh_polyadr = mesh_polyadr[mesh]
         g0.mesh_polyvertnum = mesh_polyvertnum
         g0.mesh_polynormal = mesh_polynormal
@@ -622,8 +631,12 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.mesh_vertadr,
         m.mesh_vertnum,
         m.mesh_graphadr,
+        m.mesh_hullvertadr,
         m.mesh_vert,
         m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
         m.mesh_polyadr,
         m.mesh_polynormal,
         m.mesh_polyvertadr,
@@ -675,6 +688,8 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
 @wp.kernel
 def _material_contract(
   # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
@@ -717,6 +732,8 @@ def _material_contract(
     if flex[0] != flex[1]:
       margin = flex_margin[flex[0]] + flex_margin[flex[1]]
   _dim, _gap, mixed_ref, mixed_imp, mixed_friction = collision_flex._mix_flex_contact_params(
+    opt_fricmix,
+    opt_solmix,
     3,
     priority,
     ref,
@@ -1347,6 +1364,7 @@ def _residual(
     flex_celladr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
     flex_elemadr: wp.array[int],
     flex_elemnum: wp.array[int],
     flex_elemdataadr: wp.array[int],
@@ -1355,6 +1373,8 @@ def _residual(
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
+    flexvert_weight0: wp.array[float],
+    flexelem_weight0: wp.array[float],
     flex_vert0: wp.array[wp.vec3],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
@@ -1404,6 +1424,8 @@ def _residual(
     noslip_v_in: wp.array2d[float],
     noslip_Jw_in: wp.array2d[float],
     noslip_s_in: wp.array2d[float],
+    flex_contact_scale_in: wp.array2d[float],
+    con_mult_in: wp.array[int],
     # Out:
     res_qvel_out: wp.array2d[float],
     res_cdof_out: wp.array2d[wp.spatial_vector],
@@ -1830,12 +1852,17 @@ def _residual(
         geom_bodyid,
         flex_dim,
         flex_vertadr,
+        flex_vertnum,
+        flex_elemadr,
         flex_elemdataadr,
         flex_vertbodyid,
         flex_elem,
+        flexvert_weight0,
+        flexelem_weight0,
         M_rownnz,
         M_rowadr,
         M_in,
+        flex_contact_scale_in,
         world,
         geom[0],
         geom[1],
@@ -1845,6 +1872,7 @@ def _residual(
         elem[1],
         vert[0],
         vert[1],
+        con_mult_in[cid],
       )
       if stiffness <= 0.0:
         return
@@ -2078,6 +2106,11 @@ def _residual(
 
 
 def _residual_inputs(m: Model, d: Data, efc_state: wp.array, lam: wp.array, force_bar: wp.array, noslip=(None,) * 4):
+  # The passive contacts' stiffness inputs, as passive.build_efm_contact computes them.
+  if passive.flex_passive_contact(m) and d.naconmax > 0:
+    stiffness = passive.flex_contact_stiffness_inputs(m, d)
+  else:
+    stiffness = (wp.empty((d.nworld, 0), dtype=float), wp.empty(0, dtype=int))
   return [
     m.opt.timestep,
     m.opt.disableflags,
@@ -2099,6 +2132,7 @@ def _residual_inputs(m: Model, d: Data, efc_state: wp.array, lam: wp.array, forc
     m.flex_celladr,
     m.flex_nodeadr,
     m.flex_vertadr,
+    m.flex_vertnum,
     m.flex_elemadr,
     m.flex_elemnum,
     m.flex_elemdataadr,
@@ -2107,6 +2141,8 @@ def _residual_inputs(m: Model, d: Data, efc_state: wp.array, lam: wp.array, forc
     m.flex_vertbodyid,
     m.flex_cellempty,
     m.flex_elem,
+    m.flexvert_weight0,
+    m.flexelem_weight0,
     m.flex_vert0,
     m.M_rownnz,
     m.M_rowadr,
@@ -2151,6 +2187,7 @@ def _residual_inputs(m: Model, d: Data, efc_state: wp.array, lam: wp.array, forc
     m.opt.cone == ConeType.ELLIPTIC,
     force_bar,
     *noslip,
+    *stiffness,
   ]
 
 
@@ -2196,7 +2233,8 @@ def _launch_residual(m: Model, d: Data, mode: int, inputs: list, bc: BackwardCon
       "flex_friction",
       "flex_margin",
     )
-    pairs = [
+    pairs = [(m.opt.fricmix, None), (m.opt.solmix, None)]
+    pairs += [
       (getattr(m, name), getattr(m, name).grad if name in PARAMETER_FIELDS + ("geom_friction",) else None) for name in names
     ]
     pairs += [(value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)]
@@ -2297,15 +2335,8 @@ def _primitive_geometry(
         if error < best:
           chosen, best = i, error
     return distances[chosen], points[chosen], normals[chosen]
-  if kind == GeomType.BOX:
-    box_distances, box_points, box_normals = collision_primitive_core.box_triangle(pos, rotation, size, a, b, c, radius, margin)
-    chosen, best = int(0), float(1.0e30)
-    for i in range(11):
-      if box_distances[i] < margin:
-        error = wp.length_sq(box_points[i] - reference)
-        if error < best:
-          chosen, best = i, error
-    return box_distances[chosen], box_points[chosen], box_normals[chosen]
+  # Boxes too: their triangle contacts come from collision_primitive_core's staged SAT and clipping
+  # (box_triangle_sat and the stages after it), whose loops the reverse does not replay.
   return wp.nan, wp.vec3(wp.nan), wp.vec3(wp.nan)
 
 

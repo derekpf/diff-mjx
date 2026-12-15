@@ -78,7 +78,6 @@ def _collision_shim(
     flex_elemnum: wp.array[int],
     flex_friction: wp.array[wp.vec3],
     flex_gap: wp.array[float],
-    flex_interp: wp.array[int],
     flex_margin: wp.array[float],
     flex_passive: wp.array[int],
     flex_plasticadr: wp.array[int],
@@ -141,6 +140,10 @@ def _collision_shim(
     mesh_graph: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_graphvert: wp.array[wp.vec3],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_hulledge_vert: wp.array[mjwp_types.vec12],
+    mesh_hullvertadr: wp.array[int],
     mesh_octadr: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polymap: wp.array[int],
@@ -196,9 +199,11 @@ def _collision_shim(
     opt__deterministic: int,
     opt__disableflags: int,
     opt__enableflags: int,
+    opt__fricmix: int,
     opt__integrator: int,
     opt__sdf_initpoints: int,
     opt__sdf_iterations: int,
+    opt__solmix: int,
     opt__timestep: wp.array[float],
     opt__warn_overflow: int,
     # Data
@@ -280,7 +285,6 @@ def _collision_shim(
   _m.flex_elemnum = flex_elemnum
   _m.flex_friction = flex_friction
   _m.flex_gap = flex_gap
-  _m.flex_interp = flex_interp
   _m.flex_margin = flex_margin
   _m.flex_passive = flex_passive
   _m.flex_plasticadr = flex_plasticadr
@@ -343,6 +347,10 @@ def _collision_shim(
   _m.mesh_graph = mesh_graph
   _m.mesh_graphadr = mesh_graphadr
   _m.mesh_graphvert = mesh_graphvert
+  _m.mesh_hullblk = mesh_hullblk
+  _m.mesh_hulledge_id = mesh_hulledge_id
+  _m.mesh_hulledge_vert = mesh_hulledge_vert
+  _m.mesh_hullvertadr = mesh_hullvertadr
   _m.mesh_octadr = mesh_octadr
   _m.mesh_polyadr = mesh_polyadr
   _m.mesh_polymap = mesh_polymap
@@ -385,9 +393,11 @@ def _collision_shim(
   _m.opt.deterministic = opt__deterministic
   _m.opt.disableflags = opt__disableflags
   _m.opt.enableflags = opt__enableflags
+  _m.opt.fricmix = opt__fricmix
   _m.opt.integrator = opt__integrator
   _m.opt.sdf_initpoints = opt__sdf_initpoints
   _m.opt.sdf_iterations = opt__sdf_iterations
+  _m.opt.solmix = opt__solmix
   _m.opt.timestep = opt__timestep
   _m.opt.warn_overflow = opt__warn_overflow
   _m.pair_adhesion = pair_adhesion
@@ -644,7 +654,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m._impl.flex_elemnum,
       m._impl.flex_friction,
       m._impl.flex_gap,
-      m.flex_interp,
       m._impl.flex_margin,
       m._impl.flex_passive,
       m._impl.flex_plasticadr,
@@ -707,6 +716,10 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m.mesh_graph,
       m.mesh_graphadr,
       m._impl.mesh_graphvert,
+      m._impl.mesh_hullblk,
+      m._impl.mesh_hulledge_id,
+      m._impl.mesh_hulledge_vert,
+      m._impl.mesh_hullvertadr,
       m.mesh_octadr,
       m._impl.mesh_polyadr,
       m._impl.mesh_polymap,
@@ -762,9 +775,11 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.deterministic,
       m.opt.disableflags,
       m.opt.enableflags,
+      m.opt.fricmix,
       m.opt.integrator,
       m.opt._impl.sdf_initpoints,
       m.opt._impl.sdf_iterations,
+      m.opt.solmix,
       m.opt.timestep,
       m.opt._impl.warn_overflow,
       d._impl.naccdmax,

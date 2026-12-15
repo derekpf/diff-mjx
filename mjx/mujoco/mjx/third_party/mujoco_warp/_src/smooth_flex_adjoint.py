@@ -112,6 +112,10 @@ def model_reasons(m: Model) -> tuple[str, ...]:
         # (passive._eval_rod_chains, _rod_contract) read every record as a single hinge.
         reasons.append("twisting rods (1D flexes with bending) with hinge pair records")
         break
+  if np.any((dim == 2) & (m.flex_interp.numpy() == 0) & (m.flex_bendingadr.numpy() >= 0)):
+    # The edge-bending reverse reads the 17-float stencils that MuJoCo 4.1.1's CR1 shell bending
+    # replaced (passive._flex_bending).
+    reasons.append("2D flex bending")
   if m.has_flex_snh:
     # Its damping and metric are its SVD-based projected Hessian, which has no reverse.
     reasons.append("stable Neo-Hookean elasticity")
@@ -808,7 +812,7 @@ def _discrete_bend_contract(
   if base < 0 or flap[1] < 0:
     return
   adr = base + 17 * (edgeid - flex_edgeadr[f])
-  if not passive.flex_bend_convex(flex_bending, adr):
+  if not _bend_convex(flex_bending, adr):
     return
   h = opt_timestep[w % opt_timestep.shape[0]]
   spring = not (opt_disableflags & DisableBit.SPRING)
@@ -827,6 +831,14 @@ def _discrete_bend_contract(
       rate = scale_acc * xacc[w, vertex] + scale_vel * xvel[w, vertex]
       value += flex_bending[adr + 4 * i + j] * wp.dot(lam, rate)
   phi_out[w, edgeid] = value
+
+
+@wp.func
+def _bend_convex(flex_bending: wp.array[float], bend_offset: int) -> bool:
+  """Whether the edge bending stencil is convex: trace(s * c * c') >= 0."""
+  trace = flex_bending[bend_offset] + flex_bending[bend_offset + 5]
+  trace += flex_bending[bend_offset + 10] + flex_bending[bend_offset + 15]
+  return trace >= 0.0
 
 
 @wp.func

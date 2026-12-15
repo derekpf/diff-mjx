@@ -70,6 +70,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import ObjType
 from mujoco.mjx.third_party.mujoco_warp._src.types import SensorType
 from mujoco.mjx.third_party.mujoco_warp._src.types import TendonType
 from mujoco.mjx.third_party.mujoco_warp._src.types import TrnType
+from mujoco.mjx.third_party.mujoco_warp._src.types import WrapType
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec5
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec6
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec10
@@ -195,6 +196,7 @@ def sensor_flags(m: Model) -> SensorFlags:
     m.jnt_type,
     m.cam_mode,
     m.tendon_type,
+    m.wrap_type,
   )
   return model_cache.cached(_FLAGS, arrays, lambda: _compute_flags(m))
 
@@ -220,6 +222,10 @@ def _compute_flags(m: Model) -> SensorFlags:
 
   def has(*types):
     return bool(np.isin(sensor_type, [int(t) for t in types]).any())
+
+  if has(*_FORCE_SENSORS) and (m.wrap_chain_adr.size or np.any(m.wrap_type.numpy() == WrapType.SPOOL)):
+    # tendon_force_adjoint's path walk takes one wrapped geom between two sites at a time.
+    reasons += ("FORCE and TORQUE sensors with tendons wrapping spools or chains of geoms",)
 
   contact = sensor_type == SensorType.CONTACT
   history = bool(m.nhistory and np.any(m.sensor_history.numpy()[..., 0] > 0))

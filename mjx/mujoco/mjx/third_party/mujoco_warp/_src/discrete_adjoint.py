@@ -53,6 +53,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import DynType
 from mujoco.mjx.third_party.mujoco_warp._src.types import GainType
 from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
+from mujoco.mjx.third_party.mujoco_warp._src.types import TendonType
 from mujoco.mjx.third_party.mujoco_warp._src.types import TrnType
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat66
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec6
@@ -262,23 +263,42 @@ def _tendon_contract(
   velocity: float,
   projection: float,
   acceleration: float,
+  spatial: bool,
 ):
   """Lam . ((h^2 k + h b) J (J . qacc) + h k v J) for a tendon, as derivative._eff_tendon_shift.
 
-  projection is lam . J, acceleration J . qacc and velocity J . qvel.
+  projection is lam . J, acceleration J . qacc and velocity J . qvel. A cable's k and b are its
+  tension's slopes.
   """
   k = float(0.0)
-  if spring:
-    x = float(0.0)
-    if length > upper:
-      x = length - upper
-    elif length < lower:
-      x = length - lower
-    if x != 0.0:
-      k = _stiffness_slope(stiffness, stiffness_poly, x)
   b = float(0.0)
-  if damper:
-    b = wp.max(0.0, util_misc._poly_force_deriv(damping, damping_poly, velocity, 1))
+  if spatial and lower == 0.0 and upper > 0.0:
+    _cable, _force, _spring, _damper, dtdx, dtdv = util_misc.tendon_cable(
+      TendonType.SPATIAL,
+      lower,
+      upper,
+      length,
+      velocity,
+      stiffness,
+      stiffness_poly,
+      damping,
+      damping_poly,
+      not spring,
+      not damper,
+    )
+    k = wp.max(0.0, dtdx)
+    b = wp.max(0.0, dtdv)
+  else:
+    if spring:
+      x = float(0.0)
+      if length > upper:
+        x = length - upper
+      elif length < lower:
+        x = length - lower
+      if x != 0.0:
+        k = _stiffness_slope(stiffness, stiffness_poly, x)
+    if damper:
+      b = wp.max(0.0, util_misc._poly_force_deriv(damping, damping_poly, velocity, 1))
   return (h * h * k + h * b) * projection * acceleration + h * k * velocity * projection
 
 
@@ -287,6 +307,7 @@ def _tendon_vjp(
   # Model:
   opt_timestep: wp.array[float],
   opt_disableflags: int,
+  tendon_type: wp.array[int],
   tendon_actuatorid: wp.array[int],
   tendon_plasticadr: wp.array[int],
   ten_J_rownnz: wp.array[int],
@@ -367,6 +388,7 @@ def _tendon_vjp(
     velocity,
     projection,
     acceleration,
+    tendon_type[tenid] == TendonType.SPATIAL,
   )
   res_ten_length_out[worldid, tenid] += grads[0]
   if padr >= 0:
@@ -1214,6 +1236,7 @@ def residual_backward(m: Model, d_bwd: Data, lam: wp.array, bc: BackwardContext)
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
+        m.tendon_type,
         m.tendon_actuatorid,
         m.tendon_plasticadr,
         m.ten_J_rownnz,

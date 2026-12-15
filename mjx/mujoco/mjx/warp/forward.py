@@ -152,20 +152,6 @@ def _forward_shim(
     dof_solref: wp.array2d[wp.vec2],
     dof_subtreenum: wp.array[int],
     dof_treeid: wp.array[int],
-    efm0_A_inv: wp.array2d[float],
-    efm0_K_s_colind: wp.array[int],
-    efm0_K_s_rowadr: wp.array[int],
-    efm0_K_s_rownnz: wp.array[int],
-    efm0_K_s_val: wp.array[float],
-    efm0_L: wp.array[float],
-    efm0_L_colind: wp.array[int],
-    efm0_L_rowadr: wp.array[int],
-    efm0_L_rownnz: wp.array[int],
-    efm0_active: bool,
-    efm0_disjoint_trees: bool,
-    efm0_dofid: wp.array[int],
-    efm0_s_dofid: wp.array[int],
-    efm0_s_flexid: wp.array[int],
     efm_BT_adr: wp.array[int],
     efm_BT_off: wp.array[int],
     efm_BT_row: wp.array[int],
@@ -182,10 +168,14 @@ def _forward_shim(
     efm_chol_active: bool,
     efm_con_max_dof: int,
     efm_con_stride: int,
+    efm_dof2blk: wp.array[int],
     efm_dofid: wp.array[int],
     efm_general_csr: bool,
     efm_max_chain: int,
     efm_prec_exact: bool,
+    efm_tree_id: wp.array[int],
+    efm_tree_off: wp.array[int],
+    efm_tree_row_off: int,
     eq_connect_adr: wp.array[int],
     eq_data: wp.array2d[mjwp_types.vec12],
     eq_flex_adr: wp.array[int],
@@ -291,9 +281,11 @@ def _forward_shim(
     flexedge_invweight0: wp.array[float],
     flexedge_length0: wp.array[float],
     flexedge_rigid: wp.array[bool],
+    flexelem_weight0: wp.array[float],
     flexstrain_J_colind: wp.array[int],
     flexstrain_J_rowadr: wp.array[int],
     flexstrain_J_rownnz: wp.array[int],
+    flexvert_weight0: wp.array[float],
     flg_adhesion: bool,
     flg_gravcomp: wp.array[int],
     flg_surfacevel: bool,
@@ -366,6 +358,7 @@ def _forward_shim(
     jnt_stiffness: wp.array2d[float],
     jnt_stiffnesspoly: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
+    kinematics_lanes: tuple[mjwp_types.LaneSet, ...],
     light_bodyid: wp.array[int],
     light_dir: wp.array2d[wp.vec3],
     light_dir0: wp.array2d[wp.vec3],
@@ -377,11 +370,16 @@ def _forward_shim(
     mat_rgba: wp.array2d[wp.vec4],
     max_efc_J_rownnz: int,
     max_ten_J_rownnz: int,
+    max_wrap_chain: int,
     mesh_face: wp.array[wp.vec3i],
     mesh_faceadr: wp.array[int],
     mesh_graph: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_graphvert: wp.array[wp.vec3],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_hulledge_vert: wp.array[mjwp_types.vec12],
+    mesh_hullvertadr: wp.array[int],
     mesh_normal: wp.array[wp.vec3],
     mesh_normaladr: wp.array[int],
     mesh_normalnum: wp.array[int],
@@ -411,9 +409,10 @@ def _forward_shim(
     nbvhdynamic: int,
     nbvhstatic: int,
     ncam: int,
-    nefm0dof: int,
     nefmK: int,
     nefmL: int,
+    nefm_tree_blk: int,
+    nefm_tree_val: int,
     nefmdof: int,
     neq: int,
     nflex: int,
@@ -557,11 +556,12 @@ def _forward_shim(
     tree_dofnum: wp.array[int],
     tree_sleep_policy: wp.array2d[int],
     weld_tactile_id: wp.array[int],
+    wrap_chain_adr: wp.array[int],
     wrap_geom_adr: wp.array[int],
     wrap_geom_lca: wp.array[wp.vec3i],
     wrap_jnt_adr: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     wrap_pulley_scale: wp.array[float],
     wrap_site_pair_adr: wp.array[int],
     wrap_site_pair_lca: wp.array[int],
@@ -577,6 +577,7 @@ def _forward_shim(
     opt__disableactuator: int,
     opt__disableflags: int,
     opt__enableflags: int,
+    opt__fricmix: int,
     opt__graph_conditional: bool,
     opt__gravity: wp.array[wp.vec3],
     opt__impratio_invsqrt: wp.array[float],
@@ -592,6 +593,7 @@ def _forward_shim(
     opt__run_rne_postconstraint: bool,
     opt__sdf_initpoints: int,
     opt__sdf_iterations: int,
+    opt__solmix: int,
     opt__solver: int,
     opt__timestep: wp.array[float],
     opt__tolerance: wp.array[float],
@@ -910,20 +912,6 @@ def _forward_shim(
   _m.dof_solref = dof_solref
   _m.dof_subtreenum = dof_subtreenum
   _m.dof_treeid = dof_treeid
-  _m.efm0_A_inv = efm0_A_inv
-  _m.efm0_K_s_colind = efm0_K_s_colind
-  _m.efm0_K_s_rowadr = efm0_K_s_rowadr
-  _m.efm0_K_s_rownnz = efm0_K_s_rownnz
-  _m.efm0_K_s_val = efm0_K_s_val
-  _m.efm0_L = efm0_L
-  _m.efm0_L_colind = efm0_L_colind
-  _m.efm0_L_rowadr = efm0_L_rowadr
-  _m.efm0_L_rownnz = efm0_L_rownnz
-  _m.efm0_active = efm0_active
-  _m.efm0_disjoint_trees = efm0_disjoint_trees
-  _m.efm0_dofid = efm0_dofid
-  _m.efm0_s_dofid = efm0_s_dofid
-  _m.efm0_s_flexid = efm0_s_flexid
   _m.efm_BT_adr = efm_BT_adr
   _m.efm_BT_off = efm_BT_off
   _m.efm_BT_row = efm_BT_row
@@ -940,10 +928,14 @@ def _forward_shim(
   _m.efm_chol_active = efm_chol_active
   _m.efm_con_max_dof = efm_con_max_dof
   _m.efm_con_stride = efm_con_stride
+  _m.efm_dof2blk = efm_dof2blk
   _m.efm_dofid = efm_dofid
   _m.efm_general_csr = efm_general_csr
   _m.efm_max_chain = efm_max_chain
   _m.efm_prec_exact = efm_prec_exact
+  _m.efm_tree_id = efm_tree_id
+  _m.efm_tree_off = efm_tree_off
+  _m.efm_tree_row_off = efm_tree_row_off
   _m.eq_connect_adr = eq_connect_adr
   _m.eq_data = eq_data
   _m.eq_flex_adr = eq_flex_adr
@@ -1049,9 +1041,11 @@ def _forward_shim(
   _m.flexedge_invweight0 = flexedge_invweight0
   _m.flexedge_length0 = flexedge_length0
   _m.flexedge_rigid = flexedge_rigid
+  _m.flexelem_weight0 = flexelem_weight0
   _m.flexstrain_J_colind = flexstrain_J_colind
   _m.flexstrain_J_rowadr = flexstrain_J_rowadr
   _m.flexstrain_J_rownnz = flexstrain_J_rownnz
+  _m.flexvert_weight0 = flexvert_weight0
   _m.flg_adhesion = flg_adhesion
   _m.flg_gravcomp = flg_gravcomp
   _m.flg_surfacevel = flg_surfacevel
@@ -1124,6 +1118,7 @@ def _forward_shim(
   _m.jnt_stiffness = jnt_stiffness
   _m.jnt_stiffnesspoly = jnt_stiffnesspoly
   _m.jnt_type = jnt_type
+  _m.kinematics_lanes = kinematics_lanes
   _m.light_bodyid = light_bodyid
   _m.light_dir = light_dir
   _m.light_dir0 = light_dir0
@@ -1135,11 +1130,16 @@ def _forward_shim(
   _m.mat_rgba = mat_rgba
   _m.max_efc_J_rownnz = max_efc_J_rownnz
   _m.max_ten_J_rownnz = max_ten_J_rownnz
+  _m.max_wrap_chain = max_wrap_chain
   _m.mesh_face = mesh_face
   _m.mesh_faceadr = mesh_faceadr
   _m.mesh_graph = mesh_graph
   _m.mesh_graphadr = mesh_graphadr
   _m.mesh_graphvert = mesh_graphvert
+  _m.mesh_hullblk = mesh_hullblk
+  _m.mesh_hulledge_id = mesh_hulledge_id
+  _m.mesh_hulledge_vert = mesh_hulledge_vert
+  _m.mesh_hullvertadr = mesh_hullvertadr
   _m.mesh_normal = mesh_normal
   _m.mesh_normaladr = mesh_normaladr
   _m.mesh_normalnum = mesh_normalnum
@@ -1169,9 +1169,10 @@ def _forward_shim(
   _m.nbvhdynamic = nbvhdynamic
   _m.nbvhstatic = nbvhstatic
   _m.ncam = ncam
-  _m.nefm0dof = nefm0dof
   _m.nefmK = nefmK
   _m.nefmL = nefmL
+  _m.nefm_tree_blk = nefm_tree_blk
+  _m.nefm_tree_val = nefm_tree_val
   _m.nefmdof = nefmdof
   _m.neq = neq
   _m.nflex = nflex
@@ -1227,6 +1228,7 @@ def _forward_shim(
   _m.opt.disableactuator = opt__disableactuator
   _m.opt.disableflags = opt__disableflags
   _m.opt.enableflags = opt__enableflags
+  _m.opt.fricmix = opt__fricmix
   _m.opt.graph_conditional = opt__graph_conditional
   _m.opt.gravity = opt__gravity
   _m.opt.impratio_invsqrt = opt__impratio_invsqrt
@@ -1242,6 +1244,7 @@ def _forward_shim(
   _m.opt.run_rne_postconstraint = opt__run_rne_postconstraint
   _m.opt.sdf_initpoints = opt__sdf_initpoints
   _m.opt.sdf_iterations = opt__sdf_iterations
+  _m.opt.solmix = opt__solmix
   _m.opt.solver = opt__solver
   _m.opt.timestep = opt__timestep
   _m.opt.tolerance = opt__tolerance
@@ -1347,6 +1350,7 @@ def _forward_shim(
   _m.tree_dofnum = tree_dofnum
   _m.tree_sleep_policy = tree_sleep_policy
   _m.weld_tactile_id = weld_tactile_id
+  _m.wrap_chain_adr = wrap_chain_adr
   _m.wrap_geom_adr = wrap_geom_adr
   _m.wrap_geom_lca = wrap_geom_lca
   _m.wrap_jnt_adr = wrap_jnt_adr
@@ -2535,20 +2539,6 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.dof_solref,
       m._impl.dof_subtreenum,
       m.dof_treeid,
-      m._impl.efm0_A_inv,
-      m._impl.efm0_K_s_colind,
-      m._impl.efm0_K_s_rowadr,
-      m._impl.efm0_K_s_rownnz,
-      m._impl.efm0_K_s_val,
-      m._impl.efm0_L,
-      m._impl.efm0_L_colind,
-      m._impl.efm0_L_rowadr,
-      m._impl.efm0_L_rownnz,
-      m._impl.efm0_active,
-      m._impl.efm0_disjoint_trees,
-      m._impl.efm0_dofid,
-      m._impl.efm0_s_dofid,
-      m._impl.efm0_s_flexid,
       m._impl.efm_BT_adr,
       m._impl.efm_BT_off,
       m._impl.efm_BT_row,
@@ -2565,10 +2555,14 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.efm_chol_active,
       m._impl.efm_con_max_dof,
       m._impl.efm_con_stride,
+      m._impl.efm_dof2blk,
       m._impl.efm_dofid,
       m._impl.efm_general_csr,
       m._impl.efm_max_chain,
       m._impl.efm_prec_exact,
+      m._impl.efm_tree_id,
+      m._impl.efm_tree_off,
+      m._impl.efm_tree_row_off,
       m._impl.eq_connect_adr,
       m.eq_data,
       m._impl.eq_flex_adr,
@@ -2674,9 +2668,11 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.flexedge_invweight0,
       m._impl.flexedge_length0,
       m._impl.flexedge_rigid,
+      m._impl.flexelem_weight0,
       m._impl.flexstrain_J_colind,
       m._impl.flexstrain_J_rowadr,
       m._impl.flexstrain_J_rownnz,
+      m._impl.flexvert_weight0,
       m._impl.flg_adhesion,
       jax.numpy.full((1,), m.flg_gravcomp, dtype=jax.numpy.int32),
       m.flg_surfacevel,
@@ -2749,6 +2745,7 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.jnt_stiffness,
       m.jnt_stiffnesspoly,
       m.jnt_type,
+      m._impl.kinematics_lanes,
       m._impl.light_bodyid,
       m.light_dir,
       m.light_dir0,
@@ -2760,11 +2757,16 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.mat_rgba,
       m._impl.max_efc_J_rownnz,
       m._impl.max_ten_J_rownnz,
+      m._impl.max_wrap_chain,
       m.mesh_face,
       m.mesh_faceadr,
       m.mesh_graph,
       m.mesh_graphadr,
       m._impl.mesh_graphvert,
+      m._impl.mesh_hullblk,
+      m._impl.mesh_hulledge_id,
+      m._impl.mesh_hulledge_vert,
+      m._impl.mesh_hullvertadr,
       m.mesh_normal,
       m.mesh_normaladr,
       m.mesh_normalnum,
@@ -2794,9 +2796,10 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.nbvhdynamic,
       m._impl.nbvhstatic,
       m.ncam,
-      m._impl.nefm0dof,
       m._impl.nefmK,
       m._impl.nefmL,
+      m._impl.nefm_tree_blk,
+      m._impl.nefm_tree_val,
       m._impl.nefmdof,
       m.neq,
       m.nflex,
@@ -2940,11 +2943,12 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.tree_dofnum,
       m._impl.tree_sleep_policy,
       m._impl.weld_tactile_id,
+      m._impl.wrap_chain_adr,
       m._impl.wrap_geom_adr,
       m._impl.wrap_geom_lca,
       m._impl.wrap_jnt_adr,
       m.wrap_objid,
-      m.wrap_prm,
+      jax.numpy.expand_dims(m.wrap_prm, 0),
       m._impl.wrap_pulley_scale,
       m._impl.wrap_site_pair_adr,
       m._impl.wrap_site_pair_lca,
@@ -2960,6 +2964,7 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.disableactuator,
       m.opt.disableflags,
       m.opt.enableflags,
+      m.opt.fricmix,
       m.opt._impl.graph_conditional,
       m.opt.gravity,
       m.opt._impl.impratio_invsqrt,
@@ -2975,6 +2980,7 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.run_rne_postconstraint,
       m.opt._impl.sdf_initpoints,
       m.opt._impl.sdf_iterations,
+      m.opt.solmix,
       m.opt.solver,
       m.opt.timestep,
       m.opt.tolerance,
@@ -3495,20 +3501,6 @@ def _step_shim(
     dof_solref: wp.array2d[wp.vec2],
     dof_subtreenum: wp.array[int],
     dof_treeid: wp.array[int],
-    efm0_A_inv: wp.array2d[float],
-    efm0_K_s_colind: wp.array[int],
-    efm0_K_s_rowadr: wp.array[int],
-    efm0_K_s_rownnz: wp.array[int],
-    efm0_K_s_val: wp.array[float],
-    efm0_L: wp.array[float],
-    efm0_L_colind: wp.array[int],
-    efm0_L_rowadr: wp.array[int],
-    efm0_L_rownnz: wp.array[int],
-    efm0_active: bool,
-    efm0_disjoint_trees: bool,
-    efm0_dofid: wp.array[int],
-    efm0_s_dofid: wp.array[int],
-    efm0_s_flexid: wp.array[int],
     efm_BT_adr: wp.array[int],
     efm_BT_off: wp.array[int],
     efm_BT_row: wp.array[int],
@@ -3525,10 +3517,14 @@ def _step_shim(
     efm_chol_active: bool,
     efm_con_max_dof: int,
     efm_con_stride: int,
+    efm_dof2blk: wp.array[int],
     efm_dofid: wp.array[int],
     efm_general_csr: bool,
     efm_max_chain: int,
     efm_prec_exact: bool,
+    efm_tree_id: wp.array[int],
+    efm_tree_off: wp.array[int],
+    efm_tree_row_off: int,
     eq_connect_adr: wp.array[int],
     eq_data: wp.array2d[mjwp_types.vec12],
     eq_flex_adr: wp.array[int],
@@ -3635,9 +3631,11 @@ def _step_shim(
     flexedge_invweight0: wp.array[float],
     flexedge_length0: wp.array[float],
     flexedge_rigid: wp.array[bool],
+    flexelem_weight0: wp.array[float],
     flexstrain_J_colind: wp.array[int],
     flexstrain_J_rowadr: wp.array[int],
     flexstrain_J_rownnz: wp.array[int],
+    flexvert_weight0: wp.array[float],
     flg_adhesion: bool,
     flg_gravcomp: wp.array[int],
     flg_surfacevel: bool,
@@ -3716,6 +3714,7 @@ def _step_shim(
     jnt_stiffness: wp.array2d[float],
     jnt_stiffnesspoly: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
+    kinematics_lanes: tuple[mjwp_types.LaneSet, ...],
     light_bodyid: wp.array[int],
     light_dir: wp.array2d[wp.vec3],
     light_dir0: wp.array2d[wp.vec3],
@@ -3728,11 +3727,16 @@ def _step_shim(
     mat_rgba: wp.array2d[wp.vec4],
     max_efc_J_rownnz: int,
     max_ten_J_rownnz: int,
+    max_wrap_chain: int,
     mesh_face: wp.array[wp.vec3i],
     mesh_faceadr: wp.array[int],
     mesh_graph: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_graphvert: wp.array[wp.vec3],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_hulledge_vert: wp.array[mjwp_types.vec12],
+    mesh_hullvertadr: wp.array[int],
     mesh_normal: wp.array[wp.vec3],
     mesh_normaladr: wp.array[int],
     mesh_normalnum: wp.array[int],
@@ -3763,9 +3767,10 @@ def _step_shim(
     nbvhdynamic: int,
     nbvhstatic: int,
     ncam: int,
-    nefm0dof: int,
     nefmK: int,
     nefmL: int,
+    nefm_tree_blk: int,
+    nefm_tree_val: int,
     nefmdof: int,
     neq: int,
     nflex: int,
@@ -3915,11 +3920,12 @@ def _step_shim(
     tree_dofnum: wp.array[int],
     tree_sleep_policy: wp.array2d[int],
     weld_tactile_id: wp.array[int],
+    wrap_chain_adr: wp.array[int],
     wrap_geom_adr: wp.array[int],
     wrap_geom_lca: wp.array[wp.vec3i],
     wrap_jnt_adr: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     wrap_pulley_scale: wp.array[float],
     wrap_site_pair_adr: wp.array[int],
     wrap_site_pair_lca: wp.array[int],
@@ -3935,6 +3941,7 @@ def _step_shim(
     opt__disableactuator: int,
     opt__disableflags: int,
     opt__enableflags: int,
+    opt__fricmix: int,
     opt__graph_conditional: bool,
     opt__gravity: wp.array[wp.vec3],
     opt__impratio_invsqrt: wp.array[float],
@@ -3951,6 +3958,7 @@ def _step_shim(
     opt__sdf_initpoints: int,
     opt__sdf_iterations: int,
     opt__sleep_tolerance: wp.array[float],
+    opt__solmix: int,
     opt__solver: int,
     opt__timestep: wp.array[float],
     opt__tolerance: wp.array[float],
@@ -4276,20 +4284,6 @@ def _step_shim(
   _m.dof_solref = dof_solref
   _m.dof_subtreenum = dof_subtreenum
   _m.dof_treeid = dof_treeid
-  _m.efm0_A_inv = efm0_A_inv
-  _m.efm0_K_s_colind = efm0_K_s_colind
-  _m.efm0_K_s_rowadr = efm0_K_s_rowadr
-  _m.efm0_K_s_rownnz = efm0_K_s_rownnz
-  _m.efm0_K_s_val = efm0_K_s_val
-  _m.efm0_L = efm0_L
-  _m.efm0_L_colind = efm0_L_colind
-  _m.efm0_L_rowadr = efm0_L_rowadr
-  _m.efm0_L_rownnz = efm0_L_rownnz
-  _m.efm0_active = efm0_active
-  _m.efm0_disjoint_trees = efm0_disjoint_trees
-  _m.efm0_dofid = efm0_dofid
-  _m.efm0_s_dofid = efm0_s_dofid
-  _m.efm0_s_flexid = efm0_s_flexid
   _m.efm_BT_adr = efm_BT_adr
   _m.efm_BT_off = efm_BT_off
   _m.efm_BT_row = efm_BT_row
@@ -4306,10 +4300,14 @@ def _step_shim(
   _m.efm_chol_active = efm_chol_active
   _m.efm_con_max_dof = efm_con_max_dof
   _m.efm_con_stride = efm_con_stride
+  _m.efm_dof2blk = efm_dof2blk
   _m.efm_dofid = efm_dofid
   _m.efm_general_csr = efm_general_csr
   _m.efm_max_chain = efm_max_chain
   _m.efm_prec_exact = efm_prec_exact
+  _m.efm_tree_id = efm_tree_id
+  _m.efm_tree_off = efm_tree_off
+  _m.efm_tree_row_off = efm_tree_row_off
   _m.eq_connect_adr = eq_connect_adr
   _m.eq_data = eq_data
   _m.eq_flex_adr = eq_flex_adr
@@ -4416,9 +4414,11 @@ def _step_shim(
   _m.flexedge_invweight0 = flexedge_invweight0
   _m.flexedge_length0 = flexedge_length0
   _m.flexedge_rigid = flexedge_rigid
+  _m.flexelem_weight0 = flexelem_weight0
   _m.flexstrain_J_colind = flexstrain_J_colind
   _m.flexstrain_J_rowadr = flexstrain_J_rowadr
   _m.flexstrain_J_rownnz = flexstrain_J_rownnz
+  _m.flexvert_weight0 = flexvert_weight0
   _m.flg_adhesion = flg_adhesion
   _m.flg_gravcomp = flg_gravcomp
   _m.flg_surfacevel = flg_surfacevel
@@ -4497,6 +4497,7 @@ def _step_shim(
   _m.jnt_stiffness = jnt_stiffness
   _m.jnt_stiffnesspoly = jnt_stiffnesspoly
   _m.jnt_type = jnt_type
+  _m.kinematics_lanes = kinematics_lanes
   _m.light_bodyid = light_bodyid
   _m.light_dir = light_dir
   _m.light_dir0 = light_dir0
@@ -4509,11 +4510,16 @@ def _step_shim(
   _m.mat_rgba = mat_rgba
   _m.max_efc_J_rownnz = max_efc_J_rownnz
   _m.max_ten_J_rownnz = max_ten_J_rownnz
+  _m.max_wrap_chain = max_wrap_chain
   _m.mesh_face = mesh_face
   _m.mesh_faceadr = mesh_faceadr
   _m.mesh_graph = mesh_graph
   _m.mesh_graphadr = mesh_graphadr
   _m.mesh_graphvert = mesh_graphvert
+  _m.mesh_hullblk = mesh_hullblk
+  _m.mesh_hulledge_id = mesh_hulledge_id
+  _m.mesh_hulledge_vert = mesh_hulledge_vert
+  _m.mesh_hullvertadr = mesh_hullvertadr
   _m.mesh_normal = mesh_normal
   _m.mesh_normaladr = mesh_normaladr
   _m.mesh_normalnum = mesh_normalnum
@@ -4544,9 +4550,10 @@ def _step_shim(
   _m.nbvhdynamic = nbvhdynamic
   _m.nbvhstatic = nbvhstatic
   _m.ncam = ncam
-  _m.nefm0dof = nefm0dof
   _m.nefmK = nefmK
   _m.nefmL = nefmL
+  _m.nefm_tree_blk = nefm_tree_blk
+  _m.nefm_tree_val = nefm_tree_val
   _m.nefmdof = nefmdof
   _m.neq = neq
   _m.nflex = nflex
@@ -4603,6 +4610,7 @@ def _step_shim(
   _m.opt.disableactuator = opt__disableactuator
   _m.opt.disableflags = opt__disableflags
   _m.opt.enableflags = opt__enableflags
+  _m.opt.fricmix = opt__fricmix
   _m.opt.graph_conditional = opt__graph_conditional
   _m.opt.gravity = opt__gravity
   _m.opt.impratio_invsqrt = opt__impratio_invsqrt
@@ -4619,6 +4627,7 @@ def _step_shim(
   _m.opt.sdf_initpoints = opt__sdf_initpoints
   _m.opt.sdf_iterations = opt__sdf_iterations
   _m.opt.sleep_tolerance = opt__sleep_tolerance
+  _m.opt.solmix = opt__solmix
   _m.opt.solver = opt__solver
   _m.opt.timestep = opt__timestep
   _m.opt.tolerance = opt__tolerance
@@ -4729,6 +4738,7 @@ def _step_shim(
   _m.tree_dofnum = tree_dofnum
   _m.tree_sleep_policy = tree_sleep_policy
   _m.weld_tactile_id = weld_tactile_id
+  _m.wrap_chain_adr = wrap_chain_adr
   _m.wrap_geom_adr = wrap_geom_adr
   _m.wrap_geom_lca = wrap_geom_lca
   _m.wrap_jnt_adr = wrap_jnt_adr
@@ -5957,20 +5967,6 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.dof_solref,
       m._impl.dof_subtreenum,
       m.dof_treeid,
-      m._impl.efm0_A_inv,
-      m._impl.efm0_K_s_colind,
-      m._impl.efm0_K_s_rowadr,
-      m._impl.efm0_K_s_rownnz,
-      m._impl.efm0_K_s_val,
-      m._impl.efm0_L,
-      m._impl.efm0_L_colind,
-      m._impl.efm0_L_rowadr,
-      m._impl.efm0_L_rownnz,
-      m._impl.efm0_active,
-      m._impl.efm0_disjoint_trees,
-      m._impl.efm0_dofid,
-      m._impl.efm0_s_dofid,
-      m._impl.efm0_s_flexid,
       m._impl.efm_BT_adr,
       m._impl.efm_BT_off,
       m._impl.efm_BT_row,
@@ -5987,10 +5983,14 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.efm_chol_active,
       m._impl.efm_con_max_dof,
       m._impl.efm_con_stride,
+      m._impl.efm_dof2blk,
       m._impl.efm_dofid,
       m._impl.efm_general_csr,
       m._impl.efm_max_chain,
       m._impl.efm_prec_exact,
+      m._impl.efm_tree_id,
+      m._impl.efm_tree_off,
+      m._impl.efm_tree_row_off,
       m._impl.eq_connect_adr,
       m.eq_data,
       m._impl.eq_flex_adr,
@@ -6097,9 +6097,11 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.flexedge_invweight0,
       m._impl.flexedge_length0,
       m._impl.flexedge_rigid,
+      m._impl.flexelem_weight0,
       m._impl.flexstrain_J_colind,
       m._impl.flexstrain_J_rowadr,
       m._impl.flexstrain_J_rownnz,
+      m._impl.flexvert_weight0,
       m._impl.flg_adhesion,
       jax.numpy.full((1,), m.flg_gravcomp, dtype=jax.numpy.int32),
       m.flg_surfacevel,
@@ -6178,6 +6180,7 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.jnt_stiffness,
       m.jnt_stiffnesspoly,
       m.jnt_type,
+      m._impl.kinematics_lanes,
       m._impl.light_bodyid,
       m.light_dir,
       m.light_dir0,
@@ -6190,11 +6193,16 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.mat_rgba,
       m._impl.max_efc_J_rownnz,
       m._impl.max_ten_J_rownnz,
+      m._impl.max_wrap_chain,
       m.mesh_face,
       m.mesh_faceadr,
       m.mesh_graph,
       m.mesh_graphadr,
       m._impl.mesh_graphvert,
+      m._impl.mesh_hullblk,
+      m._impl.mesh_hulledge_id,
+      m._impl.mesh_hulledge_vert,
+      m._impl.mesh_hullvertadr,
       m.mesh_normal,
       m.mesh_normaladr,
       m.mesh_normalnum,
@@ -6225,9 +6233,10 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.nbvhdynamic,
       m._impl.nbvhstatic,
       m.ncam,
-      m._impl.nefm0dof,
       m._impl.nefmK,
       m._impl.nefmL,
+      m._impl.nefm_tree_blk,
+      m._impl.nefm_tree_val,
       m._impl.nefmdof,
       m.neq,
       m.nflex,
@@ -6377,11 +6386,12 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.tree_dofnum,
       m._impl.tree_sleep_policy,
       m._impl.weld_tactile_id,
+      m._impl.wrap_chain_adr,
       m._impl.wrap_geom_adr,
       m._impl.wrap_geom_lca,
       m._impl.wrap_jnt_adr,
       m.wrap_objid,
-      m.wrap_prm,
+      jax.numpy.expand_dims(m.wrap_prm, 0),
       m._impl.wrap_pulley_scale,
       m._impl.wrap_site_pair_adr,
       m._impl.wrap_site_pair_lca,
@@ -6397,6 +6407,7 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.disableactuator,
       m.opt.disableflags,
       m.opt.enableflags,
+      m.opt.fricmix,
       m.opt._impl.graph_conditional,
       m.opt.gravity,
       m.opt._impl.impratio_invsqrt,
@@ -6413,6 +6424,7 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.sdf_initpoints,
       m.opt._impl.sdf_iterations,
       m.opt._impl.sleep_tolerance,
+      m.opt.solmix,
       m.opt.solver,
       m.opt.timestep,
       m.opt.tolerance,

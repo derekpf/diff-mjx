@@ -232,7 +232,7 @@ def tendon_dot_reverse(
   ten_J_colind: wp.array[int],
   wrap_type: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   # Data in:
   qvel_in: wp.array2d[float],
   xipos_in: wp.array2d[wp.vec3],
@@ -267,10 +267,10 @@ def tendon_dot_reverse(
     type1 = wrap_type[adr + j + 1]
     if type0 == WrapType.PULLEY or type1 == WrapType.PULLEY:
       if type0 == WrapType.PULLEY:
-        divisor = wrap_prm[adr + j]
+        divisor = wrap_prm[worldid % wrap_prm.shape[0], adr + j]
       j += 1
       continue
-    if type1 == WrapType.SPHERE or type1 == WrapType.CYLINDER:
+    if type1 == WrapType.SPHERE or type1 == WrapType.CYLINDER or type1 == WrapType.SPOOL:
       break  # smooth._tendon_dot stops at geom wrapping
     id0, id1 = wrap_objid[adr + j], wrap_objid[adr + j + 1]
     body0, local0, _q0 = equality_adjoint._frame_local(
@@ -404,7 +404,7 @@ def _spatial_armature_vjp(
   tendon_armature: wp.array2d[float],
   wrap_type: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   actuator_trntype: wp.array[int],
   actuator_trnid: wp.array[wp.vec2i],
   actuator_armature: wp.array2d[float],

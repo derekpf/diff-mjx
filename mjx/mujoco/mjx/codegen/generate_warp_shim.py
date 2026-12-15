@@ -91,6 +91,7 @@ def _clean_type(type_: str):
       'mat63',
       'mat63f',
       'TileSet',
+      'LaneSet',
       'BlockDim',
       'vec_pluginattr',
   )
