@@ -61,6 +61,50 @@ _XML = """
   </sensor>
 </mujoco>
 """
+# A spool on a hinge pays a tendon out over an idler (a wrapping chain that
+# starts with the spool) to a weight on two slides, which a cable (a spatial
+# tendon with spring range [0, L]) pulls down.
+_TENDON_XML = """
+<mujoco>
+  <option timestep=".005" integrator="{integrator}"/>
+  <default><geom contype="0" conaffinity="0"/></default>
+  <worldbody>
+    <body pos="0 0 1">
+      <joint name="drum" axis="0 1 0" damping=".05"/>
+      <geom name="drum" type="cylinder" size=".04 .04" zaxis="0 1 0" mass=".2"/>
+      <site name="anchor" pos="0 0 -.04"/>
+    </body>
+    <geom name="idler" type="cylinder" size=".025 .02" pos=".15 0 .85"
+          zaxis="0 1 0"/>
+    <site name="side" pos=".21 0 .85"/>
+    <body pos=".175 .02 .5">
+      <joint type="slide" axis="0 0 1" damping=".5"/>
+      <joint type="slide" axis="1 0 0" damping=".5"/>
+      <geom type="box" size=".03 .03 .03" mass=".1"/>
+      <site name="hook" pos="0 0 .03"/>
+      <site name="bottom" pos="0 0 -.03"/>
+    </body>
+    <site name="ground" pos=".175 0 0"/>
+  </worldbody>
+  <tendon>
+    <spatial name="rope" stiffness="40" damping="2">
+      <site site="anchor"/>
+      <geom geom="drum" turns="2"/>
+      <geom geom="idler" sidesite="side"/>
+      <site site="hook"/>
+    </spatial>
+    <spatial name="cable" stiffness="40" damping="2" springlength="0 .3">
+      <site site="bottom"/>
+      <site site="ground"/>
+    </spatial>
+  </tendon>
+  <actuator><motor joint="drum"/></actuator>
+  <sensor>
+    <tendonpos tendon="rope"/>
+    <tendonpos tendon="cable"/>
+  </sensor>
+</mujoco>
+"""
 _NACONMAX, _NJMAX = 64, 64
 # Outputs whose cotangents the losses below seed.
 _OUTPUTS = (
@@ -86,12 +130,18 @@ class AdjointTest(parameterized.TestCase):
       if not io.has_cuda_gpu_device():
         self.skipTest('No CUDA GPU device available.')
 
-  def _setup(self, integrator, nworld, horizon):
-    mjm = mujoco.MjModel.from_xml_string(_XML.format(integrator=integrator))
+  def _setup(self, integrator, nworld, horizon, model='contacts'):
+    xml = _XML if model == 'contacts' else _TENDON_XML
+    mjm = mujoco.MjModel.from_xml_string(xml.format(integrator=integrator))
     mjd = mujoco.MjData(mjm)
     for _ in range(10):
       mujoco.mj_step(mjm, mjd)
-    self.assertGreater(mjd.ncon, 0)
+    if model == 'contacts':
+      self.assertGreater(mjd.ncon, 0)
+    else:
+      # The rope winds on the drum and wraps the idler; the cable is stretched.
+      np.testing.assert_array_equal(mjd.ten_wrapnum, [6, 2])
+      self.assertGreater(mjd.ten_length[1], 0.3)
     rng = np.random.default_rng(0)
     qvel = mjd.qvel + rng.uniform(-0.3, 0.3, (nworld, mjm.nv))
     ctrls = rng.uniform(-1.0, 1.0, (horizon, nworld, mjm.nu))
@@ -150,13 +200,17 @@ class AdjointTest(parameterized.TestCase):
     )
 
   @parameterized.product(
-      integrator=('Euler', 'implicitfast', 'RK4'), horizon=(1, 4)
+      integrator=('Euler', 'implicitfast', 'RK4'),
+      horizon=(1, 4),
+      model=('contacts', 'tendons'),
   )
-  def test_grad_matches_warp_tape(self, integrator, horizon):
+  def test_grad_matches_warp_tape(self, integrator, horizon, model):
     """jit(grad) of a vmapped, scanned step matches MuJoCo Warp's tape."""
     self._skip()
     nworld = 4
-    mjm, mjd, qvel, ctrls, weights = self._setup(integrator, nworld, horizon)
+    mjm, mjd, qvel, ctrls, weights = self._setup(
+        integrator, nworld, horizon, model
+    )
     m = mjx.put_model(mjm, impl='warp')
     dx = mjx.put_data(
         mjm, mjd, impl='warp', naconmax=_NACONMAX, njmax=_NJMAX
