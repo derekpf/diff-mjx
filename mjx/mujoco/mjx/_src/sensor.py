@@ -238,8 +238,8 @@ def sensor_pos(m: Model, d: Data) -> Data:
       for ot, rt in set(zip(objtype, reftype)):
         idxt = (objtype == ot) & (reftype == rt)
         refidt = refid[idxt]
-        xpos, _ = objtype_data[ot]
-        xpos_ref, xmat_ref = objtype_data[rt]
+        xpos, _ = objtype_data[int(ot)]
+        xpos_ref, xmat_ref = objtype_data[int(rt)]
         xpos = xpos[objid[idxt]]
         xpos_ref = xpos_ref[refidt]
         xmat_ref = xmat_ref[refidt]
@@ -260,8 +260,8 @@ def sensor_pos(m: Model, d: Data) -> Data:
       for ot, rt in set(zip(objtype, reftype)):
         idxt = (objtype == ot) & (reftype == rt)
         refidt = refid[idxt]
-        _, xmat = objtype_data[ot]
-        _, xmat_ref = objtype_data[rt]
+        _, xmat = objtype_data[int(ot)]
+        _, xmat_ref = objtype_data[int(rt)]
         xmat = xmat[objid[idxt]]
         xmat_ref = xmat_ref[refidt]
         cutofft = cutoff[idxt]
@@ -410,14 +410,14 @@ def sensor_vel(m: Model, d: Data) -> Data:
         refidt = refid[idxt]
         cutofft = cutoff[idxt]
 
-        xpos, _, _ = objtype_data[ot]
-        xposref, xmatref, _ = objtype_data[rt]
+        xpos, _, _ = objtype_data[int(ot)]
+        xposref, xmatref, _ = objtype_data[int(rt)]
         xpos = xpos[objidt]
         xposref = xposref[refidt]
         xmatref = xmatref[refidt]
 
         def _cvel_offset(otype, oid):
-          pos, _, bodyid = objtype_data[otype]
+          pos, _, bodyid = objtype_data[int(otype)]
           pos = pos[oid]
           bodyid = bodyid[oid]
           return d.cvel[bodyid], pos - d.subtree_com[m.body_rootid[bodyid]]
@@ -857,7 +857,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
       for ot in set(objtype):
         idxt = objtype == ot
         objidt = objid[idxt]
-        pos, bodyid = objtype_data[ot]
+        pos, bodyid = objtype_data[int(ot)]
         pos = pos[objidt]
         bodyid = bodyid[objidt]
         cacc = d._impl.cacc[bodyid]
