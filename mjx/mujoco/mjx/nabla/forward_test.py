@@ -1,0 +1,446 @@
+# Copyright 2026 DeepMind Technologies Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Tests for MJX with NablaEngine's dynamics (impl='nabla')."""
+
+from absl.testing import absltest
+import jax
+import jax.numpy as jp
+import mujoco
+from mujoco import mjx
+import mujoco.mjx.nabla as mjxn
+import numpy as np
+
+if mjxn.NABLA_INSTALLED:
+  from mujoco.mjx.nabla import forward as nabla_forward  # pylint: disable=g-import-not-at-top
+  from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+
+# A floating torso on two hinged legs: contype/conaffinity contacts with the
+# floor (explicit pairs in the engine), a jointless child body (fused into the
+# torso), a mocap body without contacts (frozen), an actuator forcerange and a
+# joint actfrcrange (implicitfast's clamped kv).
+_XML = """
+<mujoco>
+  <option timestep="0.004" integrator="implicitfast"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1"/>
+    <body name="torso" pos="0 0 0.3">
+      <freejoint/>
+      <geom name="torso" type="box" size="0.1 0.05 0.03" mass="2" contype="0"
+            conaffinity="0"/>
+      <site name="imu"/>
+      <body name="camera" pos="0.1 0 0.03">
+        <geom type="sphere" size="0.01" mass="0.05" contype="0"
+              conaffinity="0"/>
+      </body>
+      <body name="leg1" pos="0.08 0 0">
+        <joint name="j1" axis="0 1 0" range="-1 1" damping="0.5" armature="0.01"
+               actuatorfrcrange="-3 3"/>
+        <geom name="foot1" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"
+              mass="0.2"/>
+      </body>
+      <body name="leg2" pos="-0.08 0 0">
+        <joint name="j2" axis="0 1 0" range="-1 1" damping="0.5"
+               armature="0.01"/>
+        <geom name="foot2" type="sphere" pos="0 0 -0.15" size="0.025"
+              mass="0.2"/>
+        <site name="foot2" pos="0 0 -0.15" size="0.03"/>
+      </body>
+    </body>
+    <body name="target" mocap="true" pos="1 0 0.5">
+      <geom type="sphere" size="0.05" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="a1" joint="j1" kp="40" kv="1" forcerange="-5 5"/>
+    <position name="a2" joint="j2" kp="40" kv="1"/>
+  </actuator>
+  <sensor>
+    <accelerometer name="acc" site="imu"/>
+    <gyro name="gyro" site="imu"/>
+    <framepos name="pos" objtype="site" objname="imu"/>
+    <touch name="touch" site="foot2"/>
+  </sensor>
+</mujoco>
+"""
+
+# A body on a heightfield (a terrain build).
+_HFIELD_XML = """
+<mujoco>
+  <option timestep="0.002"/>
+  <asset>
+    <hfield name="hf" nrow="6" ncol="7" size="0.5 0.4 0.1 0.1"
+            elevation="0 1 3 2 0 1 2  1 2 4 3 1 0 1  0 3 5 6 2 1 0
+                       2 1 3 4 5 2 1  1 0 2 3 2 4 3  0 1 0 2 1 3 2"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="hfield" hfield="hf"/>
+    <body name="body" pos="0 0 0.3">
+      <freejoint/>
+      <geom name="body" type="{type}" size="{size}" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+_HFIELD_XMLS = {
+    'sphere': _HFIELD_XML.format(type='sphere', size='0.04'),
+    'capsule': _HFIELD_XML.format(type='capsule', size='0.04 0.05'),
+    'box': _HFIELD_XML.format(type='box', size='0.1 0.06 0.04'),
+}
+
+
+def _models(xml=_XML):
+  spec = mujoco.MjSpec.from_string(xml)
+  m = spec.compile()
+  return m, spec
+
+
+def _mj_state(m, seed=0, lift=0.0):
+  """A state of the torso model: its lowest foot 3 mm into the floor + lift."""
+  d = mujoco.MjData(m)
+  rng = np.random.default_rng(seed)
+  d.qpos[7:] = rng.uniform(-0.3, 0.3, m.nq - 7)
+  d.qvel[:] = rng.normal(0.0, 0.1, m.nv)
+  d.ctrl[:] = d.qpos[7:] + rng.uniform(-0.05, 0.05, m.nu)
+  mujoco.mj_kinematics(m, d)
+  feet = [m.geom(f).id for f in ('foot1', 'foot2')]
+  low = min(d.geom_xpos[g][2] - m.geom_rbound[g] for g in feet)
+  d.qpos[2] += lift - low - 0.003
+  return d
+
+
+def _assert_close(a, b, rtol, atol, err_msg=''):
+  np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol, atol, err_msg)
+
+
+@absltest.skipIf(
+    not mjxn.NABLA_INSTALLED or not jax.devices()[0].platform == 'gpu',
+    'needs nablaengine and a CUDA GPU',
+)
+class NablaTest(absltest.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.m, cls.spec = _models()
+    cls.mx = mjx.put_model(cls.m, impl='nabla', spec=cls.spec)
+
+  def _data(self, d):
+    return mjx.put_data(self.m, d, impl='nabla')
+
+  def test_impl(self):
+    self.assertEqual(mjx.Impl('nabla'), mjx.Impl.NABLA)
+    self.assertEqual(self.mx.impl, mjx.Impl.NABLA)
+    dx = mjx.make_data(self.m, impl='nabla')
+    self.assertEqual(dx.impl, mjx.Impl.NABLA)
+    d = mjx.get_data(self.m, self._data(mujoco.MjData(self.m)))
+    self.assertIsInstance(d, mujoco.MjData)
+
+  def test_forward(self):
+    """Forward: MuJoCo's, with NablaEngine's acceleration."""
+    d = _mj_state(self.m)
+    dx_in = self._data(d)
+    dx = jax.jit(mjx.forward)(self.mx, dx_in)
+    mujoco.mj_forward(self.m, d)
+    self.assertGreater(d.ncon, 0)
+    self.assertEqual(dx.impl, mjx.Impl.NABLA)
+    for f in ('qpos', 'qvel', 'qacc_warmstart', 'time'):  # the state stays
+      _assert_close(getattr(dx, f), getattr(dx_in, f), 0, 0, f)
+    _assert_close(dx.qacc, d.qacc, 1e-3, 1e-2)
+    _assert_close(dx.xpos, d.xpos, 1e-5, 1e-6)
+    _assert_close(dx.actuator_force, d.actuator_force, 1e-5, 1e-5)
+    _assert_close(dx.sensordata, d.sensordata, 1e-3, 1e-2)
+
+  def test_step(self):
+    """nstep substeps: MuJoCo's state, and the last substep's forward."""
+    d = _mj_state(self.m)
+    for nstep in (1, 5, 40):  # 40: NablaEngine calls of at most 32 substeps
+      dx = jax.jit(nabla_forward.step, static_argnums=2)(
+          self.mx, self._data(d), nstep
+      )
+      d1 = mujoco.MjData(self.m)
+      d1.qpos, d1.qvel, d1.ctrl = d.qpos, d.qvel, d.ctrl
+      for _ in range(nstep):
+        mujoco.mj_step(self.m, d1)
+      msg = f'nstep={nstep}'
+      _assert_close(dx.qpos, d1.qpos, 1e-4, 1e-5 * nstep, msg)
+      _assert_close(dx.qvel, d1.qvel, 1e-3, 1e-4 * nstep, msg)
+      _assert_close(dx.time, d1.time, 1e-6, 0, msg)
+      _assert_close(dx.qacc_warmstart, d1.qacc_warmstart, 1e-3, 1e-1, msg)
+      _assert_close(dx.qacc, d1.qacc, 1e-3, 1e-1, msg)
+      _assert_close(dx.xpos, d1.xpos, 1e-4, 1e-5, msg)  # the last forward's
+      _assert_close(dx.sensordata, d1.sensordata, 1e-3, 5e-2, msg)
+
+  def test_mjx_step(self):
+    """mjx.step: one substep."""
+    dx = self._data(_mj_state(self.m))
+    a = jax.jit(mjx.step)(self.mx, dx)
+    b = jax.jit(nabla_forward.step)(self.mx, dx)
+    self.assertEqual(a.impl, mjx.Impl.NABLA)
+    _assert_close(a.qpos, b.qpos, 0, 0)
+    _assert_close(a.sensordata, b.sensordata, 0, 0)
+
+  def test_xfrc_applied(self):
+    """Wrenches on a jointed body and on a body fused into it."""
+    for body in ('torso', 'camera'):
+      d = _mj_state(self.m, lift=0.5)
+      d.xfrc_applied[self.m.body(body).id] = [3.0, -2.0, 15.0, 0.2, 0.1, -0.3]
+      dx = jax.jit(nabla_forward.step, static_argnums=2)(
+          self.mx, self._data(d), 5
+      )
+      for _ in range(5):
+        mujoco.mj_step(self.m, d)
+      _assert_close(dx.qvel, d.qvel, 1e-3, 1e-4, body)
+
+  def test_grad(self):
+    """Reverse mode against central differences (in the air: smooth)."""
+    d = _mj_state(self.m, seed=1, lift=0.5)
+    dx = self._data(d)
+    rng = np.random.default_rng(2)
+    w = {k: jp.asarray(rng.normal(size=getattr(dx, k).shape)) for k in
+         ('qpos', 'qvel', 'qacc', 'sensordata')}
+
+    def loss(ctrl, qvel):
+      out = nabla_forward.step(self.mx, dx.replace(ctrl=ctrl, qvel=qvel), 3)
+      out = nabla_forward.step(self.mx, out, 3)
+      return sum(jp.sum(w[k] * getattr(out, k)) for k in w)
+
+    grad = jax.jit(jax.grad(loss, argnums=(0, 1)))(dx.ctrl, dx.qvel)
+    f = jax.jit(loss)
+    for i, x in enumerate((dx.ctrl, dx.qvel)):
+      u = jp.asarray(rng.normal(size=x.shape))
+      eps = 1e-2
+      args = [dx.ctrl, dx.qvel]
+      args[i] = x + eps * u
+      hi = f(*args)
+      args[i] = x - eps * u
+      lo = f(*args)
+      fd = (hi - lo) / (2 * eps)
+      _assert_close(jp.sum(grad[i] * u), fd, 3e-2, 1e-2)
+
+  def test_vmap_scan(self):
+    """vmap of a scan of steps, and its gradient, are those of each world."""
+    worlds = [self._data(_mj_state(self.m, seed=s)) for s in range(3)]
+    batch = jax.tree.map(lambda *x: jp.stack(x), *worlds)
+
+    def rollout(dx):
+      def body(dx, _):
+        dx = nabla_forward.step(self.mx, dx, 4)
+        return dx, dx.sensordata
+      return jax.lax.scan(body, dx, None, length=3)[1].sum()
+
+    grad = jax.jit(jax.vmap(jax.grad(rollout, allow_int=True)))
+    batched = grad(batch)
+    for i, dx in enumerate(worlds):
+      one = jax.jit(jax.grad(rollout, allow_int=True))(dx)
+      _assert_close(batched.ctrl[i], one.ctrl, 1e-4, 1e-5)
+      _assert_close(batched.qvel[i], one.qvel, 1e-4, 1e-5)
+    self.assertTrue(np.isfinite(batched.qpos).all())
+
+  def test_refuses_gradient_options(self):
+    dx = self._data(_mj_state(self.m))
+    for opt in (
+        {'stickslip_softness': 0.1},
+        {'precontact_solimp': jp.array([0.9, 0.95, 0.001, 0.5, 2.0])},
+    ):
+      m = self.mx.replace(opt=self.mx.opt.replace(**opt))
+      with self.assertRaises(NotImplementedError, msg=str(opt)):
+        jax.jit(mjx.step)(m, dx)
+
+  def test_refuses_batched_model(self):
+    dx = self._data(_mj_state(self.m))
+    damping = jp.stack([self.mx.dof_damping] * 2)
+    step = lambda dmp: mjx.step(self.mx.replace(dof_damping=dmp), dx).qpos
+    with self.assertRaises(NotImplementedError):
+      jax.vmap(step)(damping)
+
+  def test_mocap_contacts(self):
+    """A mocap body collides at its mocap pose."""
+    spec = self.spec.copy()
+    target = spec.body('target')
+    target.quat = [0.8, 0.6, 0.0, 0.0]
+    geom = target.first_geom()
+    geom.contype, geom.pos = 1, [0.0, 0.0, 0.01]
+    m = spec.compile()
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    step = jax.jit(nabla_forward.step, static_argnums=2)
+    d = _mj_state(m, lift=0.5)
+    mujoco.mj_kinematics(m, d)
+    foot = d.geom_xpos[m.geom('foot2').id].copy()
+    for offset, touches in ((0.07, True), (0.2, False)):
+      d1 = mujoco.MjData(m)
+      d1.qpos, d1.qvel, d1.ctrl = d.qpos, d.qvel, d.ctrl
+      d1.mocap_pos[0] = foot + [offset, 0.0, 0.0]
+      d1.mocap_quat[0] = [0.6, 0.0, 0.8, 0.0]
+      dx = step(mx, mjx.put_data(m, d1, impl='nabla'), 2)
+      mujoco.mj_forward(m, d1)
+      self.assertEqual(bool(d1.ncon), touches)
+      for _ in range(2):
+        mujoco.mj_step(m, d1)
+      _assert_close(dx.qvel, d1.qvel, 1e-3, 1e-3, f'offset {offset}')
+
+  def test_changed_model(self):
+    """Changes to the MjModel reach the engine, or are refused."""
+    m, spec = _models()
+    m.geom('foot2').conaffinity = m.geom('foot2').contype = 0
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    d = _mj_state(m)
+    dx = jax.jit(nabla_forward.step, static_argnums=2)(
+        mx, mjx.put_data(m, d, impl='nabla'), 5
+    )
+    for _ in range(5):
+      mujoco.mj_step(m, d)
+    _assert_close(dx.qvel, d.qvel, 1e-3, 1e-3)
+
+    m, spec = _models()
+    m.geom_type[m.geom('foot2').id] = mujoco.mjtGeom.mjGEOM_BOX
+    with self.assertRaisesRegex(NotImplementedError, 'geom_type'):
+      mjx.put_model(m, impl='nabla', spec=spec)
+
+  def test_two_models(self):
+    """Another model in the same process has its own engine."""
+    m2 = mujoco.MjModel.from_xml_string(_XML)
+    m2.dof_damping[6:] = 3.0
+    mx2 = mjx.put_model(m2, impl='nabla', spec=mujoco.MjSpec.from_string(_XML))
+    d = _mj_state(self.m, lift=0.5)
+    step = jax.jit(nabla_forward.step, static_argnums=2)
+    for m, mx in ((self.m, self.mx), (m2, mx2), (self.m, self.mx)):
+      dx = step(mx, mjx.put_data(m, d, impl='nabla'), 5)
+      d1 = mujoco.MjData(m)
+      d1.qpos, d1.qvel, d1.ctrl = d.qpos, d.qvel, d.ctrl
+      for _ in range(5):
+        mujoco.mj_step(m, d1)
+      _assert_close(dx.qvel, d1.qvel, 1e-3, 1e-4)
+
+  def _hfield_states(self, m, n=16):
+    """States of the body tilted on the heightfield, 1 to 3 mm into it."""
+    rng = np.random.default_rng(3)
+    for x, y in rng.uniform(-0.3, 0.3, (n, 2)):
+      quat = np.array([1.0, *rng.uniform(-0.2, 0.2, 3)])
+      d = mujoco.MjData(m)
+      d.qpos[:] = [x, y, 0.3, *quat / np.linalg.norm(quat)]
+      while not d.ncon or d.contact.dist.min() > -0.001:
+        d.qpos[2] -= 0.002
+        mujoco.mj_forward(m, d)
+      d1 = mujoco.MjData(m)
+      d1.qpos, d1.qvel = d.qpos, rng.normal(0.0, 0.1, 6)
+      yield d1
+
+  def _contacts(self, mx, d):
+    """The engine's contacts at d: rows of distance, normal and position."""
+    from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
+
+    f32 = lambda x: jp.asarray(np.asarray(x, np.float32))[None]
+    engine = nabla_io.engine(mx)
+    jax_ffi.select(engine.info['key'])
+    out = jax_ffi.forward(
+        f32(d.qpos), f32(d.qvel), f32(d.qacc_warmstart), jp.zeros((1, 0)),
+        jp.ones((1,)), f32(engine.com0), iterations=10, substeps=1,
+        contacts=True,
+    )
+    table = jax_ffi.contact_table(out[4])
+    columns = [np.asarray(table[k][0]) for k in ('dist', 'normal', 'pos')]
+    return np.c_[tuple(columns)][np.asarray(table['valid'][0])]
+
+  def test_heightfield_contacts(self):
+    """MuJoCo's contacts: one per prism that the geom touches."""
+    for name, xml in _HFIELD_XMLS.items():
+      m, spec = _models(xml)
+      mx = mjx.put_model(m, impl='nabla', spec=spec)
+      columns = slice(None)
+      if name == 'box':
+        # MuJoCo 3.17's native CCD reports up to 3 mm too little depth for a
+        # box in a prism; libccd's depth is right, its normal and position are
+        # approximate.
+        m.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_NATIVECCD
+        columns = slice(1)
+      for i, d in enumerate(self._hfield_states(m)):
+        mujoco.mj_forward(m, d)
+        got = self._contacts(mx, d)
+        want = np.c_[d.contact.dist, d.contact.frame[:, :3], d.contact.pos]
+        self.assertLen(got, d.ncon, f'{name} {i}')
+        for row in want:
+          nearest = got[np.abs(got - row).max(axis=1).argmin()]
+          _assert_close(nearest[columns], row[columns], 0, 1e-4, f'{name} {i}')
+
+  def test_heightfield_upright_box(self):
+    """A box face along the prisms' vertical edges: contacts are on the box."""
+    m, spec = _models(_HFIELD_XMLS['box'])
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    size = m.geom('body').size
+    walls = 0
+    rng = np.random.default_rng(5)
+    for x, y, angle in rng.uniform(-0.3, 0.3, (32, 3)):
+      d = mujoco.MjData(m)
+      d.qpos[:] = [x, y, 0.05, np.cos(angle), 0, 0, np.sin(angle)]
+      mujoco.mj_forward(m, d)
+      for dist, *normal, px, py, pz in self._contacts(mx, d):
+        local = d.geom('body').xmat.reshape(3, 3).T @ (
+            [px, py, pz] - d.geom('body').xpos
+        )
+        self.assertTrue((np.abs(local) < size - dist / 2 + 1e-5).all())
+        walls += abs(normal[2]) < 1e-3
+    self.assertGreater(walls, 0)
+
+  def test_heightfield_models(self):
+    """Two terrains of one model, and two heightfields with a plane in one."""
+    m1, spec = _models(_HFIELD_XMLS['sphere'])
+    m2 = spec.compile()
+    m2.hfield_data[:] = m2.hfield_data[::-1].copy()
+    spec3 = spec.copy()
+    spec3.worldbody.add_geom(  # overlaps the first; its own friction
+        type=mujoco.mjtGeom.mjGEOM_HFIELD, hfieldname='hf', pos=[0.3, 0, 0],
+        friction=[0.2, 0.005, 0.0001], priority=1,
+    )
+    spec3.worldbody.add_geom(
+        type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 1], pos=[0, 0, 0.03]
+    )
+    models = [(m1, spec), (m2, spec), (spec3.compile(), spec3)]
+    models = [(m, mjx.put_model(m, impl='nabla', spec=s)) for m, s in models]
+    step = jax.jit(nabla_forward.step)
+    for m, mx in models + models[:1]:
+      touched = set()
+      for i, d in enumerate(self._hfield_states(m)):
+        dx = step(mx, mjx.put_data(m, d, impl='nabla'))
+        mujoco.mj_step(m, d)
+        touched.update(d.contact.geom.ravel())
+        _assert_close(dx.qvel, d.qvel, 1e-3, 1e-3, f'{m.ngeom} geoms, {i}')
+      self.assertLen(touched, m.ngeom)
+
+  def test_heightfield_grad(self):
+    """The step's gradient in the pose, through the contacts' geometry."""
+    w = jp.asarray(np.random.default_rng(4).normal(size=6), jp.float32)
+    for name, xml in _HFIELD_XMLS.items():
+      m, spec = _models(xml)
+      mx = mjx.put_model(m, impl='nabla', spec=spec)
+
+      def loss(qpos, dx, mx=mx):
+        return nabla_forward.step(mx, dx.replace(qpos=qpos)).qvel @ w
+
+      value_and_grad = jax.jit(jax.value_and_grad(loss))
+      for i, d in enumerate(self._hfield_states(m, n=6)):
+        dx = mjx.put_data(m, d, impl='nabla')
+        _, grad = value_and_grad(dx.qpos, dx)
+        eps = 1e-5  # (contacts start and end within larger steps)
+        fd = np.zeros(7)
+        for k, e in enumerate(np.eye(7, dtype=np.float32)):
+          hi, _ = value_and_grad(dx.qpos + eps * e, dx)
+          lo, _ = value_and_grad(dx.qpos - eps * e, dx)
+          fd[k] = (hi - lo) / (2 * eps)
+        atol = 1e-2 * max(np.abs(fd).max(), 1.0)
+        _assert_close(grad, fd, 0, atol, f'{name} {i}')
+
+
+if __name__ == '__main__':
+  absltest.main()

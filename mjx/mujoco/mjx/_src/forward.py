@@ -499,6 +499,10 @@ def forward(m: Model, d: Data) -> Data:
   smoothing of in-contact contacts) are straight-through: the forward pass is
   nominal and only the gradients see them.
   """
+  if m.impl == Impl.NABLA:
+    from mujoco.mjx.nabla import forward as mjxn_forward  # pylint: disable=g-import-not-at-top
+
+    return mjxn_forward.forward(m, d)
   if (
       m.opt.precontact_solimp is None
       or (m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED)
@@ -513,6 +517,10 @@ def step(m: Model, d: Data) -> Data:
   if m.impl == Impl.WARP and d.impl == Impl.WARP and mjxw.WARP_INSTALLED:
     from mujoco.mjx.warp import forward as mjxw_forward  # pylint: disable=g-import-not-at-top  # pytype: disable=import-error
     return mjxw_forward.step(m, d)
+  if m.impl == Impl.NABLA:
+    from mujoco.mjx.nabla import forward as mjxn_forward  # pylint: disable=g-import-not-at-top
+
+    return mjxn_forward.step(m, d)
 
   d = forward(m, d)
 

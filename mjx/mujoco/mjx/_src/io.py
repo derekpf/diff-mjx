@@ -30,6 +30,7 @@ from mujoco.mjx._src import constraint
 from mujoco.mjx._src import mesh
 from mujoco.mjx._src import support
 from mujoco.mjx._src import types
+import mujoco.mjx.nabla as mjxn
 import mujoco.mjx.warp as mjxw
 # pylint: disable=g-importing-member
 from mujoco.mjx.warp import mjwp_types
@@ -54,6 +55,13 @@ def _check_warp_installed():
   if not mjxw.WARP_INSTALLED:
     raise RuntimeError(
         'warp-lang is not installed. Cannot use WARP implementation of MJX.'
+    )
+
+
+def _check_nabla_installed():
+  if not mjxn.NABLA_INSTALLED:
+    raise RuntimeError(
+        'nablaengine is not installed. Cannot use NABLA implementation of MJX.'
     )
 
 
@@ -97,6 +105,14 @@ def _resolve_device(
     logging.debug('Picking default device: %s', cpu_0)
     return cpu_0
 
+  if impl == types.Impl.NABLA:
+    # NablaEngine's JAX interface runs on CUDA GPUs only.
+    if not has_cuda_gpu_device():
+      raise RuntimeError('The NABLA implementation requires a CUDA GPU.')
+    cuda_0 = jax.devices('cuda')[0]
+    logging.debug('Picking default device: %s', cuda_0)
+    return cuda_0
+
   if impl == types.Impl.WARP:
     # WARP implementation requires a CUDA GPU or CPU.
     if has_cuda_gpu_device():
@@ -130,6 +146,13 @@ def _check_impl_device_compatibility(
           f'{device}.'
       )
     _check_warp_installed()
+
+  if impl == types.Impl.NABLA:
+    if not _is_cuda_gpu_device(device):
+      raise AssertionError(
+          f'Nabla implementation requires a CUDA GPU device, got {device}.'
+      )
+    _check_nabla_installed()
 
   is_cpu_device = device.platform == 'cpu'
   if impl == types.Impl.CPP:
@@ -462,6 +485,22 @@ def _put_model_jax(
   return _strip_weak_type(model)
 
 
+def _put_model_nabla(
+    m: mujoco.MjModel,
+    device: Optional[jax.Device] = None,
+    spec: Optional[mujoco.MjSpec] = None,
+) -> types.Model:
+  """Puts mujoco.MjModel onto a device for the Nabla implementation.
+
+  The Model holds the JAX model's fields and the key of the NablaEngine engine
+  registered for m (mujoco.mjx.nabla.io.register).
+  """
+  from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+
+  mx = _put_model_jax(m, device)
+  return mx.replace(_impl=nabla_io.model_impl(mx, nabla_io.register(m, spec)))
+
+
 def _put_model_warp(
     m: mujoco.MjModel,
     graph_mode: mjxw.types.GraphMode,
@@ -554,6 +593,7 @@ def put_model(
     impl: Optional[Union[str, types.Impl]] = None,
     graph_mode: Optional[mjxw.types.GraphMode] = None,
     keepalive_refs: Optional[Dict[int, Any]] = None,
+    spec: Optional[mujoco.MjSpec] = None,
 ) -> types.Model:
   """Puts mujoco.MjModel onto a device, resulting in mjx.Model.
 
@@ -566,6 +606,11 @@ def put_model(
     keepalive_refs: optional dict to store references to underlying MuJoCo
       objects, preventing them from being garbage collected. Required for CPP
       impl to keep the model alive.
+    spec: for impl NABLA, the MjSpec m was compiled from (with m's later
+      changes to its values, which put_model writes back to a copy of it); the
+      engine model is converted from it. Without it m must already be a model
+      NablaEngine's forest engine takes (explicit contact pairs, one joint per
+      body, no mocap bodies). Other impls ignore it.
 
   Returns:
     an mjx.Model placed on device
@@ -578,6 +623,8 @@ def put_model(
   impl, device = _resolve_impl_and_device(impl, device)
   if impl == types.Impl.JAX:
     return _put_model_jax(m, device)
+  elif impl == types.Impl.NABLA:
+    return _put_model_nabla(m, device, spec)
   elif impl == types.Impl.WARP:
     _check_warp_installed()
     graph_mode = graph_mode or getattr(mjxw.types.GraphMode, 'WARP')
@@ -904,6 +951,10 @@ def make_data(
 
   if impl == types.Impl.JAX:
     return _make_data_jax(m, device)
+  elif impl == types.Impl.NABLA:
+    from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+
+    return nabla_io.as_nabla(_make_data_jax(m, device))
   elif impl == types.Impl.CPP:
     return _make_data_cpp(m, device, keepalive_refs=keepalive_refs)
   elif impl == types.Impl.WARP:
@@ -1241,6 +1292,10 @@ def put_data(
   impl, device = _resolve_impl_and_device(impl, device)
   if impl == types.Impl.JAX:
     return _put_data_jax(m, d, device)
+  elif impl == types.Impl.NABLA:
+    from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+
+    return nabla_io.as_nabla(_put_data_jax(m, d, device))
   elif impl == types.Impl.CPP:
     return _put_data_cpp(
         m,
@@ -1585,6 +1640,11 @@ def get_data_into(
     raise ValueError('destination is a an MjData, but d is batched.')
 
   d = jax.device_get(d)
+
+  if d.impl == types.Impl.NABLA:
+    from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+
+    d = nabla_io.as_jax(d)
 
   if d.impl == types.Impl.JAX:
     # TODO(stunya): Split out _get_data_into once codepaths diverge enough.

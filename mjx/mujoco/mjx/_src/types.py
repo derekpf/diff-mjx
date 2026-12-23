@@ -32,6 +32,9 @@ class Impl(enum.Enum):
   C = 'cpp'  # alias C -> CPP
   JAX = 'jax'
   WARP = 'warp'
+  # NablaEngine's dynamics (mujoco.mjx.nabla), with MJX JAX filling the rest of
+  # Data.
+  NABLA = 'nabla'
 
   @classmethod
   def _missing_(cls, value):
@@ -557,6 +560,17 @@ class ModelJAX(PyTreeNode):
   is_wrap_inside: np.ndarray
 
 
+class ModelNabla(ModelJAX):
+  """NablaEngine model data.
+
+  The JAX model's fields, for the MJX JAX stages that compute the Data fields
+  around NablaEngine's dynamics (mujoco.mjx.nabla), and the key of the engine
+  that put_model registered for the model.
+  """
+
+  nabla_key: str
+
+
 class Model(PyTreeNode):
   """Static model of the scene that remains unchanged with each physics step.
 
@@ -927,13 +941,14 @@ class Model(PyTreeNode):
   names: bytes
   signature: np.uint64
   _sizes: jax.Array
-  _impl: Union[ModelJAX, mjxw_types.ModelWarp]
+  _impl: Union[ModelJAX, ModelNabla, mjxw_types.ModelWarp]
 
   @property
   def impl(self) -> Impl:
     return {
         ModelCPP: Impl.CPP,
         ModelJAX: Impl.JAX,
+        ModelNabla: Impl.NABLA,
         mjxw_types.ModelWarp: Impl.WARP,
     }[type(self._impl)]
 
@@ -1037,6 +1052,10 @@ class DataJAX(PyTreeNode):
   efc_D: jax.Array  # pylint:disable=invalid-name
   efc_aref: jax.Array
   efc_force: jax.Array
+
+
+class DataNabla(DataJAX):
+  """NablaEngine data: the JAX data's fields (mujoco.mjx.nabla)."""
 
 
 class Data(PyTreeNode):
@@ -1144,13 +1163,14 @@ class Data(PyTreeNode):
   qacc_smooth: jax.Array
   qfrc_constraint: jax.Array
   qfrc_inverse: jax.Array
-  _impl: Union[DataCPP, DataJAX, mjxw_types.DataWarp]
+  _impl: Union[DataCPP, DataJAX, DataNabla, mjxw_types.DataWarp]
 
   @property
   def impl(self) -> Impl:
     return {
         DataCPP: Impl.CPP,
         DataJAX: Impl.JAX,
+        DataNabla: Impl.NABLA,
         mjxw_types.DataWarp: Impl.WARP,
     }[type(self._impl)]
 

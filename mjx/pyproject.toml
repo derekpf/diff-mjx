@@ -40,6 +40,9 @@ dependencies = [
 warp = [
     "warp-lang==1.14.0",
 ]
+nabla = [
+    "nablaengine",
+]
 dev = [
     "isort",
     "pyink",
