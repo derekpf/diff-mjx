@@ -19,6 +19,10 @@ import jax
 import jax.numpy as jp
 import mujoco
 from mujoco import mjx
+from mujoco.mjx._src import constraint
+from mujoco.mjx._src import forward
+from mujoco.mjx._src import solver
+from mujoco.mjx._src import support
 import mujoco.mjx.nabla as mjxn
 import numpy as np
 
@@ -118,6 +122,37 @@ def _mj_state(m, seed=0, lift=0.0):
   low = min(d.geom_xpos[g][2] - m.geom_rbound[g] for g in feet)
   d.qpos[2] += lift - low - 0.003
   return d
+
+
+def _hard_point_step(m, d):
+  """MJX's step differentiating its softened rows at the hard solution.
+
+  MJX solves for the softened rows' own qacc when it has precontact rows;
+  NablaEngine, as MuJoCo Warp, linearizes them where the forward stopped.
+  """
+  d = forward.fwd_position(m, d)
+  d = forward.fwd_velocity(m, d)
+  d = forward.fwd_actuation(m, d)
+  d = forward.fwd_acceleration(m, d)
+  soft = ('stickslip', 'liftoff', 'limit', 'frictionloss')
+  opt = m.opt.replace(
+      precontact_solimp=None, **{f'{s}_softness': 0.0 for s in soft}
+  )
+  m_hard = m.replace(opt=opt)
+  d_hard = solver.solve(m_hard, constraint.make_constraint(m_hard, d))
+  qacc = jax.lax.stop_gradient(d_hard.qacc)
+  d = constraint.make_constraint(m, d, soft=True)
+  factor = solver._ift_factor(  # pylint: disable=protected-access
+      m, jax.lax.stop_gradient(d), qacc, solver._softnesses(m)  # pylint: disable=protected-access
+  )
+  qacc = jax.lax.custom_root(
+      lambda x: solver._root(m, d, x),  # pylint: disable=protected-access
+      qacc,
+      lambda _, x: x,
+      lambda _, y: jax.scipy.linalg.cho_solve(factor, y),
+  )
+  force = support.mul_m(m, d, qacc) - d.qfrc_smooth
+  return forward.implicit(m, d.replace(qacc=qacc, qfrc_constraint=force))
 
 
 def _assert_close(a, b, rtol, atol, err_msg=''):
@@ -248,15 +283,178 @@ class NablaTest(absltest.TestCase):
       _assert_close(batched.qvel[i], one.qvel, 1e-4, 1e-5)
     self.assertTrue(np.isfinite(batched.qpos).all())
 
+  def test_gradient_options(self):
+    """Smoothing and precontact rows against MJX's, linearized at the hard qacc."""
+    xml = _XML.replace('range="-1 1"', 'range="-10 10" frictionloss="0.2"')
+    m, spec = _models(xml.replace('timestep', 'iterations="50" timestep'))
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    with jax.enable_x64(True):  # a reference accurate at the switches
+      mj = mjx.put_model(m, impl='jax')
+    smooth = dict(
+        stickslip_softness=0.2, liftoff_softness=0.5, limit_softness=1.0,
+        frictionloss_softness=1.0,
+    )
+    solimp = jp.array([0.1, 0.6, 0.2, 0.3, 3.0])
+    rng = np.random.default_rng(0)
+    wq, wv = jp.asarray(rng.normal(size=m.nq)), jp.asarray(rng.normal(size=m.nv))
+
+    def value_and_grads(step, m, d):
+      def loss(qpos, qvel, ctrl, solimp):
+        opt = m.opt.replace(precontact_solimp=solimp)
+        out = step(
+            m.replace(opt=opt), d.replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
+        )
+        return wq @ out.qpos + wv @ out.qvel, (out.qpos, out.qvel)
+
+      grad = jax.jit(jax.value_and_grad(loss, (0, 1, 2, 3), has_aux=True))
+      (_, state), g = grad(d.qpos, d.qvel, d.ctrl, m.opt.precontact_solimp)
+      return state, [x for x in g if x is not None]
+
+    for lift in (0.0, 0.02):
+      d = _mj_state(m, seed=3, lift=lift)
+      d.qpos[7:] = np.deg2rad([-10.03, 9])  # one joint just past its limit
+      d.qvel[6:], d.ctrl[:] = 0, d.qpos[7:]  # friction loss holds them
+      dx = mjx.put_data(m, d, impl='nabla')
+      with jax.enable_x64(True):
+        dj = mjx.put_data(m, d, impl='jax')
+      hard, g_hard = value_and_grads(mjx.step, mx, dx)
+      for opt in (
+          smooth,
+          {'precontact_solimp': solimp},
+          {'precontact_solimp': solimp, **smooth},
+      ):
+        opt = {'contact_stop_grad': True, **opt}
+        state, g = value_and_grads(
+            mjx.step, mx.replace(opt=mx.opt.replace(**opt)), dx
+        )
+        for a, b in zip(state, hard):
+          np.testing.assert_array_equal(a, b, str(opt))
+        with jax.enable_x64(True):
+          _, g_ref = value_and_grads(
+              _hard_point_step, mj.replace(opt=mj.opt.replace(**opt)), dj
+          )
+        for a, b in zip(g, g_ref):
+          scale = np.linalg.norm(b)
+          _assert_close(a / scale, b / scale, 0, 2e-3, str(opt))
+        change = max(
+            np.linalg.norm(a - h) / np.linalg.norm(h) for a, h in zip(g, g_hard)
+        )
+        self.assertGreater(change, 1e-2, str(opt))
+
+  def test_contact_grad_clip(self):
+    """The clip's median is over the batch; a wide one leaves the gradient."""
+    ds = [_mj_state(self.m, seed=s, lift=0.0) for s in range(4)]
+    qpos, qvel = (
+        jp.stack([getattr(self._data(d), k) for d in ds])
+        for k in ('qpos', 'qvel')
+    )
+    dx = self._data(ds[0])
+    rng = np.random.default_rng(0)
+    wq, wv = jp.asarray(rng.normal(size=(2, max(self.m.nq, self.m.nv))))
+    weight = jp.array([1.0, 1.0, 1.0, 1e3])  # an outlier world
+
+    def grads(clip, worlds, nstep=3):
+      m = self.mx.replace(
+          opt=self.mx.opt.replace(contact_grad_clip_wrt_med=clip)
+      )
+
+      def loss(qpos, qvel):
+        step = lambda q, v: nabla_forward.step(
+            m, dx.replace(qpos=q, qvel=v), nstep
+        )
+        out = jax.vmap(step)(qpos, qvel)
+        w = weight[worlds]
+        return w @ (
+            out.qpos @ wq[: self.m.nq] + out.qvel @ wv[: self.m.nv]
+        ), (out.qpos, out.qvel)
+
+      grad = jax.jit(jax.value_and_grad(loss, (0, 1), has_aux=True))
+      (_, state), g = grad(qpos[worlds], qvel[worlds])
+      return state, g
+
+    every = np.arange(4)
+    state, exact = grads(0.0, every)
+    wide_state, wide = grads(1e9, every)
+    clip_state, clipped = grads(1.0, every)
+    for a, b, c in zip(state, wide_state, clip_state):
+      np.testing.assert_array_equal(a, b)
+      np.testing.assert_array_equal(a, c)
+    for a, b in zip(wide, exact):
+      scale = np.linalg.norm(b, axis=1, keepdims=True)
+      _assert_close(a / scale, b / scale, 0, 1e-4)
+    # the outlier's clip depends on the other worlds, unless it clips everything
+    alone = lambda clip: grads(clip, every[3:])[1][0][0]
+    norm = np.linalg.norm(exact[0][3])
+    self.assertGreater(np.linalg.norm(clipped[0][3] - exact[0][3]), 0.01 * norm)
+    self.assertGreater(np.linalg.norm(clipped[0][3] - alone(1.0)), 0.01 * norm)
+    _, none = grads(1e-9, every)
+    _assert_close(none[0][3] / norm, alone(1e-9) / norm, 0, 1e-4)
+
   def test_refuses_gradient_options(self):
     dx = self._data(_mj_state(self.m))
     for opt in (
-        {'stickslip_softness': 0.1},
-        {'precontact_solimp': jp.array([0.9, 0.95, 0.001, 0.5, 2.0])},
+        {'stickslip_softness': 0.1, 'refinement_iterations': 1},
     ):
       m = self.mx.replace(opt=self.mx.opt.replace(**opt))
       with self.assertRaises(NotImplementedError, msg=str(opt)):
         jax.jit(mjx.step)(m, dx)
+
+  def test_trained_softening(self):
+    """Traced softnesses and precontact_solimp: their values and gradients."""
+    names = ('stickslip', 'liftoff', 'limit', 'frictionloss')
+    names = [f'{s}_softness' for s in names]
+    d = _mj_state(self.m, seed=3)
+    d.qpos[7:] = 0
+    qvel = jp.asarray(np.random.default_rng(0).normal(0, 0.1, (4, self.m.nv)))
+    dx = self._data(d)
+    traces = []
+
+    def losses(params, qvel, params_axis=None):
+      traces.append(0)
+
+      def loss(params, qvel):
+        solimp, soft = params
+        opt = self.mx.opt.replace(precontact_solimp=solimp, **soft)
+        out = nabla_forward.step(
+            self.mx.replace(opt=opt), dx.replace(qvel=qvel), 3
+        )
+        return (out.qvel**2).sum() + out.qpos.sum()
+
+      return jax.vmap(loss, (params_axis, 0))(params, qvel).sum()
+
+    grad = jax.jit(jax.grad(losses, (0, 1)))
+    solimp = jp.array([0.1, 0.6, 0.2, 0.3, 3.0])
+    by_value = []
+    for scale in (1.0, 0.5):
+      soft = {n: scale * x for n, x in zip(names, (0.2, 0.5, 1.0, 1.0))}
+      params = (solimp.at[1:3].multiply(scale), soft)
+      g_params, g_qvel = grad(params, qvel)
+      by_value.append(g_qvel)
+      # as with the values in the Model
+      opt = self.mx.opt.replace(precontact_solimp=params[0], **soft)
+      m = self.mx.replace(opt=opt)
+
+      def fixed(qvel, m=m):
+        out = nabla_forward.step(m, dx.replace(qvel=qvel), 3)
+        return (out.qvel**2).sum() + out.qpos.sum()
+
+      np.testing.assert_array_equal(
+          g_qvel, jax.jit(jax.vmap(jax.grad(fixed)))(qvel)
+      )
+      # each world's own parameters
+      every = jax.tree.map(lambda x: jp.stack([jp.asarray(x)] * 4), params)
+      g_every, g_qvel4 = jax.jit(
+          jax.grad(lambda p, v: losses(p, v, 0), (0, 1))
+      )(every, qvel)
+      np.testing.assert_array_equal(g_qvel, g_qvel4)
+      for a, b in zip(jax.tree.leaves(g_params), jax.tree.leaves(g_every)):
+        self.assertEqual(b.shape[0], 4)
+        _assert_close(a, b.sum(axis=0), 1e-5, 1e-6)
+      self.assertTrue((g_params[0] != 0).all())
+      for n in names[:2]:
+        self.assertNotEqual(g_params[1][n], 0, n)
+    self.assertGreater(np.abs(by_value[0] - by_value[1]).max(), 1e-3)
+    self.assertLen(traces, 3)  # one of grad for both values
 
   def test_refuses_batched_model(self):
     dx = self._data(_mj_state(self.m))
@@ -440,6 +638,31 @@ class NablaTest(absltest.TestCase):
           fd[k] = (hi - lo) / (2 * eps)
         atol = 1e-2 * max(np.abs(fd).max(), 1.0)
         _assert_close(grad, fd, 0, atol, f'{name} {i}')
+
+  def test_heightfield_gradient_options(self):
+    """Smoothing on a terrain build: the hard gradient at a vanishing band."""
+    m, spec = _models(_HFIELD_XMLS['box'])
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    w = jp.asarray(np.random.default_rng(4).normal(size=6), jp.float32)
+
+    def grad(dx, **opt):
+      mo = mx.replace(opt=mx.opt.replace(**opt))
+      loss = lambda q: nabla_forward.step(mo, dx.replace(qpos=q)).qvel @ w
+      return jax.grad(loss)(dx.qpos)
+
+    changed = 0.0
+    for i, d in enumerate(self._hfield_states(m, n=6)):
+      dx = mjx.put_data(m, d, impl='nabla')
+      hard = grad(dx)
+      scale = np.abs(hard).max()
+      small = grad(dx, stickslip_softness=1e-6)
+      _assert_close(small / scale, hard / scale, 0, 1e-3, str(i))
+      soft = grad(dx, stickslip_softness=0.2, liftoff_softness=0.2)
+      self.assertTrue(np.isfinite(soft).all())
+      changed = max(changed, np.abs(soft - hard).max() / scale)
+    self.assertGreater(changed, 1e-2)
+    with self.assertRaisesRegex(ValueError, 'terrain'):
+      grad(dx, precontact_solimp=jp.array([0.0, 0.02, 1.0, 1.0, 10.0]))
 
 
 if __name__ == '__main__':

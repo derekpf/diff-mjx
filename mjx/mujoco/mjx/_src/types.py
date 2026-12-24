@@ -524,6 +524,10 @@ class Option(PyTreeNode):
   refinement_tolerance: float
   refinement_fallback_enable: bool
   precontact_solimp: Optional[jax.Array]
+  precontact_nconmax: int
+  precontact_njmax: int
+  contact_stop_grad: bool
+  contact_grad_clip_wrt_med: float
   scan_loop: bool
   grad_backend: str
   _impl: Union[OptionJAX, mjxw_types.OptionWarp]

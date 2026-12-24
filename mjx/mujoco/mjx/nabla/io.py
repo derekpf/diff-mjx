@@ -28,12 +28,14 @@ engine model, whose pairs the terrain build replaces.
 """
 
 import dataclasses
+import functools
 import hashlib
 import json
 import operator
 from typing import Any, Optional
 
 import mujoco
+from mujoco.mjx._src import collision_driver
 from mujoco.mjx._src import types
 import numpy as np
 
@@ -55,6 +57,10 @@ class Engine:
     mocap_offset: the com word where the fixtures' poses start; -1 for none
     mocap: per fixture, the mocap id whose pose places it
     notes: what the engine model changes (nablaengine's converter notes)
+    model: the engine's MjModel
+    build: the options its library was built with (nablaengine.jax_ffi.init's)
+    cull: the model's max_geom_pairs and max_contact_points numerics, MJX's
+      limits on the pairs it collides and the contacts it keeps; None for none
   """
 
   key: str
@@ -67,6 +73,9 @@ class Engine:
   mocap_offset: int
   mocap: tuple[int, ...]
   notes: tuple[str, ...]
+  model: mujoco.MjModel
+  build: dict[str, Any]
+  cull: dict[str, Optional[int]]
 
 
 _ENGINES: dict[str, Engine] = {}
@@ -81,6 +90,19 @@ def engine(m: types.Model) -> Engine:
         "impl='nabla' in this one."
     )
   return _ENGINES[key]
+
+
+@functools.lru_cache(maxsize=None)
+def soft_adjoint(key: str, precontact: bool) -> Any:
+  """The engine's nablaengine.soft_adjoint.SoftAdjoint, built on first use."""
+  from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
+  from nablaengine import soft_adjoint as nabla_soft  # pylint: disable=g-import-not-at-top
+
+  eng = _ENGINES[key]
+  jax_ffi.select(eng.info['key'])
+  return nabla_soft.SoftAdjoint(
+      eng.model, precontact=precontact, **eng.build, **eng.cull
+  )
 
 
 def _same_structure(a: mujoco.MjModel, b: mujoco.MjModel) -> bool:
@@ -409,10 +431,8 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     max_rows = forest_step.rows_needed(config.maxcon, me)
     # A loaded library holds one terrain.
     instance = _digest(terrain.hf_head, terrain.hf_int, terrain.hf_data)
-  info = jax_ffi.init(
-      model=me, foot_pairs=[], params=params, terrain=config,
-      max_rows=max_rows, instance=instance,
-  )
+  build = dict(params=params, terrain=config, max_rows=max_rows)
+  info = jax_ffi.init(model=me, foot_pairs=[], instance=instance, **build)
   if terrain is not None:
     jax_ffi.set_terrain(terrain)
   com0 = np.zeros(info['com_words'], np.float32)
@@ -424,7 +444,13 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     com0[xfrc_offset : xfrc_offset + words.size] = words.ravel()
   mocap = converted.mocap
   mocap_offset = info['com_layout']['fixtures'][0] if mocap else -1
-  key = info['key'] + _digest(xfrc_slot, xfrc_point, com0, mocap)
+  cull = {}
+  for name in ('max_geom_pairs', 'max_contact_points'):
+    limit = collision_driver._numeric(m, name)  # pylint: disable=protected-access
+    cull[name] = limit if limit >= 0 else None
+  key = info['key'] + _digest(
+      xfrc_slot, xfrc_point, com0, mocap, repr(cull).encode()
+  )
   _ENGINES.setdefault(key, Engine(
       key=key,
       info=info,
@@ -436,6 +462,9 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
       mocap_offset=mocap_offset,
       mocap=mocap,
       notes=converted.notes,
+      model=me,
+      build=build,
+      cull=cull,
   ))
   return key
 

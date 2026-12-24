@@ -30,7 +30,7 @@ gives through qvel and qvel'. Its value stays NablaEngine's.
 """
 
 import functools
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple, Optional
 
 import jax
 from jax import numpy as jp
@@ -52,17 +52,46 @@ _CLAMP_KV, _NORMAL = 1, 3
 # contacts in buckets for at most 32 substeps (SPLIT_MAXSUB).
 _MAX_SUBSTEPS = 32
 
+_SOFTNESSES = ('stickslip', 'liftoff', 'limit', 'frictionloss')
 
-def _check_options(m: types.Model):
-  """Raises for gradient options that NablaEngine's adjoint does not apply."""
-  for name in solver._SOFTNESS_FIELDS:  # pylint: disable=protected-access
-    if getattr(m.opt, name):
-      raise NotImplementedError(
-          f"opt.{name} on the Nabla backend: the step's gradient is "
-          "NablaEngine's adjoint, which has no constraint cost smoothing."
-      )
-  if m.opt.precontact_solimp is not None:
-    raise NotImplementedError('opt.precontact_solimp on the Nabla backend.')
+
+class _GradOptions(NamedTuple):
+  """The static gradient options of a step (nablaengine.soft_adjoint)."""
+
+  precontact: bool
+  contact_stop_grad: bool
+  contact_grad_clip_wrt_med: float
+
+
+def _softening(
+    m: types.Model,
+) -> tuple[Optional[_GradOptions], Optional[jax.Array]]:
+  """m's static gradient options, and its softnesses and precontact_solimp.
+
+  Those are one float32 array, an input of the adjoint: they may be traced, and
+  a new value needs no new trace. (None, None) for the exact gradient of the
+  hard step.
+  """
+  from nablaengine import soft_adjoint  # pylint: disable=g-import-not-at-top
+
+  opt = m.opt
+  softness = {s: getattr(opt, f'{s}_softness') for s in _SOFTNESSES}
+  smoothed = any(isinstance(x, jax.Array) or x for x in softness.values())
+  if smoothed and opt.refinement_iterations:
+    raise NotImplementedError(
+        'opt.refinement_iterations on the Nabla backend: its smoothed '
+        "gradient is that at the step's hard solution."
+    )
+  static = _GradOptions(
+      precontact=opt.precontact_solimp is not None,
+      contact_stop_grad=bool(opt.contact_stop_grad),
+      contact_grad_clip_wrt_med=float(opt.contact_grad_clip_wrt_med),
+  )
+  if not smoothed and not any(static):
+    return None, None
+  return static, soft_adjoint.softening(
+      **softness, precontact_solimp=opt.precontact_solimp
+  )
 
 
 def _batched(tree: Any) -> bool:
@@ -73,11 +102,21 @@ def _batched(tree: Any) -> bool:
 
 
 def _check_model(m: types.Model):
-  if _batched(m):
+  # (the softening is an input of each world)
+  softening = [f'{s}_softness' for s in _SOFTNESSES] + ['precontact_solimp']
+  if _batched(m.replace(opt=m.opt.replace(**dict.fromkeys(softening)))):
     raise NotImplementedError(
         'a batched (e.g. randomized) Model on the Nabla backend: NablaEngine '
         'compiles the model put with put_model into its engine.'
     )
+
+
+def _broadcast(axis_size: int, in_batched: Any, args: Any) -> list[jax.Array]:
+  """A custom_vmap rule's args, each with the batch axis."""
+  return [
+      x if b else jp.broadcast_to(x, (axis_size,) + x.shape)
+      for x, b in zip(args, in_batched)
+  ]
 
 
 def _worlds(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -93,12 +132,8 @@ def _worlds(fn: Callable[..., Any]) -> Callable[..., Any]:
 
   @call.def_vmap
   def rule(axis_size, in_batched, *args):
-    args = [
-        x if b else jp.broadcast_to(x, (axis_size,) + x.shape)
-        for x, b in zip(args, in_batched)
-    ]
-    flat = [x.reshape((-1,) + x.shape[2:]) for x in args]
-    out = call(*flat)
+    args = _broadcast(axis_size, in_batched, args)
+    out = call(*(x.reshape((-1,) + x.shape[2:]) for x in args))
     out = jax.tree.map(lambda y: y.reshape((axis_size, -1) + y.shape[1:]), out)
     return out, jax.tree.map(lambda _: True, out)
 
@@ -116,24 +151,24 @@ def _world(fn: Callable[..., Any]) -> Callable[..., Any]:
 
   @call.def_vmap
   def rule(axis_size, in_batched, *args):
-    args = [
-        x if b else jp.broadcast_to(x, (axis_size,) + x.shape)
-        for x, b in zip(args, in_batched)
-    ]
-    out = batched(*args)
+    out = batched(*_broadcast(axis_size, in_batched, args))
     return out, jax.tree.map(lambda _: True, out)
 
   return call
 
 
 @functools.lru_cache(maxsize=None)
-def _dynamics(key: str, iterations: int, substeps: int):
-  """NablaEngine's substeps.
+def _dynamics(
+    key: str, iterations: int, substeps: int, options: Optional[_GradOptions]
+):
+  """NablaEngine's substeps, with the static gradient options.
 
-  (qpos, qvel, warm, ctrl, com) -> (qpos, qvel, warm, info), differentiable in
-  reverse mode in qpos, qvel, ctrl and com (the applied wrenches); warm (the
-  solver's warm start) and info (int32: Newton iterations of the last substep,
-  contacts, constraint rows, flags) have no derivative.
+  (qpos, qvel, warm, ctrl, com, soft) -> (qpos, qvel, warm, info),
+  differentiable in reverse mode in qpos, qvel, ctrl, com (the applied
+  wrenches) and soft (_softening's array; None without options), which only the
+  derivative depends on; warm (the solver's warm start) and info (int32: Newton
+  iterations of the last substep, contacts, constraint rows, flags) have no
+  derivative.
   """
   from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
 
@@ -155,36 +190,65 @@ def _dynamics(key: str, iterations: int, substeps: int):
 
     return _world(fn)
 
-  def backward(tape, com, g_qpos, g_qvel):
+  def backward(soft_grad, tape, com, g_qpos, g_qvel, *soft):
     jax_ffi.select(lib)
     friction = jp.ones(tape.shape[:1], f32)
-    r = jax_ffi.backward(
-        tape, friction, com, g_qpos, g_qvel,
-        substeps=substeps, clamp_kv=_CLAMP_KV, normal=_NORMAL,
-    )
+    if options is None:
+      r = jax_ffi.backward(
+          tape, friction, com, g_qpos, g_qvel,
+          substeps=substeps, clamp_kv=_CLAMP_KV, normal=_NORMAL,
+      )
+      g_soft = None
+    else:
+      precontact, stop_grad, clip = options
+      r = io.soft_adjoint(key, precontact).backward(
+          tape, friction, com, g_qpos, g_qvel, *soft,
+          substeps=substeps, soft_grad=soft_grad,
+          contact_stop_grad=stop_grad,
+          contact_grad_clip_wrt_med=clip,
+      )
+      g_soft = r[4]
+      r = r[:4] + r[5:]
     g_com = jp.zeros_like(com)
     if param_words:
       g_com = g_com.at[:, com.shape[1] - param_words :].set(r[4])
-    return r[0], r[1], r[2], g_com
+    return r[0], r[1], r[2], g_com, g_soft
 
-  step, step_tape, step_bwd = forward(False), forward(True), _world(backward)
+  step, step_tape = forward(False), forward(True)
+  step_bwd = {
+      grad: _world(functools.partial(backward, grad)) for grad in (False, True)
+  }
 
   @jax.custom_vjp
-  def dynamics(qpos, qvel, warm, ctrl, com):
+  def dynamics(qpos, qvel, warm, ctrl, com, soft):
+    del soft
     return step(qpos, qvel, warm, ctrl, com)
 
-  def dynamics_fwd(qpos, qvel, warm, ctrl, com):
+  def dynamics_fwd(*primals):
+    # (symbolic zeros: soft's own gradient has a cost, taken only if asked for)
+    soft_grad = options is not None and primals[5].perturbed
+    qpos, qvel, warm, ctrl, com, soft = (
+        jax.custom_derivatives.custom_vjp_primal_tree_values(primals)
+    )
     qpos1, qvel1, warm1, info, tape = step_tape(qpos, qvel, warm, ctrl, com)
-    return (qpos1, qvel1, warm1, info), (tape, com, warm)
+    pullback = jax.tree_util.Partial(step_bwd[soft_grad], tape, com)
+    soft = () if soft is None else (soft,)
+    return (qpos1, qvel1, warm1, info), (pullback, soft)
 
   def dynamics_bwd(res, ct):
-    tape, com, warm = res
+    pullback, soft = res
     # warm's and info's cotangents (ct[2], ct[3]) have nowhere to go: the
     # adjoint takes only qpos' and qvel''s.
-    dq, dv, du, dcom = step_bwd(tape, com, ct[0], ct[1])
-    return dq, dv, jp.zeros_like(warm), du, dcom
+    dq, dv = (
+        jp.zeros(x.shape, x.dtype)
+        if isinstance(x, jax.custom_derivatives.SymbolicZero)
+        else x
+        for x in ct[:2]
+    )
+    dq, dv, du, dcom, dsoft = pullback(dq, dv, *soft)
+    return dq, dv, None, du, dcom, dsoft
 
-  dynamics.defvjp(dynamics_fwd, dynamics_bwd)
+  dynamics.defvjp(dynamics_fwd, dynamics_bwd, symbolic_zeros=True)
   return dynamics
 
 
@@ -312,12 +376,15 @@ def _complete(
 
 def _inputs(m: types.Model, d: types.Data):
   eng = io.engine(m)
-  _check_options(m)
   _check_model(m)
   f32 = jp.float32
   com = _com(eng, d)
   state = tuple(x.astype(f32) for x in (d.qpos, d.qvel, d.qacc_warmstart))
-  return eng, state, d.ctrl.astype(f32), com
+  options, soft = _softening(m)
+  dynamics = functools.partial(
+      _dynamics, eng.key, int(m.opt.iterations), options=options
+  )
+  return eng, dynamics, state, (d.ctrl.astype(f32), com, soft)
 
 
 def _cast(x: jax.Array, like: jax.Array) -> jax.Array:
@@ -330,9 +397,8 @@ def forward(m: types.Model, d: types.Data) -> types.Data:
   NablaEngine runs one substep from d's state for the acceleration its solve
   finds there; the state is left as it is.
   """
-  eng, state, ctrl, com = _inputs(m, d)
-  dyn = _dynamics(eng.key, int(m.opt.iterations), 1)
-  _, qvel, qacc, info = dyn(*state, ctrl, com)
+  eng, dynamics, state, inputs = _inputs(m, d)
+  _, qvel, qacc, info = dynamics(1)(*state, *inputs)
   qacc, qvel = _cast(qacc, d.qacc), _cast(qvel, d.qvel)
   d = _complete(eng, io.as_jax(m), io.as_jax(d), qacc, qvel)
   d = d.tree_replace({'_impl.solver_niter': info[0]})
@@ -348,7 +414,18 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   NablaEngine's acceleration; see forward) and the state after it.
   Differentiable in reverse mode in qpos, qvel, ctrl and xfrc_applied, also
   under vmap and scan (qacc's derivative: see the module docstring); the
-  dynamics have no derivative in the mocap poses.
+  dynamics have no derivative in the mocap poses. The gradient options are
+  opt.*_softness, precontact_solimp, contact_stop_grad and
+  contact_grad_clip_wrt_med: they change only the gradient, which linearizes the
+  softened rows at the hard step's qacc (nablaengine.soft_adjoint). The clip's
+  median is over the batch.
+
+  The softnesses and precontact_solimp may be traced arrays, set per call with
+  m.opt.replace, also batched by vmap. A new value needs no new trace. The step
+  is differentiable in them: the derivative of the softened step at the hard
+  qacc, in which, as in MJX, the length scales of the smoothing bands are
+  constants. Rows whose band is 0 are hard and give the softness no derivative;
+  a negative softness counts as 0.
 
   NablaEngine simulates the model put_model compiled into its engine: Model
   physics fields changed afterwards, qfrc_applied and eq_active do not reach
@@ -364,14 +441,11 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   """
   if nstep < 1:
     raise ValueError(f'nstep must be positive, got {nstep}.')
-  eng, (qpos, qvel, warm), ctrl, com = _inputs(m, d)
-  iterations = int(m.opt.iterations)
+  eng, dynamics, (qpos, qvel, warm), inputs = _inputs(m, d)
   for n in range(nstep - 1, 0, -_MAX_SUBSTEPS):
-    dyn = _dynamics(eng.key, iterations, min(n, _MAX_SUBSTEPS))
-    qpos, qvel, warm, _ = dyn(qpos, qvel, warm, ctrl, com)
-  qpos1, qvel1, warm1, info = _dynamics(eng.key, iterations, 1)(
-      qpos, qvel, warm, ctrl, com
-  )
+    substeps = dynamics(min(n, _MAX_SUBSTEPS))
+    qpos, qvel, warm, _ = substeps(qpos, qvel, warm, *inputs)
+  qpos1, qvel1, warm1, info = dynamics(1)(qpos, qvel, warm, *inputs)
   start = io.as_jax(d).replace(
       qpos=_cast(qpos, d.qpos), qvel=_cast(qvel, d.qvel)
   )

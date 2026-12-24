@@ -302,6 +302,19 @@ def _put_option(
   fields['precontact_solimp'] = (
       None if precontact_solimp is None else jp.array(precontact_solimp)
   )
+  # The Warp backward's room for the precontact pass's contacts and rows per
+  # world; 0 for the Data's own (nconmax, njmax). Nabla sizes its own.
+  fields['precontact_nconmax'] = int(getattr(o, 'precontact_nconmax', 0))
+  fields['precontact_njmax'] = int(getattr(o, 'precontact_njmax', 0))
+  # The Warp and Nabla backwards hold contact positions and frames constant, as
+  # MJX's collision always does; False keeps their gradient.
+  fields['contact_stop_grad'] = bool(getattr(o, 'contact_stop_grad', True))
+  # The Warp and Nabla backwards scale each geom's pose cotangent in their
+  # collision reverse down to this multiple of the median over worlds and geoms;
+  # 0 for no clip.
+  fields['contact_grad_clip_wrt_med'] = float(
+      getattr(o, 'contact_grad_clip_wrt_med', 0.0)
+  )
   fields['scan_loop'] = bool(getattr(o, 'scan_loop', True))
   # Gradient backend of the constraint solve (see solver.grad_backend).
   fields['grad_backend'] = getattr(o, 'grad_backend', 'ift')
@@ -493,12 +506,16 @@ def _put_model_nabla(
   """Puts mujoco.MjModel onto a device for the Nabla implementation.
 
   The Model holds the JAX model's fields and the key of the NablaEngine engine
-  registered for m (mujoco.mjx.nabla.io.register).
+  registered for m (mujoco.mjx.nabla.io.register). opt.contact_stop_grad is
+  False: NablaEngine's adjoint differentiates contact positions and frames.
   """
   from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
 
   mx = _put_model_jax(m, device)
-  return mx.replace(_impl=nabla_io.model_impl(mx, nabla_io.register(m, spec)))
+  return mx.replace(
+      _impl=nabla_io.model_impl(mx, nabla_io.register(m, spec)),
+      opt=mx.opt.replace(contact_stop_grad=False),
+  )
 
 
 def _put_model_warp(
