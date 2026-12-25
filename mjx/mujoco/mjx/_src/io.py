@@ -302,15 +302,15 @@ def _put_option(
   fields['precontact_solimp'] = (
       None if precontact_solimp is None else jp.array(precontact_solimp)
   )
-  # The Warp backward's room for the precontact pass's contacts and rows per
-  # world; 0 for the Data's own (nconmax, njmax). Nabla sizes its own.
+  # Room for the precontact pass's contacts and rows per world, which training
+  # scripts set; no backend of this branch reads it (Nabla sizes its own).
   fields['precontact_nconmax'] = int(getattr(o, 'precontact_nconmax', 0))
   fields['precontact_njmax'] = int(getattr(o, 'precontact_njmax', 0))
-  # The Warp and Nabla backwards hold contact positions and frames constant, as
+  # The Nabla backward holds contact positions and frames constant, as
   # MJX's collision always does; False keeps their gradient.
   fields['contact_stop_grad'] = bool(getattr(o, 'contact_stop_grad', True))
-  # The Warp and Nabla backwards scale each geom's pose cotangent in their
-  # collision reverse down to this multiple of the median over worlds and geoms;
+  # The Nabla backward scales each geom's pose cotangent in its collision
+  # reverse down to this multiple of the median over worlds and geoms;
   # 0 for no clip.
   fields['contact_grad_clip_wrt_med'] = float(
       getattr(o, 'contact_grad_clip_wrt_med', 0.0)

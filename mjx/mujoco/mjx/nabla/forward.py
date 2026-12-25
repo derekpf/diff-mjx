@@ -94,21 +94,31 @@ def _softening(
   )
 
 
-def _batched(tree: Any) -> bool:
-  return any(
-      isinstance(x, jax.core.Tracer) and type(x).__name__ == 'BatchTracer'
-      for x in jax.tree.leaves(tree)
-  )
+@jax.custom_batching.custom_vmap
+def _unbatched(x: Any, model: Any) -> Any:
+  """x; raises where a vmap at any level batches model."""
+  del model
+  return x
 
 
-def _check_model(m: types.Model):
-  # (the softening is an input of each world)
-  softening = [f'{s}_softness' for s in _SOFTNESSES] + ['precontact_solimp']
-  if _batched(m.replace(opt=m.opt.replace(**dict.fromkeys(softening)))):
+@_unbatched.def_vmap
+def _unbatched_rule(axis_size: int, in_batched: Any, x: Any, model: Any):
+  del axis_size
+  if any(jax.tree.leaves(in_batched[1])):
     raise NotImplementedError(
         'a batched (e.g. randomized) Model on the Nabla backend: NablaEngine '
         'compiles the model put with put_model into its engine.'
     )
+  return _unbatched(x, model), in_batched[0]
+
+
+def _one_model(m: types.Model, x: jax.Array) -> jax.Array:
+  """x, without a derivative; raises if m has a batch axis."""
+  # (the softening is an input of each world)
+  softening = [f'{s}_softness' for s in _SOFTNESSES] + ['precontact_solimp']
+  m = m.replace(opt=m.opt.replace(**dict.fromkeys(softening)))
+  traced = [x for x in jax.tree.leaves(m) if isinstance(x, jax.core.Tracer)]
+  return _unbatched(*jax.lax.stop_gradient((x, traced)))
 
 
 def _broadcast(axis_size: int, in_batched: Any, args: Any) -> list[jax.Array]:
@@ -342,9 +352,15 @@ def _qacc(
       y -= h * qderiv @ qacc_int
   else:
     raise NotImplementedError(f'integrator {m.opt.integrator} on Nabla.')
-  qacc_d = smooth.solve_m(m, d, y)
-  qacc = jax.lax.stop_gradient(qacc)
-  return qacc + (qacc_d - jax.lax.stop_gradient(qacc_d))
+  # M qacc = y implicitly at NablaEngine's qacc: one solve in the backward, none
+  # in the forward.
+  factor = jax.lax.stop_gradient(d)
+  return jax.lax.custom_root(
+      lambda x: support.mul_m(m, d, x) - y,
+      jax.lax.stop_gradient(qacc),
+      lambda _, x: x,
+      lambda _, r: smooth.solve_m(m, factor, r),
+  )
 
 
 def _complete(
@@ -376,10 +392,10 @@ def _complete(
 
 def _inputs(m: types.Model, d: types.Data):
   eng = io.engine(m)
-  _check_model(m)
   f32 = jp.float32
   com = _com(eng, d)
-  state = tuple(x.astype(f32) for x in (d.qpos, d.qvel, d.qacc_warmstart))
+  warm = _one_model(m, d.qacc_warmstart)
+  state = tuple(x.astype(f32) for x in (d.qpos, d.qvel, warm))
   options, soft = _softening(m)
   dynamics = functools.partial(
       _dynamics, eng.key, int(m.opt.iterations), options=options

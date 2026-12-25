@@ -460,8 +460,9 @@ class NablaTest(absltest.TestCase):
     dx = self._data(_mj_state(self.m))
     damping = jp.stack([self.mx.dof_damping] * 2)
     step = lambda dmp: mjx.step(self.mx.replace(dof_damping=dmp), dx).qpos
-    with self.assertRaises(NotImplementedError):
-      jax.vmap(step)(damping)
+    for f in (step, jax.jit(step), jax.checkpoint(step)):
+      with self.assertRaises(NotImplementedError):
+        jax.vmap(f)(damping)
 
   def test_mocap_contacts(self):
     """A mocap body collides at its mocap pose."""
