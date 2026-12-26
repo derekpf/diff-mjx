@@ -810,7 +810,8 @@ class NablaTest(absltest.TestCase):
       np.testing.assert_array_less(contact.includemargin, contact.dist)
 
   def test_model_forms(self):
-    """Frames, disable flags and contact gaps mean what they do in MuJoCo."""
+    """Frames, disable flags, contact gaps and dimensions mean what they do in
+    MuJoCo; so do 64-bit inputs."""
     arm = (
         '<mujoco><option>{flag}</option><worldbody>{frame}<body>'
         '<joint name="j" axis="0 1 0" damping="1" stiffness="2"/>'
@@ -832,6 +833,34 @@ class NablaTest(absltest.TestCase):
     """)
     dist = dx._impl.contact.dist[: d.ncon]  # pylint: disable=protected-access
     _assert_close(dist, d.contact.dist, 0, 1e-5)
+    ball = (
+        '<mujoco><default><geom condim="{}" friction=".3 .02 .001"/></default>'
+        '<worldbody><geom type="plane" size="1 1 1"/><body pos="0 0 .08">'
+        '<freejoint/><geom size=".1"/></body></worldbody></mujoco>'
+    )
+    for condim in (1, 4):
+      _, d = self._assert_steps_as_mujoco(ball.format(condim))
+      self.assertEqual(d.contact.dim, condim)
+    with self.assertRaisesRegex(ValueError, 'no rolling friction'):
+      self._assert_steps_as_mujoco(ball.format(6))
+    with jax.enable_x64(True):
+      dx, _ = self._assert_steps_as_mujoco(ball.format(3))
+      self.assertEqual(dx.qvel.dtype, jp.float64)
+
+  def test_without_spec(self):
+    """A model in the engine's own form, its contacts all explicit pairs."""
+    m = mujoco.MjModel.from_xml_string("""
+      <mujoco><default><geom contype="0" conaffinity="0"/></default><worldbody>
+        <geom name="floor" type="plane" size="1 1 1"/>
+        <body pos="0 0 .098"><freejoint/><geom name="ball" size=".1"/></body>
+      </worldbody><contact><pair geom1="floor" geom2="ball"/></contact></mujoco>
+    """)
+    d = mujoco.MjData(m)
+    dx = mjx.put_data(m, d, impl='nabla')
+    dx = jax.jit(mjx.step)(mjx.put_model(m, impl='nabla'), dx)
+    mujoco.mj_step(m, d)
+    self.assertEqual(d.ncon, 1)
+    _assert_close(dx.qvel, d.qvel, 1e-5, 1e-5)
 
   def test_refuses_unmodeled_fields(self):
     """Fields that the engine has no code for."""
@@ -845,6 +874,10 @@ class NablaTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'T15'):
         m, spec = _models(xml.format(*fields))
         mjx.put_model(m, impl='nabla', spec=spec)
+    elliptic = '<mujoco><option cone="elliptic"/>'
+    m, spec = _models(elliptic + xml.format('', '')[len('<mujoco>') :])
+    with self.assertRaisesRegex(NotImplementedError, 'elliptic'):
+      mjx.put_model(m, impl='nabla', spec=spec)
 
   def test_refuses_batched_model(self):
     dx = self._data(_mj_state(self.m))
@@ -892,9 +925,16 @@ class NablaTest(absltest.TestCase):
     _, d = self._assert_steps_as_mujoco(xml.format(''), seed=2)
     self.assertGreater(d.ncon, 0)
     weld = '<equality><weld body1="wall" body2="ball"/></equality>'
-    m, spec = _models(xml.format(weld))
-    with self.assertRaisesRegex(NotImplementedError, 'mocap'):
-      mjx.put_model(m, impl='nabla', spec=spec)
+    tendon = """<tendon><spatial stiffness="100" springlength="1">
+      <site site="a"/><site site="b"/></spatial></tendon>"""
+    sites = (
+        xml.replace('0 0 90">', '0 0 90"><site name="a"/>')
+        .replace('<freejoint/>', '<freejoint/><site name="b"/>')
+    )
+    for x in (xml.format(weld), sites.format(tendon)):
+      m, spec = _models(x)
+      with self.assertRaisesRegex(NotImplementedError, 'mocap'):
+        mjx.put_model(m, impl='nabla', spec=spec)
 
   def test_changed_model(self):
     """Changes to the MjModel reach the engine, or are refused."""
@@ -917,6 +957,37 @@ class NablaTest(absltest.TestCase):
                      ' polycoef=".2 1 0 0 0"/></equality><actuator>'),
         deactivate,
     )
+
+    def move(m):
+      m.body_pos[m.body('low').id] += [0.02, 0, 0.01]
+      m.site_pos[m.site('top').id] += [0, 0.03, 0]
+      mujoco.mj_setConst(m, mujoco.MjData(m))
+
+    # (the spring keeps the MjModel's rest length, of the poses before)
+    self._assert_steps_as_mujoco("""
+      <mujoco><worldbody>
+        <site name="top" pos="0 0 1"/>
+        <body name="high" pos="0 0 .8"><joint axis="0 1 0"/>
+          <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+          <body name="low" pos=".2 0 0"><joint axis="0 1 0"/>
+            <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            <site name="tip" pos=".2 0 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <tendon><spatial stiffness="50" damping=".1">
+        <site site="top"/><site site="tip"/></spatial></tendon></mujoco>
+    """, move)
+
+    m, spec = _models("""
+      <mujoco><asset><mesh name="tet" vertex="0 0 0 .1 0 0 0 .1 0 0 0 .1"/>
+      </asset><worldbody><geom type="plane" size="1 1 .1"/>
+        <body pos="0 0 .2"><freejoint/><geom type="mesh" mesh="tet"/></body>
+      </worldbody></mujoco>
+    """)
+    m.mesh_vert[1, 0] *= 2
+    with self.assertRaisesRegex(NotImplementedError, 'mesh_vert'):
+      mjx.put_model(m, impl='nabla', spec=spec)
 
     m, spec = _models()
     m.geom_type[m.geom('foot2').id] = mujoco.mjtGeom.mjGEOM_BOX
@@ -1056,7 +1127,8 @@ class NablaTest(absltest.TestCase):
     self.assertGreater(walls, 0)
 
   def test_heightfield_models(self):
-    """Two terrains of one model, and two heightfields with a plane in one."""
+    """Two terrains of one model, two heightfields with a plane in one, and the
+    contacts' solver parameters and an excluded body on a heightfield."""
     m1, spec = _models(_HFIELD_XMLS['sphere'])
     m2 = spec.compile()
     m2.hfield_data[:] = m2.hfield_data[::-1].copy()
@@ -1068,7 +1140,15 @@ class NablaTest(absltest.TestCase):
     spec3.worldbody.add_geom(
         type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 1], pos=[0, 0, 0.03]
     )
-    models = [(m1, spec), (m2, spec), (spec3.compile(), spec3)]
+    spec4 = spec.copy()  # mixed solver parameters; a welded body, excluded
+    spec4.geoms[0].solmix, spec4.geoms[0].solref = 3, [0.03, 1]
+    ball = spec4.bodies[1]
+    ball.add_body(name='welded').add_geom(size=[0.2, 0, 0], mass=0.1)
+    spec4.add_exclude(bodyname1='world', bodyname2='welded')
+    models = [
+        (m1, spec), (m2, spec), (spec3.compile(), spec3),
+        (spec4.compile(), spec4),
+    ]
     models = [(m, mjx.put_model(m, impl='nabla', spec=s)) for m, s in models]
     step = jax.jit(nabla_forward.step)
     for m, mx in models + models[:1]:
@@ -1078,7 +1158,7 @@ class NablaTest(absltest.TestCase):
         mujoco.mj_step(m, d)
         touched.update(d.contact.geom.ravel())
         _assert_close(dx.qvel, d.qvel, 1e-3, 1e-3, f'{m.ngeom} geoms, {i}')
-      self.assertLen(touched, m.ngeom)
+      self.assertLen(touched, m.ngeom - m.nexclude)
 
   def test_heightfield_grad(self):
     """The step's gradient in the pose, through the contacts' geometry."""

@@ -164,6 +164,8 @@ def _write_back(spec: mujoco.MjSpec, m: mujoco.MjModel):
       setattr(sg, f, int(getattr(m, f'geom_{f}')[sg.id]))
   for se in spec.equalities:
     se.active = bool(m.eq_active0[se.id])
+  for st in spec.tendons:  # (the compiler's follows new poses, m's does not)
+    st.springlength = m.tendon_lengthspring[st.id]
   compiled = spec.compile()
 
   def lost(name):
@@ -172,15 +174,19 @@ def _write_back(spec: mujoco.MjSpec, m: mujoco.MjModel):
       return not np.array_equal(a, b)
     return a.shape != b.shape or not np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
+  unread = {'stat.meaninertia'}  # (it only scales the solver's tolerance)
+  if mujoco.mjtEq.mjEQ_TENDON not in m.eq_type:
+    unread.add('tendon_length0')
   read = lambda f: f is not None and f.kind not in ('derived', 'irrelevant')
   names = [
       name for name in fields.model_fields(m)
-      if read(fields.classify(name)) and lost(name)
+      if name not in unread and read(fields.classify(name)) and lost(name)
   ]
   if names:
     raise NotImplementedError(
         "put_model(impl='nabla'): changes to the MjModel that its MjSpec does "
-        f'not take: {names}. Make them in the spec.'
+        f'not take: {names}. Make them in the spec, or call mj_setConst after '
+        'changing the MjModel if only *_invweight0 are listed.'
     )
 
 
@@ -375,6 +381,17 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
           f'equality {m.equality(e).name!r} with a mocap body on the Nabla '
           'backend.'
       )
+  wraps = mujoco.mjtWrap
+  for t in range(m.ntendon):
+    path = slice(m.tendon_adr[t], m.tendon_adr[t] + m.tendon_num[t])
+    ids, kind = m.wrap_objid[path], m.wrap_type[path]
+    geoms = ids[np.isin(kind, [wraps.mjWRAP_SPHERE, wraps.mjWRAP_CYLINDER])]
+    sites = ids[kind == wraps.mjWRAP_SITE]
+    bodies = [*m.site_bodyid[sites], *m.geom_bodyid[geoms]]
+    if any(_mocap_id(m, b) >= 0 for b in bodies):
+      raise NotImplementedError(
+          f'tendon {m.tendon(t).name!r} on a mocap body on the Nabla backend.'
+      )
   for b in range(1, m.nbody):
     if m.body_jntnum[b] and _mocap_id(m, m.body_parentid[b]) >= 0:
       raise NotImplementedError(
@@ -526,6 +543,8 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     raise NotImplementedError(
         'activation states (MjModel.na > 0) on the Nabla backend'
     )
+  if m.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC:  # (not with xfrc_applied)
+    raise NotImplementedError('the elliptic friction cone on the Nabla backend')
   converted = _engine_model(m, spec)
   me = converted.model
   _check_layout(m, me)
@@ -541,11 +560,9 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
   contacts = dict(contact_forces=True, contact_frame=True)
   if _reads_contacts(m):
     contacts['contact_grad'] = True
-    cone, dims = me.opt.cone, me.pair_dim[: me.npair]
-    if cone == mujoco.mjtCone.mjCONE_ELLIPTIC or (dims > 3).any():
+    if (me.pair_dim[: me.npair] > 3).any():
       raise NotImplementedError(
-          'sensors of contact forces with an elliptic cone or a condim above 3 '
-          'on the Nabla backend'
+          'sensors of contact forces with a condim above 3 on the Nabla backend'
       )
   config, terrain = converted.terrain or (None, None)
   max_rows = instance = None

@@ -352,12 +352,15 @@ class Reference:
     )
     words = int(re.search(r'PRE_WORDS (\d+)', units['dk_ffi.cu']).group(1))
     # the pass that backward runs first, its table kept
+    lib = self.adjoint._lib  # pylint: disable=protected-access
+    lib.pre_scratch.restype = ctypes.c_size_t
+    scratch = jp.zeros(lib.pre_scratch(ctypes.c_size_t(nw)) // 4 + 1)
     soft, table = jp.tile(soft, (nw, 1)), jp.zeros((nw, words), jp.float32)
     args = [
         ctypes.c_void_p(x.block_until_ready().unsafe_buffer_pointer())
-        for x in (tape, com, soft, table)
+        for x in (tape, com, soft, table, scratch)
     ]
-    status = self.adjoint._lib.pre_launch(None, nw, 1, *args)  # pylint: disable=protected-access
+    status = lib.pre_launch(None, nw, 1, *args)
     status = status or ctypes.CDLL('libcuda.so.1').cuCtxSynchronize()
     if status:
       raise RuntimeError(f'k_precontact: {status}')
@@ -537,13 +540,24 @@ class ModelReference(Reference):
   def model_data(self, dx, w: int) -> mujoco.MjData:
     """World w's state on m."""
     d = mujoco.MjData(self.m)
-    for f in ('qpos', 'qvel', 'ctrl', 'mocap_pos', 'mocap_quat'):
+    fields = ('qpos', 'qvel', 'ctrl', 'mocap_pos', 'mocap_quat', 'xfrc_applied')
+    for f in fields:
       getattr(d, f)[:] = np.asarray(getattr(dx, f)[w], np.float32)
     return d
+
+  def _applied(self, dx, w: int) -> np.ndarray:
+    """World w's xfrc_applied as forces on the dofs."""
+    d, force = self.model_data(dx, w), np.zeros(self.m.nv)
+    mujoco.mj_kinematics(self.m, d)
+    mujoco.mj_comPos(self.m, d)
+    for b, f in enumerate(d.xfrc_applied):
+      mujoco.mj_applyFT(self.m, d, f[:3], f[3:], d.xipos[b], b, force)
+    return force
 
   def engine_data(self, dx, w: int) -> mujoco.MjData:
     """World w's state on the engine's model, its mocap fixtures in place."""
     d0 = self.data(dx.qpos[w], dx.qvel[w], dx.ctrl[w])
+    d0.qfrc_applied[:] = self._applied(dx, w)
     if not self.engine.mocap:
       return d0
     me = copy.copy(self.me)
@@ -565,6 +579,7 @@ class ModelReference(Reference):
         g.sameframe = 0  # (its body's frame, before)
     d = mujoco.MjData(me)
     d.qpos[:], d.qvel[:], d.ctrl[:] = d0.qpos, d0.qvel, d0.ctrl
+    d.qfrc_applied[:] = d0.qfrc_applied
     return d
 
   def judge_heightfields(self, d, rows: Rows):
@@ -626,6 +641,7 @@ def differences(
     d.qpos[:], d.qvel[:] = d0.qpos, d0.qvel + x[m.nv : 2 * m.nv]
     d.ctrl[:] = d0.ctrl + x[2 * m.nv :]
     d.mocap_pos[:], d.mocap_quat[:] = d0.mocap_pos, d0.mocap_quat
+    d.xfrc_applied[:] = d0.xfrc_applied
     mujoco.mj_integratePos(m, d.qpos, x[: m.nv], 1.0)
     mujoco.mj_step(m, d)
     value = wq @ d.qpos + wv @ d.qvel
