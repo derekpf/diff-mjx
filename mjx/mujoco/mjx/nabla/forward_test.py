@@ -29,6 +29,7 @@ import numpy as np
 if mjxn.NABLA_INSTALLED:
   from mujoco.mjx.nabla import forward as nabla_forward  # pylint: disable=g-import-not-at-top
   from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
+  from mujoco.mjx.nabla import test_util  # pylint: disable=g-import-not-at-top
 
 # A floating torso on two hinged legs: contype/conaffinity contacts with the
 # floor (explicit pairs in the engine), a jointless child body (fused into the
@@ -283,6 +284,164 @@ class NablaTest(absltest.TestCase):
       _assert_close(batched.qvel[i], one.qvel, 1e-4, 1e-5)
     self.assertTrue(np.isfinite(batched.qpos).all())
 
+  def test_transformations(self):
+    """Each world's gradient is the same under every way to batch and compile,
+    exact and softened."""
+    worlds = [self._data(_mj_state(self.m, seed=s)) for s in range(4)]
+    batch = jax.tree.map(lambda *x: jp.stack(x), *worlds)
+    soft = dict(
+        stickslip_softness=0.2, liftoff_softness=0.5, limit_softness=1.0,
+        precontact_solimp=jp.array([0.1, 0.6, 0.2, 0.3, 3.0]),
+    )
+
+    def split(x):  # two batches of two
+      return jax.tree.map(lambda x: x.reshape(2, 2, *x.shape[1:]), x)
+
+    for opt in ({}, soft):
+      mx = self.mx.replace(opt=self.mx.opt.replace(**opt))
+
+      def loss(ctrl, dx, wrap=lambda f: f, mx=mx):
+        step = wrap(lambda dx: nabla_forward.step(mx, dx, 2))
+        body = lambda dx, _: (step(dx), dx.qvel.sum())
+        dx, out = jax.lax.scan(body, dx.replace(ctrl=ctrl), None, length=2)
+        return out.sum() + (dx.qpos**2).sum()
+
+      grad = jax.grad(loss)
+      remat = jax.grad(lambda c, d: loss(c, d, jax.checkpoint))  # pylint: disable=cell-var-from-loop
+      inner = jax.grad(lambda c, d: loss(c, d, jax.jit))  # pylint: disable=cell-var-from-loop
+      total = lambda c, d: jax.vmap(loss)(c, d).sum()  # pylint: disable=cell-var-from-loop
+      want = np.stack([jax.jit(grad)(dx.ctrl, dx) for dx in worlds])
+      self.assertTrue((np.abs(want).max(axis=1) > 0).all())
+      for name, f in {
+          'jit(vmap)': jax.jit(jax.vmap(grad)),
+          'vmap(jit)': jax.vmap(jax.jit(grad)),
+          'vmap': jax.vmap(grad),
+          'inner jit': jax.jit(jax.vmap(inner)),
+          'checkpoint': jax.jit(jax.vmap(remat)),
+          'grad(vmap)': jax.jit(jax.grad(total)),
+          'nested vmap': lambda c, d: jax.jit(jax.vmap(jax.vmap(grad)))(  # pylint: disable=cell-var-from-loop
+              split(c), split(d)
+          ).reshape(c.shape),
+          'map': lambda c, d: jax.lax.map(lambda x: grad(*x), (c, d)),  # pylint: disable=cell-var-from-loop
+      }.items():
+        got = np.asarray(f(batch.ctrl, batch))
+        scale = np.abs(want).max(axis=1, keepdims=True)
+        _assert_close(got / scale, want / scale, 0, 1e-4, f'{name} {opt}')
+
+  def test_engine_options(self):
+    """Models that differ only in an option compiled into the engine."""
+    step = jax.jit(nabla_forward.step)
+    results = []
+    for option in ('', 'ccd_iterations="1"', ''):
+      m, spec = _models(f"""<mujoco><option {option}/>
+          <default><joint damping=".2"/></default><worldbody>
+          <body><joint type="slide" axis="0 0 1"/><joint axis="1 0 0"/>
+          <geom type="box" size=".1 .08 .05"/></body>
+          <body pos=".02 .01 .11"><freejoint/>
+          <geom type="box" size=".05 .06 .07" euler="30 40 0"/></body>
+          </worldbody></mujoco>""")
+      mx = mjx.put_model(m, impl='nabla', spec=spec)
+      m.opt.iterations, m.opt.tolerance = 100, 0
+      mx = mx.replace(opt=mx.opt.replace(iterations=50))
+      d = mujoco.MjData(m)
+      d.qvel[:] = np.random.default_rng(0).normal(size=m.nv)
+      dx = step(mx, mjx.put_data(m, d, impl='nabla'))
+      mujoco.mj_step(m, d)
+      self.assertGreater(d.ncon, 0)
+      if not option:  # (C's box contacts are closed form)
+        _assert_close(dx.qvel, d.qvel, 1e-3, 1e-3, option)
+      results.append(np.asarray(dx.qvel))
+    np.testing.assert_array_equal(results[0], results[-1])
+    self.assertGreater(np.abs(results[1] - results[0]).max(), 2e-3)
+
+  def test_zero_softness(self):
+    """The softened adjoint of zero softnesses is the exact one, with meshes."""
+    vertices = '0 0 0 .09 0 0 0 .08 0 0 0 .07 .06 .06 .05'
+    geoms = {
+        'mesh': 'mesh="hull"', 'box': 'size=".05 .04 .03"',
+        'capsule': 'size=".03 .04"',
+    }
+    bodies = ''.join(
+        f'<body pos="{0.5 * i} 0 {z}"><freejoint/>'
+        f'<geom type="{kind}" {size} mass=".5"/></body>'
+        for i, (kind, size) in enumerate(geoms.items()) for z in (0.03, 0.09)
+    )
+    xml = f"""<mujoco><option timestep=".002"/>
+        <asset><mesh name="hull" vertex="{vertices}"/></asset>
+        <worldbody><geom type="plane" size="0 0 1"/>{bodies}</worldbody>
+        </mujoco>"""
+    m, spec = _models(xml)
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    rng = np.random.default_rng(0)
+    w = jp.asarray(rng.normal(size=m.nv), jp.float32)
+    names = ('stickslip', 'liftoff', 'limit', 'frictionloss')
+
+    def loss(qpos, soft, dx):
+      if soft is None:
+        return nabla_forward.step(mx, dx.replace(qpos=qpos)).qvel @ w
+      opt = mx.opt.replace(**{f'{n}_softness': soft for n in names})
+      model = mx.replace(opt=opt)
+      return nabla_forward.step(model, dx.replace(qpos=qpos)).qvel @ w
+
+    grad = jax.jit(jax.grad(loss))
+    for _ in range(4):
+      d = mujoco.MjData(m)
+      d.qpos[:] += rng.normal(size=m.nq) * 0.02
+      mujoco.mj_normalizeQuat(m, d.qpos)
+      dx = mjx.put_data(m, d, impl='nabla')
+      hard, soft = (grad(dx.qpos, x, dx) for x in (None, jp.zeros(())))
+      scale = np.abs(hard).max()
+      _assert_close(soft / scale, hard / scale, 0, 1e-4)
+      self.assertGreater(scale, 1.0)
+
+  def test_many_bodies(self):
+    """A tree of more bodies than a warp has lanes: its step and gradient."""
+    legs = ''
+    for i in range(6):
+      links = ''
+      for k in range(6):
+        links += (
+            f'<body pos="0 0 -.05"><joint axis="{k % 2} {1 - k % 2} 0" '
+            'range="-.1 .1" solimplimit=".5 .95 .2" damping=".05" '
+            'armature=".01"/>'
+            '<geom type="sphere" pos="0 0 -.05" size=".01" '
+            f'mass=".05" contype="{k // 5}" conaffinity="0"/>'
+        )
+      legs += links.replace('0 0 -.05', f'{0.1 * i - 0.25} 0 0', 1) + '</body>' * 6
+    xml = f"""<mujoco><option timestep=".002" integrator="implicitfast"/>
+        <worldbody><geom type="plane" size="0 0 1"/>
+        <body pos="0 0 .3"><freejoint/><geom type="box" size=".3 .1 .02"
+          contype="0" conaffinity="0" mass="3"/>{legs}</body></worldbody>
+        </mujoco>"""
+    m, spec = _models(xml)
+    self.assertGreater(m.nbody, 33)
+    ref = test_util.ModelReference(m, mjx.put_model(m, impl='nabla', spec=spec))
+    rng = np.random.default_rng(0)
+    worlds = []
+    for _ in range(4):
+      d = mujoco.MjData(m)
+      d.qpos[7:] = rng.normal(size=m.njnt - 1) * 0.1
+      d.qpos[2] = 0.3
+      d.qvel[:] = rng.normal(size=m.nv) * 0.1
+      worlds.append(mjx.put_data(m, d, impl='nabla'))
+    dx = jax.tree.map(lambda *x: jp.stack(x), *worlds)
+    wq, wv = rng.normal(size=m.nq), rng.normal(size=m.nv)
+    grad = ref.vjp(dx, jp.asarray(wq), jp.asarray(wv))
+    new, rows, tape = ref.forward(*ref.inputs(dx))
+    pre = ref.precontact(tape, ref.inputs(dx)[-1], (0.9, 0.95, 0.1, 0.5, 2.0))
+    for w in range(4):
+      self.assertNotEmpty(rows[w].pair)
+      self.assertNotEmpty(pre[w].pair)
+      for r, width in ((rows[w], 0.0), (pre[w], 0.1)):
+        for geoms, errors in ref.judge(ref.engine_data(dx, w), r, width):
+          self.assertLess(max(errors.values()), 1e-5, f'{geoms} {errors}')
+      d = ref.model_data(dx, w)
+      want = test_util.differences(ref.m, d, wq, wv, 1e-6)[1]
+      mujoco.mj_step(ref.m, d)
+      _assert_close(new[w], d.qvel, 1e-4, 1e-4)
+      scale = np.linalg.norm(want)
+      _assert_close(grad[w] / scale, want / scale, 0, 1e-3)
+
   def test_gradient_options(self):
     """Smoothing and precontact rows against MJX's, linearized at the hard qacc."""
     xml = _XML.replace('range="-1 1"', 'range="-10 10" frictionloss="0.2"')
@@ -341,7 +500,7 @@ class NablaTest(absltest.TestCase):
         )
         self.assertGreater(change, 1e-2, str(opt))
 
-  def test_contact_grad_clip(self):
+  def test_collision_grad_clip(self):
     """The clip's median is over the batch; a wide one leaves the gradient."""
     ds = [_mj_state(self.m, seed=s, lift=0.0) for s in range(4)]
     qpos, qvel = (
@@ -355,7 +514,7 @@ class NablaTest(absltest.TestCase):
 
     def grads(clip, worlds, nstep=3):
       m = self.mx.replace(
-          opt=self.mx.opt.replace(contact_grad_clip_wrt_med=clip)
+          opt=self.mx.opt.replace(collision_grad_clip_wrt_med=clip)
       )
 
       def loss(qpos, qvel):
@@ -522,11 +681,11 @@ class NablaTest(absltest.TestCase):
         mujoco.mj_step(m, d1)
       _assert_close(dx.qvel, d1.qvel, 1e-3, 1e-4)
 
-  def _hfield_states(self, m, n=16):
+  def _hfield_states(self, m, n=16, tilt=0.2):
     """States of the body tilted on the heightfield, 1 to 3 mm into it."""
     rng = np.random.default_rng(3)
     for x, y in rng.uniform(-0.3, 0.3, (n, 2)):
-      quat = np.array([1.0, *rng.uniform(-0.2, 0.2, 3)])
+      quat = np.array([1.0, *rng.uniform(-tilt, tilt, 3)])
       d = mujoco.MjData(m)
       d.qpos[:] = [x, y, 0.3, *quat / np.linalg.norm(quat)]
       while not d.ncon or d.contact.dist.min() > -0.001:
@@ -628,7 +787,7 @@ class NablaTest(absltest.TestCase):
         return nabla_forward.step(mx, dx.replace(qpos=qpos)).qvel @ w
 
       value_and_grad = jax.jit(jax.value_and_grad(loss))
-      for i, d in enumerate(self._hfield_states(m, n=6)):
+      for i, d in enumerate(self._hfield_states(m, n=16, tilt=2.0)):
         dx = mjx.put_data(m, d, impl='nabla')
         _, grad = value_and_grad(dx.qpos, dx)
         eps = 1e-5  # (contacts start and end within larger steps)

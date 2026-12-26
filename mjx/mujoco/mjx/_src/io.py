@@ -312,8 +312,8 @@ def _put_option(
   # The Nabla backward scales each geom's pose cotangent in its collision
   # reverse down to this multiple of the median over worlds and geoms;
   # 0 for no clip.
-  fields['contact_grad_clip_wrt_med'] = float(
-      getattr(o, 'contact_grad_clip_wrt_med', 0.0)
+  fields['collision_grad_clip_wrt_med'] = float(
+      getattr(o, 'collision_grad_clip_wrt_med', 0.0)
   )
   fields['scan_loop'] = bool(getattr(o, 'scan_loop', True))
   # Gradient backend of the constraint solve (see solver.grad_backend).

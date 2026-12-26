@@ -60,7 +60,7 @@ class _GradOptions(NamedTuple):
 
   precontact: bool
   contact_stop_grad: bool
-  contact_grad_clip_wrt_med: float
+  collision_grad_clip_wrt_med: float
 
 
 def _softening(
@@ -85,7 +85,7 @@ def _softening(
   static = _GradOptions(
       precontact=opt.precontact_solimp is not None,
       contact_stop_grad=bool(opt.contact_stop_grad),
-      contact_grad_clip_wrt_med=float(opt.contact_grad_clip_wrt_med),
+      collision_grad_clip_wrt_med=float(opt.collision_grad_clip_wrt_med),
   )
   if not smoothed and not any(static):
     return None, None
@@ -215,7 +215,7 @@ def _dynamics(
           tape, friction, com, g_qpos, g_qvel, *soft,
           substeps=substeps, soft_grad=soft_grad,
           contact_stop_grad=stop_grad,
-          contact_grad_clip_wrt_med=clip,
+          collision_grad_clip_wrt_med=clip,
       )
       g_soft = r[4]
       r = r[:4] + r[5:]
@@ -291,13 +291,11 @@ def _com(eng: io.Engine, d: types.Data) -> jax.Array:
   return com
 
 
-def _qderiv(m: types.Model, d: types.Data, joint_clamp: bool) -> jax.Array:
+def _qderiv(m: types.Model, d: types.Data) -> jax.Array:
   """implicitfast's qDeriv as the NablaEngine build takes it.
 
   MJX's deriv_smooth_vel without the velocity terms of actuators whose force is
-  clamped at its forcerange (MuJoCo 3.17's rule) and, with joint_clamp (the
-  build's DK_CLAMP_IMPLICIT 1, MuJoCo 4's mjd_actuatorDerivSkip), of those
-  whose joint's total actuator force is clamped at its actfrcrange.
+  clamped at its forcerange (MuJoCo 3.17's rule).
   """
   qderiv = derivative.deriv_smooth_vel(m, d)
   if m.nu == 0 or m.opt.disableflags & types.DisableBit.ACTUATION:
@@ -312,16 +310,6 @@ def _qderiv(m: types.Model, d: types.Data, joint_clamp: bool) -> jax.Array:
   lo, hi = m.actuator_forcerange[:, 0], m.actuator_forcerange[:, 1]
   force = d.actuator_force
   clamped = m.actuator_forcelimited & ((force <= lo) | (force >= hi))
-  jnt = np.clip(m.actuator_trnid[:, 0], 0, max(m.njnt - 1, 0))
-  on_jnt = np.isin(
-      m.actuator_trntype, (types.TrnType.JOINT, types.TrnType.JOINTINPARENT)
-  )
-  if joint_clamp and m.njnt and np.any(on_jnt & m.jnt_actfrclimited[jnt]):
-    jnt_force = d.qfrc_actuator[m.jnt_dofadr[jnt]]
-    jlo, jhi = m.jnt_actfrcrange[jnt, 0], m.jnt_actfrcrange[jnt, 1]
-    clamped |= (on_jnt & m.jnt_actfrclimited[jnt]) & (
-        (jnt_force <= jlo) | (jnt_force >= jhi)
-    )
   moment = d._impl.actuator_moment  # pylint: disable=protected-access
   skipped = moment.T @ jax.vmap(jp.multiply)(moment, vel * clamped)
   return qderiv - skipped
@@ -332,13 +320,11 @@ def _qacc(
     d: types.Data,
     qacc: jax.Array,
     qvel_next: jax.Array,
-    joint_clamp: bool,
 ) -> jax.Array:
   """NablaEngine's qacc at d's state, with the derivative of its substep.
 
   qvel_next is the velocity the substep from d's state reached; d holds the
-  forward quantities of that state up to the smooth acceleration; joint_clamp:
-  _qderiv's.
+  forward quantities of that state up to the smooth acceleration.
   """
   h = m.opt.timestep
   qacc_int = (qvel_next - d.qvel) / h
@@ -347,7 +333,7 @@ def _qacc(
     if not m.opt.disableflags & types.DisableBit.EULERDAMP:
       y += h * m.dof_damping * qacc_int
   elif m.opt.integrator == types.IntegratorType.IMPLICITFAST:
-    qderiv = _qderiv(m, d, joint_clamp)
+    qderiv = _qderiv(m, d)
     if qderiv is not None:
       y -= h * qderiv @ qacc_int
   else:
@@ -364,7 +350,6 @@ def _qacc(
 
 
 def _complete(
-    eng: io.Engine,
     m: types.Model,
     d: types.Data,
     qacc: jax.Array,
@@ -382,8 +367,7 @@ def _complete(
   d = sensor.sensor_vel(m, d)
   d = mjx_forward.fwd_actuation(m, d)
   d = mjx_forward.fwd_acceleration(m, d)
-  joint_clamp = (eng.info.get('clamp_implicit') or [0])[0] == 1
-  d = d.replace(qacc=_qacc(m, d, qacc, qvel_next, joint_clamp))
+  d = d.replace(qacc=_qacc(m, d, qacc, qvel_next))
   if d._impl.efc_J.size:  # pylint: disable=protected-access
     ctx = solver.Context.create(m, d, grad=False)
     d = solver._finish_solve(d, ctx)  # pylint: disable=protected-access
@@ -400,7 +384,7 @@ def _inputs(m: types.Model, d: types.Data):
   dynamics = functools.partial(
       _dynamics, eng.key, int(m.opt.iterations), options=options
   )
-  return eng, dynamics, state, (d.ctrl.astype(f32), com, soft)
+  return dynamics, state, (d.ctrl.astype(f32), com, soft)
 
 
 def _cast(x: jax.Array, like: jax.Array) -> jax.Array:
@@ -413,10 +397,10 @@ def forward(m: types.Model, d: types.Data) -> types.Data:
   NablaEngine runs one substep from d's state for the acceleration its solve
   finds there; the state is left as it is.
   """
-  eng, dynamics, state, inputs = _inputs(m, d)
+  dynamics, state, inputs = _inputs(m, d)
   _, qvel, qacc, info = dynamics(1)(*state, *inputs)
   qacc, qvel = _cast(qacc, d.qacc), _cast(qvel, d.qvel)
-  d = _complete(eng, io.as_jax(m), io.as_jax(d), qacc, qvel)
+  d = _complete(io.as_jax(m), io.as_jax(d), qacc, qvel)
   d = d.tree_replace({'_impl.solver_niter': info[0]})
   return io.as_nabla(d)
 
@@ -432,7 +416,7 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   under vmap and scan (qacc's derivative: see the module docstring); the
   dynamics have no derivative in the mocap poses. The gradient options are
   opt.*_softness, precontact_solimp, contact_stop_grad and
-  contact_grad_clip_wrt_med: they change only the gradient, which linearizes the
+  collision_grad_clip_wrt_med: they change only the gradient, which linearizes the
   softened rows at the hard step's qacc (nablaengine.soft_adjoint). The clip's
   median is over the batch.
 
@@ -457,7 +441,7 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   """
   if nstep < 1:
     raise ValueError(f'nstep must be positive, got {nstep}.')
-  eng, dynamics, (qpos, qvel, warm), inputs = _inputs(m, d)
+  dynamics, (qpos, qvel, warm), inputs = _inputs(m, d)
   for n in range(nstep - 1, 0, -_MAX_SUBSTEPS):
     substeps = dynamics(min(n, _MAX_SUBSTEPS))
     qpos, qvel, warm, _ = substeps(qpos, qvel, warm, *inputs)
@@ -466,7 +450,7 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
       qpos=_cast(qpos, d.qpos), qvel=_cast(qvel, d.qvel)
   )
   d_out = _complete(
-      eng, io.as_jax(m), start, _cast(warm1, d.qacc), _cast(qvel1, d.qvel)
+      io.as_jax(m), start, _cast(warm1, d.qacc), _cast(qvel1, d.qvel)
   )
   d_out = d_out.tree_replace({'_impl.solver_niter': info[0]})
   d_out = d_out.replace(

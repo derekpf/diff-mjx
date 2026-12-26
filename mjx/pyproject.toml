@@ -31,7 +31,7 @@ dependencies = [
     "jax",
     "jaxlib",
     "softjax; python_version >= '3.12'",
-    "mujoco>=3.10.0",
+    "mujoco==3.17.0",
     "scipy",
     "trimesh",
 ]
@@ -41,7 +41,7 @@ warp = [
     "warp-lang==1.14.0",
 ]
 nabla = [
-    "nablaengine",
+    "nablaengine; python_version >= '3.12'",
 ]
 dev = [
     "isort",
