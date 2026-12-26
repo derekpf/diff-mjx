@@ -28,6 +28,7 @@ import jax.numpy as jp
 import mujoco
 from mujoco import mjx
 import mujoco.mjx.nabla as mjxn
+from mujoco.mjx.nabla import io
 from mujoco.mjx.nabla import test_util
 import numpy as np
 
@@ -155,7 +156,7 @@ class RoundTest(absltest.TestCase):
 
     cls.m = _pairs_model(*cls.SCENE)
     engines.prefer_forest(cls.m)
-    info = jax_ffi.init(model=cls.m, foot_pairs=[])
+    info = jax_ffi.init(model=cls.m, foot_pairs=[], variants=[io.VARIANT])
     cls.ref = test_util.Reference(cls.m, info)
 
   def _forward(self, qpos, qvel=None):
@@ -243,7 +244,7 @@ class RoundTest(absltest.TestCase):
     tile = lambda x: jp.asarray(np.tile(x, (n, 1)), jp.float32)
     self.ref.select()
     gq, gv = jax_ffi.backward(
-        tape, jp.ones(n), com, tile(wq), tile(wv), substeps=1
+        tape, jp.ones(n), com, tile(wq), tile(wv), substeps=1, **io.ADJOINT
     )[:2]
     grad = np.c_[test_util.tangent(m, qpos.astype(float), np.asarray(gq)), gv]
     exact, near = (

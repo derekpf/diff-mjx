@@ -14,8 +14,10 @@
 # ==============================================================================
 """Tests for MJX with NablaEngine's dynamics (impl='nabla')."""
 
+import concurrent.futures
 import copy
 import functools
+import sys
 
 from absl.testing import absltest
 import jax
@@ -935,6 +937,29 @@ class NablaTest(absltest.TestCase):
       for _ in range(5):
         mujoco.mj_step(m, d1)
       _assert_close(dx.qvel, d1.qvel, 1e-3, 1e-4)
+
+  def test_threads(self):
+    """Threads that trace steps of two models each get their own engine."""
+    ms = []
+    for g in (-9.81, -1.0):
+      m, spec = _models(_XML)
+      m.opt.gravity[2] = g
+      ms.append(mjx.put_model(m, impl='nabla', spec=spec))
+    d = mjx.make_data(m, impl='nabla')
+    switch = sys.getswitchinterval()
+    self.addCleanup(sys.setswitchinterval, switch)
+
+    def qvel(i):
+      fn = jax.jit(lambda q: nabla_forward.step(ms[i], d.replace(qpos=q)).qvel)
+      return np.asarray(fn(d.qpos.at[2].add(1.0)))
+
+    alone = [qvel(0), qvel(1)]
+    self.assertFalse(np.allclose(*alone))
+    sys.setswitchinterval(1e-6)
+    order = [0, 1] * 5
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+      for i, v in zip(order, pool.map(qvel, order)):
+        np.testing.assert_array_equal(v, alone[i])
 
   def test_geom_ids(self):
     """Models that differ in geoms the engine does not have share no engine."""

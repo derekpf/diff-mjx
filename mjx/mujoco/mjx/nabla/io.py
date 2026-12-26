@@ -27,12 +27,14 @@ parameters of a plane with its contact attributes that stands in for it in the
 engine model, whose pairs the terrain build replaces.
 """
 
+import contextlib
 import copy
 import dataclasses
 import functools
 import hashlib
 import json
 import operator
+import threading
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -42,6 +44,12 @@ import mujoco
 from mujoco.mjx._src import collision_driver
 from mujoco.mjx._src import types
 import numpy as np
+
+# NablaEngine's adjoint variant: clamp_kv=1 differentiates an actuator force
+# clamped to its forcerange exactly (as MJX JAX's clip), normal=3 freezes the
+# normal of nearly coincident sphere/capsule contacts (finite gradients).
+VARIANT = (1, 3)
+ADJOINT = dict(zip(('clamp_kv', 'normal'), VARIANT))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,13 +92,19 @@ class Engine:
 
 
 _ENGINES: dict[str, Engine] = {}
+# Held while a thread uses NablaEngine's current library (library, register).
+_LOCK = threading.RLock()
 # The contacts of a world with heightfields.
 _TERRAIN_CONTACTS = 64
 
 
 def engine(m: types.Model) -> Engine:
   """Returns the engine put_model registered for m."""
-  key = m._impl.nabla_key  # pylint: disable=protected-access
+  return engine_of(m._impl.nabla_key)  # pylint: disable=protected-access
+
+
+def engine_of(key: str) -> Engine:
+  """Returns the engine registered as key."""
   if key not in _ENGINES:
     raise ValueError(
         'This Nabla model was put in another process: put the MjModel with '
@@ -99,22 +113,34 @@ def engine(m: types.Model) -> Engine:
   return _ENGINES[key]
 
 
+@contextlib.contextmanager
+def library(eng: Engine):
+  """nablaengine.jax_ffi with eng's library as the current one.
+
+  Its calls bind to the current library when traced, one for all threads.
+  """
+  from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
+
+  with _LOCK:
+    jax_ffi.select(eng.info['key'])
+    yield jax_ffi
+
+
 @functools.lru_cache(maxsize=None)
 def soft_adjoint(key: str, precontact: bool) -> Any:
   """The engine's nablaengine.soft_adjoint.SoftAdjoint, built on first use."""
-  from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
   from nablaengine import soft_adjoint as nabla_soft  # pylint: disable=g-import-not-at-top
 
-  eng = _ENGINES[key]
-  jax_ffi.select(eng.info['key'])
-  return nabla_soft.SoftAdjoint(
-      eng.model, precontact=precontact, **eng.build, **eng.cull
-  )
+  eng = engine_of(key)
+  with library(eng):
+    return nabla_soft.SoftAdjoint(
+        eng.model, precontact=precontact, **eng.build, **eng.cull
+    )
 
 
 def _same_structure(a: mujoco.MjModel, b: mujoco.MjModel) -> bool:
   sizes = ('nq', 'nv', 'nu', 'na', 'nbody', 'njnt', 'ngeom', 'nsite', 'nmocap',
-           'neq', 'ntendon', 'nsensor', 'npair', 'nexclude', 'nmesh')
+           'neq', 'ntendon', 'nsensor', 'npair', 'nexclude', 'nmesh', 'nhfield')
   return all(getattr(a, s) == getattr(b, s) for s in sizes) and (
       a.names == b.names
   )
@@ -231,12 +257,6 @@ def _digest(*arrays: Any) -> str:
   return h.hexdigest()
 
 
-# Notes of the converter's changes to the dynamics (nablaengine.envs.convert):
-# contact margins the engine lacks for a pair type, joint limit margins, and the
-# elliptic cone where the engine does not take the model's.
-_PHYSICS_CHANGES = ('/ gap', 'limit margin', 'cone elliptic -> pyramidal')
-
-
 @dataclasses.dataclass(frozen=True)
 class _EngineModel:
   """The model NablaEngine compiles for an MjModel, and how the two map.
@@ -289,11 +309,10 @@ def _engine_model(
   # keep the integrator: the engine's capability check then refuses one it
   # does not have rather than the converter swapping it for Euler.
   conv = convert.to_engine(spec.to_xml(), spec.assets, keep=('integrator',))
-  changed = [n for n in conv.notes if any(p in n for p in _PHYSICS_CHANGES)]
-  if changed:
+  if conv.changed:
     raise NotImplementedError(
         'NablaEngine would simulate other physics than the model: '
-        + '; '.join(changed)
+        + '; '.join(conv.changed)
     )
   return _EngineModel(
       model=conv.model,
@@ -466,11 +485,11 @@ def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
       geom, np.argsort(me.geom_type[geom], axis=1, kind='stable'), axis=1
   )
   geom = _row(converted.geom_map[geom].reshape(-1, 2), -1)
-  n, slots = len(geom), _slots(m)
+  slots = _slots(m)
   return types.Contact(
-      dist=np.zeros(n),
-      pos=np.zeros((n, 3)),
-      frame=np.zeros((n, 3, 3)),
+      dist=None,  # (these three: the table's own)
+      pos=None,
+      frame=None,
       includemargin=_row(me.pair_margin[pairs]),
       friction=_row(me.pair_friction[pairs]),
       solref=_row(me.pair_solref[pairs]),
@@ -536,11 +555,13 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     # A loaded library holds one terrain.
     instance = _digest(terrain.hf_head, terrain.hf_int, terrain.hf_data)
   build = dict(params=params, terrain=config, max_rows=max_rows)
-  info = jax_ffi.init(
-      model=me, foot_pairs=[], instance=instance, **build, **contacts
-  )
-  if terrain is not None:
-    jax_ffi.set_terrain(terrain)
+  with _LOCK:
+    info = jax_ffi.init(
+        model=me, foot_pairs=[], instance=instance,
+        variants=[VARIANT], **build, **contacts
+    )
+    if terrain is not None:
+      jax_ffi.set_terrain(terrain)
   com0 = np.zeros(info['com_words'], np.float32)
   xfrc_offset = -1
   if params is not None:

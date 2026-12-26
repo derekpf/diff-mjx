@@ -48,10 +48,6 @@ from mujoco.mjx._src import types
 from mujoco.mjx.nabla import io
 import numpy as np
 
-# NablaEngine's adjoint variant: clamp_kv=1 differentiates an actuator force
-# clamped to its forcerange exactly (as MJX JAX's clip), normal=3 freezes the
-# normal of nearly coincident sphere/capsule contacts (finite gradients).
-_CLAMP_KV, _NORMAL = 1, 3
 # Substeps per NablaEngine call: its split forward counts each substep's
 # contacts in buckets for at most 32 substeps (SPLIT_MAXSUB).
 _MAX_SUBSTEPS = 32
@@ -185,64 +181,61 @@ def _dynamics(
   derivative. contacts is the last substep's contact table (_contacts). Its
   derivative, which an engine for sensors that read it has, is the hard step's.
   """
-  from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
-
-  eng = io._ENGINES[key]  # pylint: disable=protected-access
-  param_words = int(eng.info.get('param_words', 0))
-  f32 = jp.float32
-  # The calls bind to the current library when traced: the engine's first.
-  lib = eng.info['key']
+  eng, f32 = io.engine_of(key), jp.float32
 
   def forward(tape):
     def fn(qpos, qvel, warm, ctrl, com):
-      jax_ffi.select(lib)
       friction = jp.ones(qpos.shape[:1], f32)
-      r = jax_ffi.forward(
-          qpos, qvel, warm, ctrl, friction, com,
-          iterations=iterations, substeps=substeps, tape=tape, contacts=True,
-      )
+      with io.library(eng) as nabla:
+        r = nabla.forward(
+            qpos, qvel, warm, ctrl, friction, com, iterations=iterations,
+            substeps=substeps, tape=tape, contacts=True,
+        )
       return r[:6] if tape else r[:5]
 
     return _world(fn)
 
-  def hard_backward(tape, com, g_qpos, g_qvel, g_contacts=None):
-    jax_ffi.select(lib)
-    return jax_ffi.backward(
-        tape, jp.ones(tape.shape[:1], f32), com, g_qpos, g_qvel,
-        substeps=substeps, clamp_kv=_CLAMP_KV, normal=_NORMAL,
-        g_contacts=g_contacts,
-    )
-
-  def cotangents(com, r):
-    """The backward r's of (qpos, qvel, ctrl, com)."""
+  def of_com(com, params):
+    """com's cotangent: its last words are the wrenches, params[0] theirs."""
     g_com = jp.zeros_like(com)
-    if param_words:
-      g_com = g_com.at[:, com.shape[1] - param_words :].set(r[4])
-    return r[0], r[1], r[2], g_com
+    if params:
+      g_com = g_com.at[:, com.shape[1] - params[0].shape[1] :].set(params[0])
+    return g_com
 
-  def backward(soft_grad, tape, com, g_qpos, g_qvel, *soft):
-    if options is None:
-      r = hard_backward(tape, com, g_qpos, g_qvel)
-      return *cotangents(com, r), None
-    jax_ffi.select(lib)
+  def backward(tape, com, g_qpos, g_qvel, g_contacts=None):
+    """The hard step's: the cotangents of qpos, qvel, ctrl and com."""
+    with io.library(eng) as nabla:
+      dq, dv, du, _, *params = nabla.backward(
+          tape, jp.ones(tape.shape[:1], f32), com, g_qpos, g_qvel,
+          substeps=substeps, **io.ADJOINT, g_contacts=g_contacts,
+      )
+    return dq, dv, du, of_com(com, params)
+
+  def softened_backward(soft_grad, tape, com, g_qpos, g_qvel, soft):
+    """The softened step's, and soft's cotangent (None: not soft_grad)."""
     precontact, stop_grad, clip = options
-    r = io.soft_adjoint(key, precontact).backward(
-        tape, jp.ones(tape.shape[:1], f32), com, g_qpos, g_qvel, *soft,
-        substeps=substeps, soft_grad=soft_grad,
-        contact_stop_grad=stop_grad,
+    dq, dv, du, _, dsoft, *params = io.soft_adjoint(key, precontact).backward(
+        tape, jp.ones(tape.shape[:1], f32), com, g_qpos, g_qvel, soft,
+        substeps=substeps, soft_grad=soft_grad, contact_stop_grad=stop_grad,
         collision_grad_clip_wrt_med=clip,
     )
-    return *cotangents(com, r[:4] + r[5:]), r[4]
+    return (dq, dv, du, of_com(com, params)), dsoft
 
-  @_world
-  def contacts_bwd(tape, com, g_contacts):
+  def contacts_backward(tape, com, g_contacts):
+    """The hard step's of the contacts alone: nothing to do without any."""
     nw, info = len(tape), eng.info
-    zeros = jp.zeros((nw, info['nq']), f32), jp.zeros((nw, info['nv']), f32)
-    return cotangents(com, hard_backward(tape, com, *zeros, g_contacts))
+    zeros = [jp.zeros((nw, info[n]), f32) for n in ('nq', 'nv')]
+    return jax.lax.cond(
+        jp.any(g_contacts),
+        lambda: backward(tape, com, *zeros, g_contacts),
+        lambda: (*zeros, jp.zeros((nw, info['nu']), f32), jp.zeros_like(com)),
+    )
 
   step, step_tape = forward(False), forward(True)
-  step_bwd = {
-      grad: _world(functools.partial(backward, grad)) for grad in (False, True)
+  hard, contacts_bwd = _world(backward), _world(contacts_backward)
+  softened = {
+      grad: _world(functools.partial(softened_backward, grad))
+      for grad in (False, True)
   }
 
   @jax.custom_vjp
@@ -257,20 +250,23 @@ def _dynamics(
         jax.custom_derivatives.custom_vjp_primal_tree_values(primals)
     )
     *out, tape = step_tape(qpos, qvel, warm, ctrl, com)
-    pullback = jax.tree_util.Partial(step_bwd[soft_grad], tape, com)
-    soft = () if soft is None else (soft,)
-    return tuple(out), (pullback, soft)
+    soft_bwd = jax.tree_util.Partial(softened[soft_grad])
+    return tuple(out), (tape, com, soft, soft_bwd)
 
   def dynamics_bwd(res, ct):
-    pullback, soft = res
+    tape, com, soft, soft_bwd = res
     is_zero = lambda x: isinstance(x, jax.custom_derivatives.SymbolicZero)
     # warm's and info's cotangents (ct[2], ct[3]) have nowhere to go: the
     # adjoint takes only qpos', qvel' and the contacts'.
     dq, dv = (jp.zeros(x.shape, x.dtype) if is_zero(x) else x for x in ct[:2])
-    *grads, dsoft = pullback(dq, dv, *soft)
-    if not is_zero(ct[4]):
-      extra = contacts_bwd(*pullback.args, ct[4])
-      grads = jax.tree.map(jp.add, grads, list(extra))
+    contacts = [] if is_zero(ct[4]) else [ct[4]]
+    if options is None:
+      grads, dsoft = hard(tape, com, dq, dv, *contacts), None
+    else:
+      grads, dsoft = soft_bwd(tape, com, dq, dv, soft)
+      if contacts:
+        extra = contacts_bwd(tape, com, *contacts)
+        grads = jax.tree.map(jp.add, grads, extra)
     dq, dv, du, dcom = grads
     return dq, dv, None, du, dcom, dsoft
 
@@ -302,22 +298,15 @@ def _qderiv(m: types.Model, d: types.Data) -> jax.Array:
   MJX's deriv_smooth_vel without the velocity terms of actuators whose force is
   clamped at its forcerange (MuJoCo 3.17's rule).
   """
-  qderiv = derivative.deriv_smooth_vel(m, d)
-  if m.nu == 0 or m.opt.disableflags & types.DisableBit.ACTUATION:
-    return qderiv
-  affine_bias = m.actuator_biastype == types.BiasType.AFFINE
-  affine_gain = m.actuator_gaintype == types.GainType.AFFINE
-  ctrl = d.ctrl.at[m.actuator_dyntype != types.DynType.NONE].set(d.act)
-  vel = (
-      m.actuator_biasprm[:, 2] * affine_bias
-      + m.actuator_gainprm[:, 2] * affine_gain * ctrl
-  )
   lo, hi = m.actuator_forcerange[:, 0], m.actuator_forcerange[:, 1]
   force = d.actuator_force
   clamped = m.actuator_forcelimited & ((force <= lo) | (force >= hi))
-  moment = d._impl.actuator_moment  # pylint: disable=protected-access
-  skipped = moment.T @ jax.vmap(jp.multiply)(moment, vel * clamped)
-  return qderiv - skipped
+  free = ~clamped[:, None]
+  m = m.replace(
+      actuator_biasprm=m.actuator_biasprm * free,
+      actuator_gainprm=m.actuator_gainprm * free,
+  )
+  return derivative.deriv_smooth_vel(m, d)
 
 
 def _qacc(
@@ -359,10 +348,8 @@ def _contacts(
     eng: io.Engine, d: types.Data, table: jax.Array
 ) -> tuple[types.Contact, jax.Array]:
   """d's contact slots and their forces, from the engine's contact table."""
-  from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
-
-  jax_ffi.select(eng.info['key'])  # the table's layout
-  table = jax_ffi.contact_table(table.astype(d.qpos.dtype)[None])
+  with io.library(eng) as nabla:  # (the table's layout)
+    table = nabla.contact_table(table.astype(d.qpos.dtype)[None])
   pad = d._impl.ncon - table['pair'].shape[1]  # pylint: disable=protected-access
   if pad < 0 or not isinstance(d._impl, types.DataNabla):  # pylint: disable=protected-access
     raise ValueError(
@@ -535,11 +522,12 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   Differentiable in reverse mode in qpos, qvel, ctrl and xfrc_applied, also
   under vmap and scan (qacc's derivative: see the module docstring); the
   dynamics have no derivative in the mocap poses. The gradient options are
-  opt.*_softness, precontact_solimp, contact_stop_grad and
-  collision_grad_clip_wrt_med: they change only the gradient, which linearizes the
-  softened rows at the hard step's qacc (nablaengine.soft_adjoint). The clip's
-  median is over the batch. Of the contacts in Data only what sensors read of
-  them has a derivative, the hard step's.
+  opt.*_softness (but sensor_softness, which changes the sensors),
+  precontact_solimp, contact_stop_grad and collision_grad_clip_wrt_med: they
+  change only the gradient, which linearizes the softened rows at the hard
+  step's qacc (nablaengine.soft_adjoint). The clip's median is over the batch.
+  Of the contacts in Data only what sensors read of them has a derivative, the
+  hard step's.
 
   The softnesses and precontact_solimp may be traced arrays, set per call with
   m.opt.replace, also batched by vmap. A new value needs no new trace. The step
