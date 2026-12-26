@@ -596,15 +596,17 @@ class ModelReference(Reference):
       out += [((a, g), {'extra': 1.0})] * (len(contacts) - len(match))
     return out
 
-  def vjp(self, dx, wq, wv):
-    """The gradients of wq . qpos' + wv . qvel' by the position's tangent, qvel
-    and ctrl, of one step of each world: (n, 2 nv + nu)."""
+  def vjp(self, dx, wq, wv, ws=None):
+    """The gradients of wq . qpos' + wv . qvel' + ws . sensordata by the
+    position's tangent, qvel and ctrl, of one step of each world: (n, 2 nv +
+    nu)."""
     from mujoco.mjx.nabla import forward  # pylint: disable=g-import-not-at-top
 
     def loss(x, d):
       d = d.replace(qpos=x[0], qvel=x[1], ctrl=x[2])
       d = forward.step(self.mx, d)
-      return wq @ d.qpos + wv @ d.qvel
+      value = wq @ d.qpos + wv @ d.qvel
+      return value if ws is None else value + ws @ d.sensordata
 
     grad = jax.jit(jax.vmap(jax.grad(loss)))
     gq, gv, gu = map(np.asarray, grad((dx.qpos, dx.qvel, dx.ctrl), dx))
@@ -612,7 +614,9 @@ class ModelReference(Reference):
     return np.concatenate([gq, gv, gu], 1)
 
 
-def differences(m, d0: mujoco.MjData, wq, wv, eps: float) -> np.ndarray:
+def differences(
+    m, d0: mujoco.MjData, wq, wv, eps: float, ws=None
+) -> np.ndarray:
   """vjp's gradients at d0 by differences of C's step: (3, 2 nv + nu), the
   backward, central and forward ones."""
   d = mujoco.MjData(m)
@@ -624,7 +628,8 @@ def differences(m, d0: mujoco.MjData, wq, wv, eps: float) -> np.ndarray:
     d.mocap_pos[:], d.mocap_quat[:] = d0.mocap_pos, d0.mocap_quat
     mujoco.mj_integratePos(m, d.qpos, x[: m.nv], 1.0)
     mujoco.mj_step(m, d)
-    return wq @ d.qpos + wv @ d.qvel
+    value = wq @ d.qpos + wv @ d.qvel
+    return value if ws is None else value + ws @ d.sensordata
 
   steps = eps * np.eye(2 * m.nv + m.nu)
   at = value(np.zeros(len(steps)))
@@ -632,7 +637,7 @@ def differences(m, d0: mujoco.MjData, wq, wv, eps: float) -> np.ndarray:
   return np.stack([at - lo, (hi - lo) / 2, hi - at]) / eps
 
 
-def gradient_errors(m, d0: mujoco.MjData, wq, wv, grad: np.ndarray):
+def gradient_errors(m, d0: mujoco.MjData, wq, wv, grad: np.ndarray, ws=None):
   """The errors of a gradient of vjp's at d0 by differences.
 
   Where the step has a kink at d0 (a control at the end of its range, a joint
@@ -643,7 +648,9 @@ def gradient_errors(m, d0: mujoco.MjData, wq, wv, grad: np.ndarray):
     that each is one of, and the same of the differences themselves: (2, 2 nv +
     nu). The first mean nothing where the second are not small.
   """
-  fine, coarse = (differences(m, d0, wq, wv, eps) for eps in (1e-6, 1e-5))
+  fine, coarse = (
+      differences(m, d0, wq, wv, eps, ws) for eps in (1e-6, 1e-5)
+  )
   jump, jump_coarse = np.ptp(fine, axis=0), np.ptp(coarse, axis=0)
   scale = np.zeros(len(grad))
   for part in np.split(np.arange(len(grad)), [m.nv, 2 * m.nv]):

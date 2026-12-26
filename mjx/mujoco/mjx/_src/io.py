@@ -971,7 +971,7 @@ def make_data(
   elif impl == types.Impl.NABLA:
     from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
 
-    return nabla_io.as_nabla(_make_data_jax(m, device))
+    return nabla_io.as_nabla(m, _make_data_jax(m, device))
   elif impl == types.Impl.CPP:
     return _make_data_cpp(m, device, keepalive_refs=keepalive_refs)
   elif impl == types.Impl.WARP:
@@ -1312,7 +1312,7 @@ def put_data(
   elif impl == types.Impl.NABLA:
     from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
 
-    return nabla_io.as_nabla(_put_data_jax(m, d, device))
+    return nabla_io.as_nabla(m, _put_data_jax(m, d, device))
   elif impl == types.Impl.CPP:
     return _put_data_cpp(
         m,
@@ -1465,8 +1465,10 @@ def _get_data_into(
       if field.name == 'contact':
         _get_contact(result_i.contact, d_i._impl.contact)
         # efc_address must be updated because rows were deleted above:
+        # (Nabla's Data has no rows)
+        address = result_i.contact.efc_address
         efc_map = np.cumsum(efc_active) - 1
-        result_i.contact.efc_address[:] = efc_map[result_i.contact.efc_address]
+        address[:] = efc_map[address] if efc_map.size else -1
         continue
 
       # MuJoCo actuator_moment is sparse, MJX uses a dense representation.

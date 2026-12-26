@@ -1059,7 +1059,18 @@ class DataJAX(PyTreeNode):
 
 
 class DataNabla(DataJAX):
-  """NablaEngine data: the JAX data's fields (mujoco.mjx.nabla)."""
+  """NablaEngine data (mujoco.mjx.nabla).
+
+  The JAX data's fields, with the engine's contacts and without constraint rows
+  (nefc is 0): a contact slot takes a contact of any pair, so its dim is always
+  3, and a slot past the world's contacts has geoms -1 and dist 1.
+
+  Attributes:
+    contact_force: each contact's force in its frame, of forward or the last
+      substep                                                      (ncon, 3)
+  """
+
+  contact_force: jax.Array
 
 
 class Data(PyTreeNode):

@@ -32,8 +32,11 @@ import functools
 import hashlib
 import json
 import operator
+from types import SimpleNamespace
 from typing import Any, Optional
 
+import jax
+from jax import numpy as jp
 import mujoco
 from mujoco.mjx._src import collision_driver
 from mujoco.mjx._src import types
@@ -61,6 +64,8 @@ class Engine:
     build: the options its library was built with (nablaengine.jax_ffi.init's)
     cull: the model's max_geom_pairs and max_contact_points numerics, MJX's
       limits on the pairs it collides and the contacts it keeps; None for none
+    contacts: per pair id of the engine's contact table, what its contacts have
+      in common: their geoms in the MjModel and their parameters (_contacts)
   """
 
   key: str
@@ -76,9 +81,12 @@ class Engine:
   model: mujoco.MjModel
   build: dict[str, Any]
   cull: dict[str, Optional[int]]
+  contacts: types.Contact
 
 
 _ENGINES: dict[str, Engine] = {}
+# The contacts of a world with heightfields.
+_TERRAIN_CONTACTS = 64
 
 
 def engine(m: types.Model) -> Engine:
@@ -173,7 +181,7 @@ def _planes_for_hfields(spec: mujoco.MjSpec, hfields: list[int]) -> list[str]:
   planes = []
   for g in hfields:
     hf = spec_geoms[g]
-    name = f'{hf.name or g}__nabla_plane'
+    name = f'{hf.name}__nabla_plane'
     spec.worldbody.add_geom(
         name=name, type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 1],
         pos=hf.pos, quat=hf.quat, contype=hf.contype,
@@ -206,7 +214,7 @@ def _terrain(
   # mujoco: MuJoCo's heightfield collision, one contact per prism a geom touches
   # (a box foot touches some 14 of rough terrain's), hence the capacity.
   cfg = terrain.TerrainConfig(
-      geoms=geoms, floors=planes, mode='mujoco', maxcon=64
+      geoms=geoms, floors=planes, mode='mujoco', maxcon=_TERRAIN_CONTACTS
   )
   return cfg, terrain.Terrain.from_model(m, geoms=hfields)
 
@@ -235,10 +243,13 @@ class _EngineModel:
     notes: the converter's notes
     terrain: the TerrainConfig and Terrain of the colliding heightfields; None
       without
+    geom_map: (model.ngeom,) each engine geom's geom in the MjModel, a
+      heightfield's stand-in plane's the heightfield
   """
 
   model: mujoco.MjModel
   body_map: np.ndarray
+  geom_map: np.ndarray
   mocap: tuple[int, ...] = ()
   notes: tuple[str, ...] = ()
   terrain: Optional[tuple[Any, Any]] = None
@@ -257,14 +268,19 @@ def _engine_model(
   their parents, colliding mocap bodies fixtures.
   """
   if spec is None:
-    return _EngineModel(m, np.arange(m.nbody))
+    return _EngineModel(m, np.arange(m.nbody), np.arange(m.ngeom))
   from nablaengine.envs import convert  # pylint: disable=g-import-not-at-top
 
   spec = spec.copy()
   _write_back(spec, m)
+  geom_ids = {}
+  for sg in spec.geoms:
+    sg.name = sg.name or f'{sg.id}__nabla'
+    geom_ids[sg.name] = sg.id
   mocap = _mocap_fixtures(spec, m)
   hfields = _hfields(m)
   planes = _planes_for_hfields(spec, hfields)
+  geom_ids.update(zip(planes, hfields))
   # keep the integrator: the engine's capability check then refuses one it
   # does not have rather than the converter swapping it for Euler.
   conv = convert.to_engine(spec.to_xml(), spec.assets, keep=('integrator',))
@@ -277,6 +293,9 @@ def _engine_model(
   return _EngineModel(
       model=conv.model,
       body_map=np.asarray(conv.body_map),
+      geom_map=np.array([
+          geom_ids[conv.model.geom(g).name] for g in range(conv.model.ngeom)
+      ]),
       mocap=mocap,
       notes=tuple(conv.notes),
       terrain=_terrain(m, hfields, conv.model, planes) if hfields else None,
@@ -348,7 +367,6 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
     body.pos, body.quat = [0, 0, 0], [1, 0, 0, 0]
     names = []
     for g in sorted(geoms[i]):
-      spec_geoms[g].name = spec_geoms[g].name or f'{g}__nabla_mocap'
       names.append(spec_geoms[g].name)
     fixtures.append((i, dict(name=body.name, geoms=names, roots=[], export='')))
   spec.add_text(
@@ -400,6 +418,72 @@ def _xfrc_map(
   return slot_bodies, xfrc_slot, xfrc_point, bodies
 
 
+def _slots(m: Any) -> int:
+  """The contacts of a world that Data has room for, at least the engine's.
+
+  m is the MjModel or the Model.
+  """
+  if isinstance(m, types.Model):
+    return engine(m).contacts.dim.size
+  from nablaengine.forest_engine import step as forest_step  # pylint: disable=g-import-not-at-top
+  from nablaengine.model import capability  # pylint: disable=g-import-not-at-top
+
+  if _hfields(m):
+    return _TERRAIN_CONTACTS
+  # (the engine's capacity for its pairs, these without the static geoms' own)
+  pairs = m.npair + len(capability.filter_pairs(m))
+  return forest_step.maxcon(SimpleNamespace(npair=pairs))
+
+
+def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
+  """Engine.contacts: a row per pair id of the engine's contact table.
+
+  The ids are the engine model's pairs, then in a terrain build the pairs of its
+  geoms with the heightfields, whose stand-in planes' pairs have the parameters.
+  """
+  from nablaengine import terrain  # pylint: disable=g-import-not-at-top
+
+  me, pairs = converted.model, np.arange(converted.model.npair)
+  if converted.terrain:
+    config = converted.terrain[0]
+    virtual = terrain.robot_terrain_geoms(me, (), config.geoms, config.floors)
+    pairs = np.append(pairs, [p for _, p, _ in virtual]).astype(int)
+  geom = np.stack([me.pair_geom1, me.pair_geom2], axis=1)[pairs]
+  # (in the order of their types, as the engine and MuJoCo collide them)
+  geom = np.take_along_axis(
+      geom, np.argsort(me.geom_type[geom], axis=1, kind='stable'), axis=1
+  )
+  geom = converted.geom_map[geom].reshape(-1, 2)
+  n, slots = len(pairs), _slots(m)
+  return types.Contact(
+      dist=np.zeros(n),
+      pos=np.zeros((n, 3)),
+      frame=np.zeros((n, 3, 3)),
+      includemargin=(me.pair_margin - me.pair_gap)[pairs],
+      friction=me.pair_friction[pairs],
+      solref=me.pair_solref[pairs],
+      solreffriction=me.pair_solreffriction[pairs],
+      solimp=me.pair_solimp[pairs],
+      geom1=geom[:, 0],
+      geom2=geom[:, 1],
+      geom=geom,
+      # Of the slots in Data. MJX's sensors take an address >= 0 for a contact
+      # that exerts its force.
+      dim=np.full(slots, 3),
+      efc_address=np.zeros(slots, int),
+  )
+
+
+def _reads_contacts(m: mujoco.MjModel) -> bool:
+  """Whether m's sensors read more of contacts than how many there are."""
+  kind = types.SensorType
+  forces = np.isin(m.sensor_type, [kind.FORCE, kind.TORQUE, kind.TOUCH])
+  found = 1 << int(mujoco.mjtConDataField.mjCONDATA_FOUND)
+  contacts = m.sensor_type == kind.CONTACT
+  more = contacts & (m.sensor_intprm[:, 0] != found)
+  return bool((forces | more).any())
+
+
 def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
   """Builds (or loads) m's NablaEngine library; returns its registry key."""
   from nablaengine import engines  # pylint: disable=g-import-not-at-top
@@ -424,6 +508,16 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     params = nabla_params.PhysicsParams(
         ('xfrc',), xfrc_bodies=tuple(slot_bodies)
     )
+  # Contacts with their frames and, for sensors that read them, derivatives.
+  contacts = dict(contact_forces=True, contact_frame=True)
+  if _reads_contacts(m):
+    contacts['contact_grad'] = True
+    cone, dims = me.opt.cone, me.pair_dim[: me.npair]
+    if cone == mujoco.mjtCone.mjCONE_ELLIPTIC or (dims > 3).any():
+      raise NotImplementedError(
+          'sensors of contact forces with an elliptic cone or a condim above 3 '
+          'on the Nabla backend'
+      )
   config, terrain = converted.terrain or (None, None)
   max_rows = instance = None
   if terrain is not None:
@@ -432,7 +526,9 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
     # A loaded library holds one terrain.
     instance = _digest(terrain.hf_head, terrain.hf_int, terrain.hf_data)
   build = dict(params=params, terrain=config, max_rows=max_rows)
-  info = jax_ffi.init(model=me, foot_pairs=[], instance=instance, **build)
+  info = jax_ffi.init(
+      model=me, foot_pairs=[], instance=instance, **build, **contacts
+  )
   if terrain is not None:
     jax_ffi.set_terrain(terrain)
   com0 = np.zeros(info['com_words'], np.float32)
@@ -465,6 +561,7 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
       model=me,
       build=build,
       cull=cull,
+      contacts=_contacts(m, converted),
   ))
   return key
 
@@ -476,21 +573,38 @@ def model_impl(m: types.Model, key: str) -> types.ModelNabla:
   return types.ModelNabla(**fields, nabla_key=key)
 
 
-def as_jax(x: Any) -> Any:
-  """The Model or Data x of impl NABLA as one of impl JAX (the same fields)."""
-  impl = x._impl  # pylint: disable=protected-access
-  if isinstance(impl, types.ModelNabla):
-    cls = types.ModelJAX
-  elif isinstance(impl, types.DataNabla):
-    cls = types.DataJAX
-  else:
-    return x
-  fields = {f.name: getattr(impl, f.name) for f in cls.fields()}
-  return x.replace(_impl=cls(**fields))
-
-
-def as_nabla(d: types.Data) -> types.Data:
-  """The Data d of impl JAX as one of impl NABLA (the same fields)."""
+def as_jax(d: types.Data) -> types.Data:
+  """The Data d of impl NABLA as one of impl JAX."""
   impl = d._impl  # pylint: disable=protected-access
   fields = {f.name: getattr(impl, f.name) for f in types.DataJAX.fields()}
+  return d.replace(_impl=types.DataJAX(**fields))
+
+
+def as_nabla(m: Any, d: types.Data) -> types.Data:
+  """The Data d of impl JAX, of m (an MjModel or a Model), as one of impl NABLA.
+
+  Its contacts take the engine's slots, without their forces, which forward and
+  step find.
+  """
+  impl, n = d._impl, _slots(m)  # pylint: disable=protected-access
+  contact = impl.contact
+  dist = jp.where(contact.geom[:, 0] < 0, 1.0, contact.dist)
+  order = jp.argsort(dist)[:n]
+
+  def slots(x, fill=0):
+    x = x[order]
+    pad = [(0, n - x.shape[0])] + [(0, 0)] * (x.ndim - 1)
+    return jp.pad(x, pad, constant_values=fill)
+
+  geom = slots(contact.geom, -1)
+  contact = jax.tree.map(slots, contact).replace(
+      dist=slots(dist, 1), geom=geom, geom1=geom[:, 0], geom2=geom[:, 1],
+      dim=np.full(n, 3), efc_address=np.zeros(n, int),
+  )
+  fields = {f.name: getattr(impl, f.name) for f in types.DataJAX.fields()}
+  rows = {k: x[:0] for k, x in fields.items() if k.startswith('efc_')}
+  fields.update(
+      rows, ne=0, nf=0, nl=0, nefc=0, ncon=n, contact=contact,
+      contact_force=jp.zeros((n, 3), contact.dist.dtype),
+  )
   return d.replace(_impl=types.DataNabla(**fields))

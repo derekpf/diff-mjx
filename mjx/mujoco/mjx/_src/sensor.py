@@ -497,7 +497,10 @@ def sensor_acc(m: Model, d: Data) -> Data:
       ObjType.CAMERA: (d.cam_xpos, m.cam_bodyid),
   }
 
+  # Contact sensors are all computed here: MuJoCo 3.17 has those that read no
+  # force at the position stage.
   stage_acc = m.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC
+  stage_acc |= m.sensor_type == SensorType.CONTACT
   sensor_types = set(m.sensor_type[stage_acc])
 
   if sensor_types & {
@@ -619,7 +622,8 @@ def sensor_acc(m: Model, d: Data) -> Data:
         if reduction == 1:  # mindist
           return jp.argsort(pos * mask, descending=False)
         if reduction == 2:  # maxforce
-          return jp.argsort(force_mag * mask, descending=True)
+          force = jp.where(mask & is_contact, force_mag, -1.0)
+          return jp.argsort(force, descending=True)
         return jp.arange(mask.size)
 
       # number of data elements per slot
@@ -699,12 +703,10 @@ def sensor_acc(m: Model, d: Data) -> Data:
           cid = cid.reshape(-1)
 
           # flip direction for force, torque, normal, tangent
-          if reftype == ObjType.UNKNOWN:  # geom1
-            is_flip = (geomid1[cid] == np.repeat(sensorid1, num))[:, None]
-          elif objtype == ObjType.UNKNOWN:  # geom2
+          if objtype == ObjType.UNKNOWN:  # geom2
             is_flip = (geomid0[cid] == np.repeat(sensorid2, num))[:, None]
-          else:  # geom1, geom2
-            is_flip = np.repeat(sensorid1 > sensorid2, num)[:, None]
+          else:  # geom1; geom1, geom2
+            is_flip = (geomid1[cid] == np.repeat(sensorid1, num))[:, None]
 
           flip = jp.where(
               is_flip,
@@ -752,13 +754,10 @@ def sensor_acc(m: Model, d: Data) -> Data:
           if objtype == ObjType.UNKNOWN and reftype == ObjType.UNKNOWN:
             candidate_flip = jp.ones((nsensor, ncon, 3))
           else:
-            if reftype == ObjType.UNKNOWN:
-              is_flip = geomid1[None, :] == sensorid1[:, None]
-            elif objtype == ObjType.UNKNOWN:
+            if objtype == ObjType.UNKNOWN:
               is_flip = geomid0[None, :] == sensorid2[:, None]
             else:
-              is_flip = jp.broadcast_to((sensorid1 > sensorid2)[:, None],
-                                        (nsensor, ncon))
+              is_flip = geomid1[None, :] == sensorid1[:, None]
             candidate_flip = jp.where(is_flip[..., None],
                                       jp.array([1., 1., -1.]), jp.ones(3))
           payload = []

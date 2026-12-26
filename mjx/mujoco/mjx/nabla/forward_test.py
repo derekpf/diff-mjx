@@ -14,6 +14,9 @@
 # ==============================================================================
 """Tests for MJX with NablaEngine's dynamics (impl='nabla')."""
 
+import copy
+import functools
+
 from absl.testing import absltest
 import jax
 import jax.numpy as jp
@@ -103,6 +106,54 @@ _HFIELD_XMLS = {
     'capsule': _HFIELD_XML.format(type='capsule', size='0.04 0.05'),
     'box': _HFIELD_XML.format(type='box', size='0.1 0.06 0.04'),
 }
+
+
+# Every sensor of contacts: on a tilted box foot with several contacts, on a
+# foot held by an equality constraint and under a contact between the two.
+_CONTACT_SENSORS_XML = """
+<mujoco>
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1"/>
+    <body name="torso" pos="0 0 0.4">
+      <freejoint/>
+      <geom name="torso" type="sphere" size="0.08" mass="2"/>
+      <body name="foot1" pos="0.1 0 -0.2">
+        <joint name="j1" axis="0 1 0" damping="0.5"/>
+        <geom name="foot1" type="box" size="0.08 0.04 0.02" mass="0.4"/>
+        <site name="foot1" size="0.2" pos="0.01 0 0" euler="10 20 30"/>
+      </body>
+      <body name="foot2" pos="-0.1 0 -0.2">
+        <joint name="j2" axis="0 1 0" damping="0.5"/>
+        <geom name="foot2" type="capsule" fromto="0 -.05 0 0 .05 0" size="0.03"
+              mass="0.4"/>
+        <site name="foot2" size="0.2"/>
+      </body>
+    </body>
+    <body name="ball" pos="-0.1 0 0.27">
+      <freejoint/>
+      <geom name="ball" type="sphere" size="0.04" mass="0.1"/>
+    </body>
+  </worldbody>
+  <equality>
+    <connect body1="foot2" body2="torso" anchor="0 0.05 0.1"/>
+  </equality>
+  <sensor>
+    <force site="foot1"/>
+    <torque site="foot1"/>
+    <force site="foot2"/>
+    <torque site="foot2"/>
+    <touch site="foot1"/>
+    <touch site="foot2"/>
+    <accelerometer site="foot1"/>
+    <contact geom1="foot1" data="found"/>
+    <contact geom1="ball" geom2="foot2" data="found force dist pos normal tangent"
+             reduce="mindist"/>
+    <contact geom1="foot1" num="1" data="force dist pos normal"
+             reduce="maxforce"/>
+  </sensor>
+</mujoco>
+"""
 
 
 def _models(xml=_XML):
@@ -264,6 +315,89 @@ class NablaTest(absltest.TestCase):
       lo = f(*args)
       fd = (hi - lo) / (2 * eps)
       _assert_close(jp.sum(grad[i] * u), fd, 3e-2, 1e-2)
+
+  def test_contact_sensors(self):
+    """Sensors of contacts, their gradients, and the contacts in Data."""
+    m, spec = _models(_CONTACT_SENSORS_XML)
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    ref = test_util.ModelReference(m, mx)
+    m, rng, states = ref.m, np.random.default_rng(0), []
+    for _ in range(8):
+      d = mujoco.MjData(m)
+      d.qpos[3:7] += rng.uniform(-0.1, 0.1, 4)
+      d.qpos[7:9] = rng.uniform(-0.1, 0.1, 2)
+      d.qvel[:] = rng.normal(0.0, 0.1, m.nv)
+      d.qvel[2] -= 0.5
+      mujoco.mj_kinematics(m, d)
+      foot = d.geom('foot1')
+      reach = np.abs(foot.xmat[6:]) @ m.geom('foot1').size
+      d.qpos[2] += reach - foot.xpos[2] - 0.004
+      mujoco.mj_kinematics(m, d)
+      d.qpos[9:12] = d.geom('foot2').xpos + [0, 0, 0.069]
+      states.append(d)
+    dx = jax.tree.map(
+        lambda *x: jp.stack(x),
+        *(mjx.put_data(m, d, impl='nabla') for d in states),
+    )
+    out = jax.jit(jax.vmap(functools.partial(nabla_forward.step, ref.mx)))(dx)
+    ws = rng.normal(size=m.nsensordata)
+    zeros = np.zeros(m.nq), np.zeros(m.nv)
+    grads = [ref.vjp(dx, *zeros, jp.asarray(ws, jp.float32))]
+    # the softened gradient's: the contacts' own derivative stays the hard one
+    mx = ref.mx
+    ref.mx = mx.replace(opt=mx.opt.replace(collision_grad_clip_wrt_med=1e6))
+    grads.append(ref.vjp(dx, *zeros, jp.asarray(ws, jp.float32)))
+    for w, d0 in enumerate(states):
+      d = copy.copy(d0)
+      mujoco.mj_step(m, d)
+      self.assertGreaterEqual(d.ncon, 2)
+      _assert_close(out.sensordata[w], d.sensordata, 5e-3, 2e-2, str(w))
+      force = d.qfrc_constraint
+      _assert_close(
+          out.qfrc_constraint[w], force, 0, 5e-3 * np.abs(force).max()
+      )
+      for grad in grads:
+        error, spread = test_util.gradient_errors(m, d0, *zeros, grad[w], ws)
+        self.assertLess(np.where(spread < 1e-3, error, 0).max(), 1e-2)
+        self.assertGreater((spread < 1e-3).mean(), 0.8)
+
+      dw = jax.tree.map(lambda x, w=w: x[w], out)
+      got = mjx.get_data(m, dw)
+      row = lambda c: np.r_[c.geom, c.dist, c.pos, c.frame, c.friction]
+      a, b = (
+          np.array(sorted(map(row, x.contact), key=lambda r: tuple(r.round(4))))
+          for x in (got, d)
+      )
+      _assert_close(a, b, 0, 2e-4)  # (float32 normals of small distances)
+      total, force = np.zeros((2, 3)), np.zeros(6)
+      for i in range(dw._impl.ncon):  # pylint: disable=protected-access
+        world = support.contact_force(m=ref.mx, d=dw, contact_id=i,
+                                      to_world_frame=True)
+        total[0] += np.asarray(world[:3])
+      for i in range(d.ncon):
+        mujoco.mj_contactForce(m, d, i, force)
+        total[1] += d.contact.frame[i].reshape(3, 3).T @ force[:3]
+      _assert_close(*total, 1e-3, 1e-2)
+
+  def test_softened_contact_sensors(self):
+    """opt.sensor_softness: MJX JAX's sensors, of separated contacts too."""
+    m, spec = _models(_CONTACT_SENSORS_XML)
+    opt = dict(sensor_softness=0.1, sensor_st_enable=True)
+    d = mujoco.MjData(m)
+    d.qpos[2] += 0.05
+    grads = []
+    for impl in ('nabla', 'jax'):
+      mx = mjx.put_model(m, impl=impl, spec=spec if impl == 'nabla' else None)
+      mx = mx.replace(opt=mx.opt.replace(**opt))
+      found = int(m.sensor_adr[7])
+
+      def loss(qpos, dx, mx=mx, found=found):
+        return mjx.forward(mx, dx.replace(qpos=qpos)).sensordata[found]
+
+      dx = mjx.put_data(m, d, impl=impl)
+      grads.append(jax.jit(jax.grad(loss))(dx.qpos, dx))
+    self.assertGreater(np.abs(grads[1]).max(), 0)
+    _assert_close(*grads, 1e-3, 1e-5)
 
   def test_vmap_scan(self):
     """vmap of a scan of steps, and its gradient, are those of each world."""

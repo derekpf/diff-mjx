@@ -32,6 +32,7 @@ from mujoco.mjx._src import scan
 # pylint: disable=g-importing-member
 from mujoco.mjx._src.types import ConeType
 from mujoco.mjx._src.types import Data
+from mujoco.mjx._src.types import DataNabla
 from mujoco.mjx._src.types import JacobianType
 from mujoco.mjx._src.types import JointType
 from mujoco.mjx._src.types import Model
@@ -599,6 +600,14 @@ def contact_force(
     m: Model, d: Data, contact_id: int, to_world_frame: bool = False
 ) -> jax.Array:
   """Extract 6D force:torque for one contact, in contact frame by default."""
+  if isinstance(d._impl, DataNabla):
+    force = jp.pad(d._impl.contact_force[contact_id], (0, 3))
+    if to_world_frame:
+      force = (
+          force.reshape((-1, 3)) @ d._impl.contact.frame[contact_id]
+      ).reshape(-1)
+    return force
+
   efc_address = d._impl.contact.efc_address[contact_id]  # pytype: disable=attribute-error
   condim = d._impl.contact.dim[contact_id]  # pytype: disable=attribute-error
   if m.opt.cone == ConeType.PYRAMIDAL:
@@ -622,6 +631,10 @@ def contact_force_dim(
     m: Model, d: Data, dim: int
 ) -> Tuple[jax.Array, np.ndarray]:
   """Extract 6D force:torque for contacts with dimension dim."""
+  if isinstance(d._impl, DataNabla):
+    force = d._impl.contact_force
+    return jp.pad(force, ((0, 0), (0, 3))), np.arange(force.shape[0])
+
   # valid contact and condim indices
   idx_dim = (d._impl.contact.efc_address >= 0) & (d._impl.contact.dim == dim)  # pytype: disable=attribute-error
 
