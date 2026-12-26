@@ -27,6 +27,7 @@ parameters of a plane with its contact attributes that stands in for it in the
 engine model, whose pairs the terrain build replaces.
 """
 
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -53,10 +54,8 @@ class Engine:
     com0: (com_words,) float32 per-world com input without applied wrenches
       and mocap poses
     xfrc_offset: the com word where the xfrc parameter starts; -1 for none
-    xfrc_slot: (nbody,) the engine xfrc slot each body's xfrc_applied acts
-      on; -1 for bodies welded to the world, where it does nothing
-    xfrc_point: (nbody, 3) each body's COM in its slot's engine body frame
-    slot_bodies: per slot, the bodies acting on it, the slot's own body first
+    xfrc_bodies: per wrench of it, the body whose xfrc_applied it is
+    xfrc_point: per wrench, its body's COM in the frame of its engine body
     mocap_offset: the com word where the fixtures' poses start; -1 for none
     mocap: per fixture, the mocap id whose pose places it
     notes: what the engine model changes (nablaengine's converter notes)
@@ -65,16 +64,16 @@ class Engine:
     cull: the model's max_geom_pairs and max_contact_points numerics, MJX's
       limits on the pairs it collides and the contacts it keeps; None for none
     contacts: per pair id of the engine's contact table, what its contacts have
-      in common: their geoms in the MjModel and their parameters (_contacts)
+      in common: their geoms in the MjModel and their parameters; the last row
+      is that of the slots without a contact (_contacts)
   """
 
   key: str
   info: dict[str, Any]
   com0: np.ndarray
   xfrc_offset: int
-  xfrc_slot: np.ndarray
+  xfrc_bodies: np.ndarray
   xfrc_point: np.ndarray
-  slot_bodies: tuple[np.ndarray, ...]
   mocap_offset: int
   mocap: tuple[int, ...]
   notes: tuple[str, ...]
@@ -137,6 +136,8 @@ def _write_back(spec: mujoco.MjSpec, m: mujoco.MjModel):
   for sg in spec.geoms:  # copy_back leaves out the integer attributes
     for f in ('contype', 'conaffinity', 'condim', 'priority'):
       setattr(sg, f, int(getattr(m, f'geom_{f}')[sg.id]))
+  for se in spec.equalities:
+    se.active = bool(m.eq_active0[se.id])
   compiled = spec.compile()
 
   def lost(name):
@@ -145,9 +146,10 @@ def _write_back(spec: mujoco.MjSpec, m: mujoco.MjModel):
       return not np.array_equal(a, b)
     return a.shape != b.shape or not np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
+  read = lambda f: f is not None and f.kind not in ('derived', 'irrelevant')
   names = [
-      name for name, field in fields.FIELDS.items()
-      if field.kind not in ('derived', 'irrelevant') and lost(name)
+      name for name in fields.model_fields(m)
+      if read(fields.classify(name)) and lost(name)
   ]
   if names:
     raise NotImplementedError(
@@ -182,12 +184,12 @@ def _planes_for_hfields(spec: mujoco.MjSpec, hfields: list[int]) -> list[str]:
   for g in hfields:
     hf = spec_geoms[g]
     name = f'{hf.name}__nabla_plane'
-    spec.worldbody.add_geom(
+    hf.parent.add_geom(
         name=name, type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, 1],
         pos=hf.pos, quat=hf.quat, contype=hf.contype,
         conaffinity=hf.conaffinity, condim=hf.condim, priority=hf.priority,
         friction=hf.friction, solref=hf.solref, solimp=hf.solimp,
-        margin=hf.margin, gap=hf.gap, group=hf.group,
+        solmix=hf.solmix, margin=hf.margin, gap=hf.gap, group=hf.group,
     )
     hf.contype = hf.conaffinity = 0
     for pair in spec.pairs:
@@ -201,16 +203,19 @@ def _planes_for_hfields(spec: mujoco.MjSpec, hfields: list[int]) -> list[str]:
 
 def _terrain(
     m: mujoco.MjModel, hfields: list[int], me: mujoco.MjModel, planes: list[str]
-):
+) -> Optional[tuple[Any, Any]]:
   """The terrain build of m's heightfields: its TerrainConfig and Terrain.
 
-  planes are the heightfields' stand-ins in the engine model me.
+  planes are the heightfields' stand-ins in the engine model me. None if no geom
+  collides with them.
   """
   from nablaengine import terrain  # pylint: disable=g-import-not-at-top
 
   ids = {me.geom(p).id for p in planes}
   pairs = [{int(g) for g in p} for p in zip(me.pair_geom1, me.pair_geom2)]
   geoms = sorted(set().union(*(p - ids for p in pairs if p & ids)))
+  if not geoms:
+    return None
   # mujoco: MuJoCo's heightfield collision, one contact per prism a geom touches
   # (a box foot touches some 14 of rough terrain's), hence the capacity.
   cfg = terrain.TerrainConfig(
@@ -298,7 +303,7 @@ def _engine_model(
       ]),
       mocap=mocap,
       notes=tuple(conv.notes),
-      terrain=_terrain(m, hfields, conv.model, planes) if hfields else None,
+      terrain=_terrain(m, hfields, conv.model, planes),
   )
 
 
@@ -340,6 +345,17 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
   """
   from nablaengine.model import capability  # pylint: disable=g-import-not-at-top
 
+  for e in range(m.neq):
+    if int(m.eq_type[e]) not in (types.EqType.CONNECT, types.EqType.WELD):
+      continue
+    ids = [i for i in (m.eq_obj1id[e], m.eq_obj2id[e]) if i >= 0]
+    if m.eq_objtype[e] == mujoco.mjtObj.mjOBJ_SITE:
+      ids = m.site_bodyid[ids]
+    if any(_mocap_id(m, b) >= 0 for b in ids):
+      raise NotImplementedError(
+          f'equality {m.equality(e).name!r} with a mocap body on the Nabla '
+          'backend.'
+      )
   for b in range(1, m.nbody):
     if m.body_jntnum[b] and _mocap_id(m, m.body_parentid[b]) >= 0:
       raise NotImplementedError(
@@ -365,6 +381,7 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
     if i not in geoms:
       continue
     body.pos, body.quat = [0, 0, 0], [1, 0, 0, 0]
+    body.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
     names = []
     for g in sorted(geoms[i]):
       names.append(spec_geoms[g].name)
@@ -377,14 +394,14 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
 
 def _xfrc_map(
     m: mujoco.MjModel, me: mujoco.MjModel, body_map: np.ndarray
-) -> tuple[list[int], np.ndarray, np.ndarray, tuple[np.ndarray, ...]]:
-  """Where each body's xfrc_applied acts on the engine.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Where each body's xfrc_applied acts on the engine: one wrench per body.
 
   A body that moves acts on its engine body (that of its nearest ancestor
   with one, if it was fused into it), at its COM expressed in that body's
-  frame. Returns the engine bodies with a slot, each body's slot (-1: welded
-  to the world or a mocap body) and point, and each slot's bodies, its own
-  body first.
+  frame. Bodies welded to the world or a mocap body have no wrench: it does
+  nothing. Returns the wrenches' bodies, their engine bodies (in order) and
+  their points.
   """
   d0, d1 = mujoco.MjData(m), mujoco.MjData(me)
   # The engine model's joints have the same positions as m's (to_engine folds
@@ -392,30 +409,18 @@ def _xfrc_map(
   d0.qpos[:], d1.qpos[:] = m.qpos0, m.qpos0
   mujoco.mj_kinematics(m, d0)
   mujoco.mj_kinematics(me, d1)
-  slot_bodies, slots = [], {}
-  xfrc_slot = -np.ones(m.nbody, np.int32)
-  xfrc_point = np.zeros((m.nbody, 3))
-  contrib: dict[int, list[int]] = {}
+  wrenches = []
   for b in range(1, m.nbody):
     if not m.body_weldid[b] or _mocap_id(m, b) >= 0:
-      continue  # welded to the world or a mocap body: a wrench does nothing
+      continue
     a = b
     while body_map[a] < 0:
       a = int(m.body_parentid[a])
-    e = int(body_map[a])
-    if e not in slots:
-      slots[e] = len(slot_bodies)
-      slot_bodies.append(e)
-    s = slots[e]
-    xfrc_slot[b] = s
-    rot = d1.xmat[e].reshape(3, 3)
-    xfrc_point[b] = rot.T @ (d0.xipos[b] - d1.xpos[e])
-    contrib.setdefault(s, []).append(b)
-  bodies = tuple(
-      np.array(sorted(contrib[s], key=lambda b: body_map[b] < 0), np.int32)
-      for s in range(len(slot_bodies))
-  )
-  return slot_bodies, xfrc_slot, xfrc_point, bodies
+    wrenches.append((int(body_map[a]), b))
+  engine_bodies, bodies = np.array(sorted(wrenches), int).reshape(-1, 2).T
+  rot = d1.xmat[engine_bodies].reshape(-1, 3, 3)
+  arm = d0.xipos[bodies] - d1.xpos[engine_bodies]
+  return bodies, engine_bodies, np.einsum('bji,bj->bi', rot, arm)
 
 
 def _slots(m: Any) -> int:
@@ -435,11 +440,18 @@ def _slots(m: Any) -> int:
   return forest_step.maxcon(SimpleNamespace(npair=pairs))
 
 
+def _row(x: np.ndarray, fill: int = 0) -> np.ndarray:
+  """x with a last row of fill."""
+  pad = [(0, 1)] + [(0, 0)] * (x.ndim - 1)
+  return np.pad(x, pad, constant_values=fill)
+
+
 def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
-  """Engine.contacts: a row per pair id of the engine's contact table.
+  """Engine.contacts: a row per pair id of the engine's contact table, one more.
 
   The ids are the engine model's pairs, then in a terrain build the pairs of its
   geoms with the heightfields, whose stand-in planes' pairs have the parameters.
+  The last row is of no geoms (-1): the slots without a contact.
   """
   from nablaengine import terrain  # pylint: disable=g-import-not-at-top
 
@@ -453,17 +465,17 @@ def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
   geom = np.take_along_axis(
       geom, np.argsort(me.geom_type[geom], axis=1, kind='stable'), axis=1
   )
-  geom = converted.geom_map[geom].reshape(-1, 2)
-  n, slots = len(pairs), _slots(m)
+  geom = _row(converted.geom_map[geom].reshape(-1, 2), -1)
+  n, slots = len(geom), _slots(m)
   return types.Contact(
       dist=np.zeros(n),
       pos=np.zeros((n, 3)),
       frame=np.zeros((n, 3, 3)),
-      includemargin=(me.pair_margin - me.pair_gap)[pairs],
-      friction=me.pair_friction[pairs],
-      solref=me.pair_solref[pairs],
-      solreffriction=me.pair_solreffriction[pairs],
-      solimp=me.pair_solimp[pairs],
+      includemargin=_row(me.pair_margin[pairs]),
+      friction=_row(me.pair_friction[pairs]),
+      solref=_row(me.pair_solref[pairs]),
+      solreffriction=_row(me.pair_solreffriction[pairs]),
+      solimp=_row(me.pair_solimp[pairs]),
       geom1=geom[:, 0],
       geom2=geom[:, 1],
       geom=geom,
@@ -500,13 +512,11 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
   _check_layout(m, me)
   # The forest engine's defaults (no COM-offset body) for every model.
   engines.prefer_forest(me)
-  slot_bodies, xfrc_slot, xfrc_point, bodies = _xfrc_map(
-      m, me, converted.body_map
-  )
+  xfrc_bodies, engine_bodies, xfrc_point = _xfrc_map(m, me, converted.body_map)
   params = None
-  if slot_bodies:
+  if xfrc_bodies.size:
     params = nabla_params.PhysicsParams(
-        ('xfrc',), xfrc_bodies=tuple(slot_bodies)
+        ('xfrc',), xfrc_bodies=tuple(engine_bodies.tolist())
     )
   # Contacts with their frames and, for sensors that read them, derivatives.
   contacts = dict(contact_forces=True, contact_frame=True)
@@ -535,8 +545,8 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
   xfrc_offset = -1
   if params is not None:
     xfrc_offset = info['com_layout']['params.xfrc'][0]
-    words = np.zeros((len(slot_bodies), 9), np.float32)
-    words[:, 6:] = [xfrc_point[b[0]] for b in bodies]
+    words = np.zeros((xfrc_bodies.size, 9), np.float32)
+    words[:, 6:] = xfrc_point
     com0[xfrc_offset : xfrc_offset + words.size] = words.ravel()
   mocap = converted.mocap
   mocap_offset = info['com_layout']['fixtures'][0] if mocap else -1
@@ -544,24 +554,24 @@ def register(m: mujoco.MjModel, spec: Optional[mujoco.MjSpec] = None) -> str:
   for name in ('max_geom_pairs', 'max_contact_points'):
     limit = collision_driver._numeric(m, name)  # pylint: disable=protected-access
     cull[name] = limit if limit >= 0 else None
+  rows = _contacts(m, converted)
   key = info['key'] + _digest(
-      xfrc_slot, xfrc_point, com0, mocap, repr(cull).encode()
+      xfrc_bodies, com0, mocap, repr(cull).encode(), *jax.tree.leaves(rows)
   )
   _ENGINES.setdefault(key, Engine(
       key=key,
       info=info,
       com0=com0,
       xfrc_offset=xfrc_offset,
-      xfrc_slot=xfrc_slot,
+      xfrc_bodies=xfrc_bodies,
       xfrc_point=xfrc_point.astype(np.float32),
-      slot_bodies=bodies,
       mocap_offset=mocap_offset,
       mocap=mocap,
       notes=converted.notes,
       model=me,
       build=build,
       cull=cull,
-      contacts=_contacts(m, converted),
+      contacts=rows,
   ))
   return key
 
@@ -580,14 +590,30 @@ def as_jax(d: types.Data) -> types.Data:
   return d.replace(_impl=types.DataJAX(**fields))
 
 
-def as_nabla(m: Any, d: types.Data) -> types.Data:
+def split_contacts(d: mujoco.MjData) -> tuple[mujoco.MjData, types.Contact]:
+  """A copy of d without its contacts, and these (as_nabla's).
+
+  The engine's slots limit them, not those MJX JAX makes for the model.
+  """
+  names = [f.name for f in types.Contact.fields()]
+  contact = {f: np.array(getattr(d.contact, f)) for f in names}
+  contact['frame'] = contact['frame'].reshape(-1, 3, 3)
+  d = copy.copy(d)
+  d.ncon, d.nefc = 0, d.ne + d.nf + d.nl
+  return d, types.Contact(**contact)
+
+
+def as_nabla(
+    m: Any, d: types.Data, contact: Optional[types.Contact] = None
+) -> types.Data:
   """The Data d of impl JAX, of m (an MjModel or a Model), as one of impl NABLA.
 
-  Its contacts take the engine's slots, without their forces, which forward and
-  step find.
+  Its contacts, or contact in their place, take the engine's slots, without
+  their forces, which forward and step find.
   """
   impl, n = d._impl, _slots(m)  # pylint: disable=protected-access
-  contact = impl.contact
+  if contact is None:
+    contact = impl.contact
   dist = jp.where(contact.geom[:, 0] < 0, 1.0, contact.dist)
   order = jp.argsort(dist)[:n]
 

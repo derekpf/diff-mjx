@@ -281,23 +281,12 @@ def _dynamics(
 def _com(eng: io.Engine, d: types.Data) -> jax.Array:
   """The engine's com input of one world: its applied wrenches and mocap poses.
 
-  Each wrench slot takes the sum of its bodies' forces and torques; the force
-  acts at the COM of the slot's body with the largest force (its own body when
-  none has one). Exact unless two bodies fused into one engine body both carry
-  a force.
+  Each body's wrench acts at its COM.
   """
   com = jp.asarray(eng.com0)
-  if eng.slot_bodies:
-    xfrc_applied = d.xfrc_applied.astype(com.dtype)
-    words = []
-    for bodies in eng.slot_bodies:
-      wrench = xfrc_applied[bodies].sum(axis=0)
-      point = jp.asarray(eng.xfrc_point[bodies[0]])
-      if bodies.size > 1:
-        force = jp.linalg.norm(xfrc_applied[bodies, :3], axis=1)
-        point = jp.asarray(eng.xfrc_point[bodies])[jp.argmax(force)]
-      words.append(jp.concatenate([wrench, point]))
-    words = jp.concatenate(words)
+  if eng.xfrc_bodies.size:
+    wrench = d.xfrc_applied[eng.xfrc_bodies].astype(com.dtype)
+    words = jp.concatenate([wrench, eng.xfrc_point], axis=1).ravel()
     com = com.at[eng.xfrc_offset : eng.xfrc_offset + words.size].set(words)
   if eng.mocap:
     ids = np.array(eng.mocap)
@@ -346,7 +335,8 @@ def _qacc(
   qacc_int = (qvel_next - d.qvel) / h
   y = support.mul_m(m, d, qacc_int)
   if m.opt.integrator == types.IntegratorType.EULER:
-    if not m.opt.disableflags & types.DisableBit.EULERDAMP:
+    bits = types.DisableBit
+    if not m.opt.disableflags & (bits.EULERDAMP | bits.DAMPER):
       y += h * m.dof_damping * qacc_int
   elif m.opt.integrator == types.IntegratorType.IMPLICITFAST:
     qderiv = _qderiv(m, d)
@@ -383,19 +373,17 @@ def _contacts(
       lambda x: jp.pad(x[0], [(0, pad)] + [(0, 0)] * (x.ndim - 2)), table
   )
   valid, dtype = table['valid'], d.qpos.dtype
-  row = jp.where(valid, table['pair'], 0)
+  row = jp.where(valid, table['pair'], -1)  # (the last: no contact)
   contact = jax.tree.map(
       lambda x: jp.asarray(x, dtype if x.dtype.kind == 'f' else None)[row],
       eng.contacts,
   )
-  geom = jp.where(valid[:, None], contact.geom, -1)
   # (the table's distances are from the margin)
   dist = jp.where(valid, table['dist'] + contact.includemargin, 1.0)
   axes = [table[k] for k in ('normal', 'tangent1', 'tangent2')]
   forces = [table[k] for k in ('force_normal', 'force_t1', 'force_t2')]
   contact = contact.replace(
-      dist=dist, pos=table['pos'], frame=jp.stack(axes, axis=1),
-      geom=geom, geom1=geom[:, 0], geom2=geom[:, 1],
+      dist=dist, pos=table['pos'], frame=jp.stack(axes, axis=1)
   )
   return contact, jp.stack(forces, axis=1)
 
@@ -417,8 +405,16 @@ def _mjx_constraint(m: types.Model, d: types.Data) -> types.Data:
 
 
 def _equality_force(m: types.Model, d: types.Data) -> jax.Array:
-  """The forces of the equality constraints' rows at d.qacc."""
+  """The forces of the connect and weld constraints' rows at d.qacc.
+
+  Zeros where no sensor of m reads them.
+  """
+  rows = 3 * np.isin(m.eq_type, types.EqType.CONNECT).sum()
+  rows += 6 * np.isin(m.eq_type, types.EqType.WELD).sum()
   bits = types.DisableBit
+  off = m.opt.disableflags & (bits.CONSTRAINT | bits.EQUALITY)
+  if off or not _is_type(m, 'FORCE', 'TORQUE').any():
+    return jp.zeros(rows, d.qacc.dtype)
   others = bits.CONTACT | bits.FRICTIONLOSS | bits.LIMIT
   opt = m.opt.replace(disableflags=m.opt.disableflags | others)
   return _mjx_constraint(m.replace(opt=opt), d)._impl.efc_force  # pylint: disable=protected-access
@@ -473,14 +469,12 @@ def _complete(
   if not eng.info['contact_grad']:
     table = jax.lax.stop_gradient(table)
   contact, force = _contacts(eng, d, table)
-  # Force sensors read the forces of these equality constraints too.
-  equalities = np.isin(m.eq_type, [types.EqType.CONNECT, types.EqType.WELD])
-  rows = {}
-  if equalities.any() and _is_type(m, 'FORCE', 'TORQUE').any():
-    rows['_impl.efc_force'] = _equality_force(m, d)
-  dx = sensor.sensor_acc(m, d.tree_replace({
-      '_impl.contact': contact, '_impl.contact_force': force, **rows
-  }))
+  dx = d.tree_replace({
+      '_impl.contact': contact,
+      '_impl.contact_force': force,
+      '_impl.efc_force': _equality_force(m, d),
+  })
+  dx = sensor.sensor_acc(m, dx)
   if m.opt.sensor_softness > 0 and _is_type(m, 'TOUCH', 'CONTACT').any():
     dx = dx.replace(sensordata=_softened_contact_sensors(m, dx))
   # Only the sensors have a derivative in the contacts.

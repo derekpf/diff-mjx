@@ -1312,7 +1312,9 @@ def put_data(
   elif impl == types.Impl.NABLA:
     from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
 
-    return nabla_io.as_nabla(m, _put_data_jax(m, d, device))
+    d, contact = nabla_io.split_contacts(d)
+    contact = jax.device_put(contact, device)
+    return nabla_io.as_nabla(m, _put_data_jax(m, d, device), contact)
   elif impl == types.Impl.CPP:
     return _put_data_cpp(
         m,
