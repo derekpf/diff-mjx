@@ -167,16 +167,18 @@ def _write_back(spec: mujoco.MjSpec, m: mujoco.MjModel):
   for st in spec.tendons:  # (the compiler's follows new poses, m's does not)
     st.springlength = m.tendon_lengthspring[st.id]
   compiled = spec.compile()
+  eqs = m.eq_type == mujoco.mjtEq.mjEQ_TENDON
+  coupled = [t for t in (*m.eq_obj1id[eqs], *m.eq_obj2id[eqs]) if t >= 0]
 
   def lost(name):
     a, b = (np.asarray(operator.attrgetter(name)(x)) for x in (m, compiled))
+    if name == 'tendon_length0':  # (read for the tendons in equalities)
+      a, b = a[coupled], b[coupled]
     if a.dtype.kind != 'f':
       return not np.array_equal(a, b)
     return a.shape != b.shape or not np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
   unread = {'stat.meaninertia'}  # (it only scales the solver's tolerance)
-  if mujoco.mjtEq.mjEQ_TENDON not in m.eq_type:
-    unread.add('tendon_length0')
   read = lambda f: f is not None and f.kind not in ('derived', 'irrelevant')
   names = [
       name for name in fields.model_fields(m)
@@ -385,9 +387,10 @@ def _mocap_fixtures(spec: mujoco.MjSpec, m: mujoco.MjModel) -> tuple[int, ...]:
   for t in range(m.ntendon):
     path = slice(m.tendon_adr[t], m.tendon_adr[t] + m.tendon_num[t])
     ids, kind = m.wrap_objid[path], m.wrap_type[path]
-    geoms = ids[np.isin(kind, [wraps.mjWRAP_SPHERE, wraps.mjWRAP_CYLINDER])]
-    sites = ids[kind == wraps.mjWRAP_SITE]
-    bodies = [*m.site_bodyid[sites], *m.geom_bodyid[geoms]]
+    wrapped = np.isin(kind, [wraps.mjWRAP_SPHERE, wraps.mjWRAP_CYLINDER])
+    side = m.wrap_prm[path][wrapped]  # (the geom's sidesite, or -1)
+    sites = [*ids[kind == wraps.mjWRAP_SITE], *side[side >= 0].astype(int)]
+    bodies = [*m.site_bodyid[sites], *m.geom_bodyid[ids[wrapped]]]
     if any(_mocap_id(m, b) >= 0 for b in bodies):
       raise NotImplementedError(
           f'tendon {m.tendon(t).name!r} on a mocap body on the Nabla backend.'

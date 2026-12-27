@@ -354,7 +354,7 @@ class Reference:
     # the pass that backward runs first, its table kept
     lib = self.adjoint._lib  # pylint: disable=protected-access
     lib.pre_scratch.restype = ctypes.c_size_t
-    scratch = jp.zeros(lib.pre_scratch(ctypes.c_size_t(nw)) // 4 + 1)
+    scratch = jp.zeros(lib.pre_scratch(nw, 1) // 4 + 1)
     soft, table = jp.tile(soft, (nw, 1)), jp.zeros((nw, words), jp.float32)
     args = [
         ctypes.c_void_p(x.block_until_ready().unsafe_buffer_pointer())

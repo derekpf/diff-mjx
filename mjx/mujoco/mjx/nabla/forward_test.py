@@ -862,6 +862,10 @@ class NablaTest(absltest.TestCase):
     self.assertEqual(d.ncon, 1)
     _assert_close(dx.qvel, d.qvel, 1e-5, 1e-5)
 
+    m.opt.enableflags = mujoco.mjtEnableBit.mjENBL_SLEEP
+    with self.assertRaisesRegex(ValueError, 'SLEEP'):
+      mjx.put_model(m, impl='nabla')
+
   def test_refuses_unmodeled_fields(self):
     """Fields that the engine has no code for."""
     xml = (
@@ -931,7 +935,13 @@ class NablaTest(absltest.TestCase):
         xml.replace('0 0 90">', '0 0 90"><site name="a"/>')
         .replace('<freejoint/>', '<freejoint/><site name="b"/>')
     )
-    for x in (xml.format(weld), sites.format(tendon)):
+    side = (
+        sites.replace('pos="0 .3 .295">', 'pos="0 .3 .295"><site name="c"/>')
+        .replace('<body name="wall"', '<site name="d"/><geom name="g" size=".01"'
+                 ' contype="0" conaffinity="0"/><body name="wall"')
+        .format(tendon.replace('a"/><', 'd"/><geom geom="g" sidesite="a"/><'))
+    )
+    for x in (xml.format(weld), sites.format(tendon), side):
       m, spec = _models(x)
       with self.assertRaisesRegex(NotImplementedError, 'mocap'):
         mjx.put_model(m, impl='nabla', spec=spec)
@@ -978,6 +988,25 @@ class NablaTest(absltest.TestCase):
       <tendon><spatial stiffness="50" damping=".1">
         <site site="top"/><site site="tip"/></spatial></tendon></mujoco>
     """, move)
+
+    def raise_site(m):  # (without mj_setConst: the weights stay as they are)
+      m.site_pos[m.site('top').id] += [0, 0, 0.1]
+
+    self._assert_steps_as_mujoco("""
+      <mujoco><worldbody>
+        <site name="top" pos="0 0 1"/>
+        <body><joint name="lift" type="slide" axis="0 0 1"/>
+          <geom size=".1"/><site name="hook" pos="0 0 .1"/></body>
+        <body pos="1 0 0"><joint name="side" type="slide" axis="0 0 1"/>
+          <geom size=".1"/></body>
+      </worldbody>
+      <tendon>
+        <spatial stiffness="50"><site site="top"/><site site="hook"/></spatial>
+        <fixed name="both"><joint joint="lift" coef="1"/>
+          <joint joint="side" coef="-1"/></fixed>
+      </tendon>
+      <equality><tendon tendon1="both"/></equality></mujoco>
+    """, raise_site)
 
     m, spec = _models("""
       <mujoco><asset><mesh name="tet" vertex="0 0 0 .1 0 0 0 .1 0 0 0 .1"/>
