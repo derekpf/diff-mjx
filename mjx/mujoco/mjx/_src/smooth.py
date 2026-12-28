@@ -624,8 +624,7 @@ def rne_postconstraint(m: Model, d: Data) -> Data:
   # compute contact forces for each condim
   forces = []
   condim_idx = []
-  for dim in set(d._impl.contact.dim):
-    force, idx = support.contact_force_dim(m, d, dim)
+  for force, idx in support.contact_force_groups(m, d):
     forces.append(force)
     condim_idx.append(idx)
 

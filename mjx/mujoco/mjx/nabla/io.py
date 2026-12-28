@@ -74,6 +74,9 @@ class Engine:
     contacts: per pair id of the engine's contact table, what its contacts have
       in common: their geoms in the MjModel and their parameters; the last row
       is that of the slots without a contact (_contacts)
+
+  The ids that steps index with are int32: of an int64 array JAX keeps the 32-
+  or 64-bit form of its first trace when jax_enable_x64 changes.
   """
 
   key: str
@@ -88,7 +91,7 @@ class Engine:
   model: mujoco.MjModel
   build: dict[str, Any]
   cull: dict[str, Optional[int]]
-  contacts: types.Contact
+  contacts: types.ContactNabla
 
 
 _ENGINES: dict[str, Engine] = {}
@@ -301,7 +304,8 @@ def _engine_model(
   their parents, colliding mocap bodies fixtures.
   """
   if spec is None:
-    return _EngineModel(m, np.arange(m.nbody), np.arange(m.ngeom))
+    geom_map = np.arange(m.ngeom, dtype=np.int32)
+    return _EngineModel(m, np.arange(m.nbody), geom_map)
   from nablaengine.envs import convert  # pylint: disable=g-import-not-at-top
 
   spec = spec.copy()
@@ -325,9 +329,10 @@ def _engine_model(
   return _EngineModel(
       model=conv.model,
       body_map=np.asarray(conv.body_map),
-      geom_map=np.array([
-          geom_ids[conv.model.geom(g).name] for g in range(conv.model.ngeom)
-      ]),
+      geom_map=np.array(
+          [geom_ids[conv.model.geom(g).name] for g in range(conv.model.ngeom)],
+          dtype=np.int32,
+      ),
       mocap=mocap,
       notes=tuple(conv.notes),
       terrain=_terrain(m, hfields, conv.model, planes),
@@ -456,7 +461,8 @@ def _xfrc_map(
     while body_map[a] < 0:
       a = int(m.body_parentid[a])
     wrenches.append((int(body_map[a]), b))
-  engine_bodies, bodies = np.array(sorted(wrenches), int).reshape(-1, 2).T
+  wrenches = np.array(sorted(wrenches), np.int32).reshape(-1, 2)
+  engine_bodies, bodies = wrenches.T
   rot = d1.xmat[engine_bodies].reshape(-1, 3, 3)
   arm = d0.xipos[bodies] - d1.xpos[engine_bodies]
   return bodies, engine_bodies, np.einsum('bji,bj->bi', rot, arm)
@@ -468,7 +474,7 @@ def _slots(m: Any) -> int:
   m is the MjModel or the Model.
   """
   if isinstance(m, types.Model):
-    return engine(m).contacts.dim.size
+    return engine(m).contacts.efc_address.size
   from nablaengine.forest_engine import step as forest_step  # pylint: disable=g-import-not-at-top
   from nablaengine.model import capability  # pylint: disable=g-import-not-at-top
 
@@ -485,7 +491,9 @@ def _row(x: np.ndarray, fill: int = 0) -> np.ndarray:
   return np.pad(x, pad, constant_values=fill)
 
 
-def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
+def _contacts(
+    m: mujoco.MjModel, converted: _EngineModel
+) -> types.ContactNabla:
   """Engine.contacts: a row per pair id of the engine's contact table, one more.
 
   The ids are the engine model's pairs, then in a terrain build the pairs of its
@@ -505,8 +513,7 @@ def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
       geom, np.argsort(me.geom_type[geom], axis=1, kind='stable'), axis=1
   )
   geom = _row(converted.geom_map[geom].reshape(-1, 2), -1)
-  slots = _slots(m)
-  return types.Contact(
+  return types.ContactNabla(
       dist=None,  # (these three: the table's own)
       pos=None,
       frame=None,
@@ -518,10 +525,10 @@ def _contacts(m: mujoco.MjModel, converted: _EngineModel) -> types.Contact:
       geom1=geom[:, 0],
       geom2=geom[:, 1],
       geom=geom,
+      dim=_row(me.pair_dim[pairs]),
       # Of the slots in Data. MJX's sensors take an address >= 0 for a contact
       # that exerts its force.
-      dim=np.full(slots, 3),
-      efc_address=np.zeros(slots, int),
+      efc_address=np.zeros(_slots(m), int),
   )
 
 
@@ -624,13 +631,6 @@ def model_impl(m: types.Model, key: str) -> types.ModelNabla:
   return types.ModelNabla(**fields, nabla_key=key)
 
 
-def as_jax(d: types.Data) -> types.Data:
-  """The Data d of impl NABLA as one of impl JAX."""
-  impl = d._impl  # pylint: disable=protected-access
-  fields = {f.name: getattr(impl, f.name) for f in types.DataJAX.fields()}
-  return d.replace(_impl=types.DataJAX(**fields))
-
-
 def split_contacts(d: mujoco.MjData) -> tuple[mujoco.MjData, types.Contact]:
   """A copy of d without its contacts, and these (as_nabla's).
 
@@ -659,19 +659,23 @@ def as_nabla(
   order = jp.argsort(dist)[:n]
 
   def slots(x, fill=0):
-    x = x[order]
+    x = jp.asarray(x)[order]
     pad = [(0, n - x.shape[0])] + [(0, 0)] * (x.ndim - 1)
     return jp.pad(x, pad, constant_values=fill)
 
-  geom = slots(contact.geom, -1)
-  contact = jax.tree.map(slots, contact).replace(
+  geom = slots(contact.geom, -1).astype(jp.int32)  # (as the engine's)
+  names = [f.name for f in types.Contact.fields()]
+  contact = {k: slots(getattr(contact, k)) for k in names}
+  contact.update(
       dist=slots(dist, 1), geom=geom, geom1=geom[:, 0], geom2=geom[:, 1],
-      dim=np.full(n, 3), efc_address=np.zeros(n, int),
+      dim=jp.where(geom[:, 0] < 0, 0, contact['dim']).astype(jp.int32),
+      efc_address=np.zeros(n, int),
   )
+  contact = types.ContactNabla(**contact)
   fields = {f.name: getattr(impl, f.name) for f in types.DataJAX.fields()}
   rows = {k: x[:0] for k, x in fields.items() if k.startswith('efc_')}
   fields.update(
       rows, ne=0, nf=0, nl=0, nefc=0, ncon=n, contact=contact,
-      contact_force=jp.zeros((n, 3), contact.dist.dtype),
+      contact_force=jp.zeros((n, 4), contact.dist.dtype),
   )
   return d.replace(_impl=types.DataNabla(**fields))

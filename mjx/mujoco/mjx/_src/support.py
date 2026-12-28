@@ -20,7 +20,7 @@ saturates out-of-domain inputs; division retains nominal mjMINVAL protection.
 """
 
 from collections.abc import Iterable, Sequence
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import jax
 from jax import numpy as jp
@@ -596,12 +596,17 @@ def _decode_pyramid(
   return force
 
 
+def _contact_forces_nabla(d: Data) -> jax.Array:
+  """6D force:torque of each contact slot (the engine has no condim 6)."""
+  return jp.pad(d._impl.contact_force, ((0, 0), (0, 2)))
+
+
 def contact_force(
     m: Model, d: Data, contact_id: int, to_world_frame: bool = False
 ) -> jax.Array:
   """Extract 6D force:torque for one contact, in contact frame by default."""
   if isinstance(d._impl, DataNabla):
-    force = jp.pad(d._impl.contact_force[contact_id], (0, 3))
+    force = _contact_forces_nabla(d)[contact_id]
     if to_world_frame:
       force = (
           force.reshape((-1, 3)) @ d._impl.contact.frame[contact_id]
@@ -631,9 +636,10 @@ def contact_force_dim(
     m: Model, d: Data, dim: int
 ) -> Tuple[jax.Array, np.ndarray]:
   """Extract 6D force:torque for contacts with dimension dim."""
-  if isinstance(d._impl, DataNabla):
-    force = d._impl.contact_force
-    return jp.pad(force, ((0, 0), (0, 3))), np.arange(force.shape[0])
+  if isinstance(d._impl, DataNabla):  # (every slot: zeros in those of others)
+    force = _contact_forces_nabla(d)
+    force = jp.where(d._impl.contact.dim[:, None] == dim, force, 0)
+    return force, np.arange(d._impl.ncon)
 
   # valid contact and condim indices
   idx_dim = (d._impl.contact.efc_address >= 0) & (d._impl.contact.dim == dim)  # pytype: disable=attribute-error
@@ -655,6 +661,16 @@ def contact_force_dim(
   else:
     raise ValueError(f'Unknown cone type: {m.opt.cone}.')
   return force, np.where(idx_dim)[0]
+
+
+def contact_force_groups(
+    m: Model, d: Data
+) -> List[Tuple[jax.Array, np.ndarray]]:
+  """6D force:torque of all contacts and their ids, in groups of ids."""
+  if isinstance(d._impl, DataNabla):
+    return [(_contact_forces_nabla(d), np.arange(d._impl.ncon))]
+  dims = set(d._impl.contact.dim)  # pytype: disable=attribute-error
+  return [contact_force_dim(m, d, dim) for dim in dims]
 
 
 def _length_circle(

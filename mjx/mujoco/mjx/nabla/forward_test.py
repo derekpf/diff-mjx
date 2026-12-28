@@ -17,7 +17,9 @@
 import concurrent.futures
 import copy
 import functools
+import itertools
 import sys
+from unittest import mock
 
 from absl.testing import absltest
 import jax
@@ -26,6 +28,7 @@ import mujoco
 from mujoco import mjx
 from mujoco.mjx._src import constraint
 from mujoco.mjx._src import forward
+from mujoco.mjx._src import smooth
 from mujoco.mjx._src import solver
 from mujoco.mjx._src import support
 import mujoco.mjx.nabla as mjxn
@@ -400,6 +403,15 @@ class NablaTest(absltest.TestCase):
       grads.append(jax.jit(jax.grad(loss))(dx.qpos, dx))
     self.assertGreater(np.abs(grads[1]).max(), 0)
     _assert_close(*grads, 1e-3, 1e-5)
+
+  def test_make_data(self):
+    """make_data, also inside jit, gives Data of the types that a step gives."""
+    make = lambda: mjx.make_data(self.m, impl='nabla')
+    types = lambda dx: jax.tree.map(lambda x: (x.shape, x.dtype), dx)
+    step = types(jax.eval_shape(mjx.step, self.mx, make()))
+    for dx in (make(), jax.jit(make)()):
+      self.assertEqual(jax.tree.structure(types(dx)), jax.tree.structure(step))
+      self.assertEqual(jax.tree.leaves(types(dx)), jax.tree.leaves(step))
 
   def test_vmap_scan(self):
     """vmap of a scan of steps, and its gradient, are those of each world."""
@@ -809,6 +821,27 @@ class NablaTest(absltest.TestCase):
       contact = dx._impl.contact  # pylint: disable=protected-access
       np.testing.assert_array_less(contact.includemargin, contact.dist)
 
+  def _assert_contact_forces(self, m, spec, dx, d):
+    """dx's contacts have d's dimensions, forces and torques."""
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    contact = dx._impl.contact  # pylint: disable=protected-access
+    of_geoms = lambda c: sorted(zip(c.geom.tolist(), c.dim.tolist()))
+    self.assertEqual(of_geoms(mjx.get_data(m, dx).contact), of_geoms(d.contact))
+    np.testing.assert_array_equal(contact.dim[d.ncon :], 0)
+    total = 0
+    for dim in (1, 3, 4, 6):
+      force, idx = support.contact_force_dim(mx, dx, dim)
+      np.testing.assert_array_equal(force[contact.dim != dim], 0)
+      self.assertLen(idx, force.shape[0])
+      total += force
+    for i in range(d.ncon):
+      slot = np.flatnonzero((contact.geom == d.contact.geom[i]).all(axis=1))[0]
+      force = np.zeros(6)
+      mujoco.mj_contactForce(m, d, i, force)
+      for x in (total[slot], support.contact_force(mx, dx, slot)):
+        _assert_close(x[:3], force[:3], 1e-3, 1e-3)
+        _assert_close(x[3:], force[3:], 1e-3, 1e-5)
+
   def test_model_forms(self):
     """Frames, disable flags, contact gaps and dimensions mean what they do in
     MuJoCo; so do 64-bit inputs."""
@@ -838,14 +871,96 @@ class NablaTest(absltest.TestCase):
         '<worldbody><geom type="plane" size="1 1 1"/><body pos="0 0 .08">'
         '<freejoint/><geom size=".1"/></body></worldbody></mujoco>'
     )
+    second = (
+        '<body pos="1 0 .08"><freejoint/><geom size=".1" condim="3" '
+        'priority="1"/></body></worldbody>'
+    )
     for condim in (1, 4):
-      _, d = self._assert_steps_as_mujoco(ball.format(condim))
-      self.assertEqual(d.contact.dim, condim)
+      for xml in (ball, ball.replace('</worldbody>', second)):
+        xml = xml.format(condim)
+        dx, d = self._assert_steps_as_mujoco(xml)
+        self.assertIn(condim, d.contact.dim)
+        self._assert_contact_forces(*_models(xml), dx, d)
     with self.assertRaisesRegex(ValueError, 'no rolling friction'):
       self._assert_steps_as_mujoco(ball.format(6))
     with jax.enable_x64(True):
       dx, _ = self._assert_steps_as_mujoco(ball.format(3))
       self.assertEqual(dx.qvel.dtype, jp.float64)
+
+  def test_condim4_bodies(self):
+    """Bodies' forces and MjData of condim-4 contacts, under jit and vmap."""
+    m, spec = _models("""
+      <mujoco><default><geom friction=".5 .05 .001"/></default><worldbody>
+        <geom type="plane" size="1 1 1"/>
+        <body pos="0 0 .099"><freejoint/><geom size=".1"/><site name="root"/>
+          <body pos=".2 0 0"><joint name="a" axis="0 1 0" damping=".1"/>
+            <joint name="b" axis="0 0 1" damping=".1"/>
+            <geom size=".1" condim="4"/><site name="child"/>
+          </body>
+        </body>
+      </worldbody><tendon><fixed name="t"><joint joint="a" coef="1"/>
+        <joint joint="b" coef="2"/></fixed></tendon>
+      <actuator><motor joint="b"/><position tendon="t" kp="2"/></actuator>
+      <sensor><accelerometer site="root"/><framelinacc objtype="site"
+        objname="child"/><frameangacc objtype="site" objname="child"/></sensor>
+      </mujoco>
+    """)
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    rng = np.random.default_rng(1)
+    want = []
+    for qvel, ctrl in zip(rng.normal(size=(2, m.nv)), rng.normal(size=(2, 2))):
+      d = mujoco.MjData(m)
+      d.qvel[:], d.ctrl[:] = qvel, ctrl
+      d.qvel[2] = -0.5  # (onto the floor)
+      want.append(d)
+    batch = [mjx.put_data(m, d, impl='nabla') for d in want]
+    batch = jax.tree.map(lambda *x: jp.stack(x), *batch)
+    batch = jax.jit(jax.vmap(mjx.forward, (None, 0)))(mx, batch)
+    rne = jax.jit(jax.vmap(smooth.rne_postconstraint, (None, 0)))(mx, batch)
+    got = mjx.get_data(m, rne)
+    names = ('cfrc_ext', 'cfrc_int', 'cacc', 'sensordata', 'ten_J',
+             'actuator_moment', 'M')
+    for i, (a, d) in enumerate(zip(got, want)):
+      mujoco.mj_forward(m, d)
+      mujoco.mj_rnePostConstraint(m, d)
+      self.assertEqual(set(d.contact.dim), {3, 4})
+      torque = np.zeros(6)
+      mujoco.mj_contactForce(m, d, d.contact.dim.argmax(), torque)
+      self.assertGreater(abs(torque[3]), 1e-2)
+      for f in names:
+        x, y = getattr(a, f), getattr(d, f)
+        _assert_close(x, y, 1e-3, 1e-3 * np.abs(y).max(), f'{f} {i}')
+      one = mjx.get_data(m, jax.tree.map(lambda x, i=i: x[i], rne))
+      for f in names:
+        np.testing.assert_array_equal(getattr(one, f), getattr(a, f), f)
+
+    def force(frame, dx, slot):  # (of the world frame's gradient)
+      contact = dx._impl.contact.replace(frame=frame)  # pylint: disable=protected-access
+      dx = dx.tree_replace({'_impl.contact': contact})
+      return support.contact_force(mx, dx, slot, to_world_frame=True).sum()
+
+    dx = jax.tree.map(lambda x: x[0], batch)
+    contact = dx._impl.contact  # pylint: disable=protected-access
+    slot = int(np.argmax(contact.dim))
+    grad = jax.jit(jax.grad(force), static_argnums=2)(contact.frame, dx, slot)
+    rows = support.contact_force(mx, dx, slot).reshape(2, 3).sum(axis=0)
+    _assert_close(grad[slot], np.tile(rows[:, None], 3), 1e-5, 1e-6)
+
+  def test_scan_x64(self):
+    """A step's Data has the types of put_data's and make_data's, with 64 bits
+    also after a trace of the same engine with 32 (that scan keeps)."""
+    scan = jax.jit(lambda mx, dx: jax.lax.scan(
+        lambda dx, _: (mjx.step(mx, dx), None), dx, None, 2
+    ))
+    for x64 in (False, True):
+      with jax.enable_x64(x64):
+        mx = mjx.put_model(self.m, impl='nabla', spec=self.spec)
+        d = _mj_state(self.m)
+        mujoco.mj_forward(self.m, d)
+        made = mjx.make_data(self.m, impl='nabla')
+        for dx in (self._data(d), made.replace(qpos=jp.asarray(d.qpos))):
+          dx, _ = scan(mx, dx)
+          self.assertTrue(np.isfinite(dx.qpos).all())
 
   def test_without_spec(self):
     """A model in the engine's own form, its contacts all explicit pairs."""
@@ -1022,6 +1137,89 @@ class NablaTest(absltest.TestCase):
     m.geom_type[m.geom('foot2').id] = mujoco.mjtGeom.mjGEOM_BOX
     with self.assertRaisesRegex(NotImplementedError, 'geom_type'):
       mjx.put_model(m, impl='nabla', spec=spec)
+
+  def test_build_options(self):
+    """What models ask of the engine, in every combination: the sources of its
+    libraries are generated, or a message says what it does not take."""
+    from nablaengine import jax_ffi  # pylint: disable=g-import-not-at-top
+    from nablaengine import soft_adjoint  # pylint: disable=g-import-not-at-top
+
+    class Generated(Exception):
+      pass
+
+    sources, init, built = jax_ffi.library_sources, jax_ffi.init, {}
+
+    def generate(*args, **kwargs):
+      sources(*args, **kwargs)
+      raise Generated
+
+    def init_sources(**kwargs):
+      built.update(kwargs)
+      with mock.patch.dict(jax_ffi._STATE, clear=True):  # pylint: disable=protected-access
+        with mock.patch.object(jax_ffi, 'library_sources', generate):
+          init(**kwargs)
+
+    hfield = '<geom type="hfield" hfield="hf"/>'
+    box = '<body mocap="true"><geom type="box" size="1 1 .1"/></body>'
+    grounds = (
+        '<geom type="plane" size="1 1 1"/>', box, hfield,
+        hfield + '<geom type="hfield" hfield="hf" pos="3 0 0"/>' + box,
+    )
+    many = '<body pos="{} 5 1"><freejoint/><geom size=".1"/></body>'
+    many = ''.join(many.format(i) for i in range(10))
+    refused = {
+        'condim above 3': lambda touch, condim, **_: touch and condim > 3,
+        'margin': lambda ground, margin, **_: 'hfield' in ground and margin,
+        'mjGEOM_MESH': lambda ground, foot, **_: (
+            'hfield' in ground and 'mesh' in foot),
+        'at most 64 dofs': lambda soft, others, **_: soft and others,
+        'terrain build': lambda ground, precontact, **_: (
+            'hfield' in ground and precontact),
+    }
+    axes = dict(
+        ground=grounds, condim=(1, 3, 4), touch=('', '<touch site="s"/>'),
+        margin=('', 'margin=".02" gap=".01"'), others=('', many),
+        foot=('size=".1"', 'type="box" size=".1 .1 .1"',
+              'type="mesh" mesh="m"'),
+    )
+    for values in itertools.product(*axes.values()):
+      case = dict(zip(axes, values))
+      m, spec = _models("""
+        <mujoco><default><geom condim="{condim}" {margin}/></default><asset>
+          <mesh name="m" vertex="0 0 0 .1 0 0 0 .1 0 0 0 .1"/>
+          <hfield name="hf" nrow="2" ncol="2" size="1 1 .1 .1"
+            elevation="0 1 0 0"/>
+        </asset><worldbody>{ground}<body name="foot" pos="0 0 .3"><freejoint/>
+          <geom name="foot" {foot}/><site name="s"/><body pos=".2 0 0">
+            <joint name="j" axis="0 1 0" range="-10 10" frictionloss=".1"/>
+            <geom size=".1"/>
+          </body></body>{others}</worldbody>
+        <actuator><position joint="j" kp="1"/></actuator>
+        <sensor>{touch}</sensor></mujoco>
+      """.format(**case))
+      softened = lambda precontact: soft_adjoint.library_sources(
+          built['model'], precontact=precontact,
+          **{k: built[k] for k in ('params', 'terrain', 'max_rows')},
+      )
+      for name, make in (
+          ('engine', lambda: mjx.put_model(m, impl='nabla', spec=spec)),
+          ('softened', lambda: softened(False)),
+          ('precontact', lambda: softened(True)),
+      ):
+        case.update(soft=name != 'engine', precontact=name == 'precontact')
+        why = [text for text, applies in refused.items() if applies(**case)]
+        with self.subTest(name, **case):
+          try:
+            with mock.patch.object(jax_ffi, 'init', init_sources):
+              make()
+          except (ValueError, NotImplementedError) as e:
+            self.assertTrue([x for x in why if x in str(e)], str(e))
+          except Generated:
+            self.assertEmpty(why)
+          else:
+            self.assertEmpty(why)
+        if why and name == 'engine':
+          break
 
   def test_two_models(self):
     """Another model in the same process has its own engine."""
@@ -1236,6 +1434,28 @@ class NablaTest(absltest.TestCase):
     self.assertGreater(changed, 1e-2)
     with self.assertRaisesRegex(ValueError, 'terrain'):
       grad(dx, precontact_solimp=jp.array([0.0, 0.02, 1.0, 1.0, 10.0]))
+
+  def test_two_heightfields_gradient_options(self):
+    """Smoothing on the second of two heightfields: as on it alone."""
+    _, spec = _models(_HFIELD_XMLS['box'])
+    two = spec.copy()
+    two.geoms[0].pos = [5, 0, 0]  # (away from the body)
+    two.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_HFIELD, hfieldname='hf')
+    models = [(s.compile(), s) for s in (spec, two)]
+    models = [(m, mjx.put_model(m, impl='nabla', spec=s)) for m, s in models]
+    w = jp.asarray(np.random.default_rng(4).normal(size=6), jp.float32)
+
+    def grad(m, mx, d, **opt):
+      mx = mx.replace(opt=mx.opt.replace(**opt))
+      dx = mjx.put_data(m, d, impl='nabla')
+      loss = lambda q: nabla_forward.step(mx, dx.replace(qpos=q)).qvel @ w
+      return jax.grad(loss)(dx.qpos)
+
+    for d in self._hfield_states(models[0][0], n=4):
+      for soft in (0.0, 1e-6, 0.2):
+        opt = dict(stickslip_softness=soft, liftoff_softness=soft)
+        one, other = (grad(m, mx, d, **opt) for m, mx in models)
+        _assert_close(other, one, 0, 1e-3 * np.abs(one).max(), str(soft))
 
 
 if __name__ == '__main__':

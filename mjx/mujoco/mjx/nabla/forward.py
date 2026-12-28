@@ -346,7 +346,7 @@ def _qacc(
 
 def _contacts(
     eng: io.Engine, d: types.Data, table: jax.Array
-) -> tuple[types.Contact, jax.Array]:
+) -> tuple[types.ContactNabla, jax.Array]:
   """d's contact slots and their forces, from the engine's contact table."""
   with io.library(eng) as nabla:  # (the table's layout)
     table = nabla.contact_table(table.astype(d.qpos.dtype)[None])
@@ -369,6 +369,7 @@ def _contacts(
   dist = jp.where(valid, table['dist'] + contact.includemargin, 1.0)
   axes = [table[k] for k in ('normal', 'tangent1', 'tangent2')]
   forces = [table[k] for k in ('force_normal', 'force_t1', 'force_t2')]
+  forces.append(table.get('torsion', jp.zeros_like(dist)))  # (of condim 4)
   contact = contact.replace(
       dist=dist, pos=table['pos'], frame=jp.stack(axes, axis=1)
   )

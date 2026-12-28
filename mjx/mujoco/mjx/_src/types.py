@@ -1058,18 +1058,29 @@ class DataJAX(PyTreeNode):
   efc_force: jax.Array
 
 
+class ContactNabla(Contact):
+  """The contact slots of DataNabla: a slot takes a contact of any pair.
+
+  Attributes:
+    dim: contact space dimensionality; 0 in a slot past the world's contacts
+  """
+
+  dim: jax.Array
+
+
 class DataNabla(DataJAX):
   """NablaEngine data (mujoco.mjx.nabla).
 
   The JAX data's fields, with the engine's contacts and without constraint rows
-  (nefc is 0): a contact slot takes a contact of any pair, so its dim is always
-  3, and a slot past the world's contacts has geoms -1 and dist 1.
+  (nefc is 0). A slot past the world's contacts has geoms -1 and dist 1.
 
   Attributes:
-    contact_force: each contact's force in its frame, of forward or the last
-      substep                                                      (ncon, 3)
+    contact: the contact slots
+    contact_force: each contact's force and its torque about the normal, in the
+      contact's frame, of forward or the last substep              (ncon, 4)
   """
 
+  contact: ContactNabla
   contact_force: jax.Array
 
 

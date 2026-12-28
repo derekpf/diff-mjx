@@ -1441,6 +1441,7 @@ def _get_data_into(
   batched = isinstance(result, list)
   d = jax.device_get(d)
   batch_size = d.qpos.shape[0] if batched else 1
+  from_jax = isinstance(d._impl, types.DataJAX)  # (or its subclass DataNabla)
 
   for i in range(batch_size):
     d_i = jax.tree_util.tree_map(lambda x, i=i: x[i], d) if batched else d
@@ -1453,7 +1454,7 @@ def _get_data_into(
     if ncon != result_i.ncon or nefc != result_i.nefc or nj != result_i.nJ:
       mujoco._functions._realloc_con_efc(result_i, ncon=ncon, nefc=nefc, nJ=nj)  # pylint: disable=protected-access
 
-    if d.impl == types.Impl.JAX:
+    if from_jax:
       all_fields = types.Data.fields() + types.DataJAX.fields()
     else:
       raise NotImplementedError(
@@ -1480,7 +1481,7 @@ def _get_data_into(
         moment_colind = np.zeros(m.nJmom, dtype=np.int32)
         actuator_moment = np.zeros(m.nJmom)
         if m.nu:
-          if d_i.impl == types.Impl.JAX:
+          if from_jax:
             mujoco.mju_dense2sparse(
                 actuator_moment,
                 d_i._impl.actuator_moment,
@@ -1503,7 +1504,7 @@ def _get_data_into(
         ten_j_colind = np.zeros(m.nJten, dtype=np.int32)
         ten_j = np.zeros(m.nJten)
         if m.ntendon:
-          if d_i.impl == types.Impl.JAX:
+          if from_jax:
             mujoco.mju_dense2sparse(
                 ten_j,
                 d_i._impl.ten_J,
@@ -1547,7 +1548,7 @@ def _get_data_into(
           value = value.reshape(-1)
       elif field.name.startswith('efc_'):
         value = value[efc_active]
-      if d.impl == types.Impl.JAX:
+      if from_jax:
         if field.name == 'M' and not support.is_sparse(m):
           M_csr = np.zeros(m.nC)
           for i in range(m.nv):
@@ -1662,12 +1663,7 @@ def get_data_into(
 
   d = jax.device_get(d)
 
-  if d.impl == types.Impl.NABLA:
-    from mujoco.mjx.nabla import io as nabla_io  # pylint: disable=g-import-not-at-top
-
-    d = nabla_io.as_jax(d)
-
-  if d.impl == types.Impl.JAX:
+  if d.impl in (types.Impl.JAX, types.Impl.NABLA):
     # TODO(stunya): Split out _get_data_into once codepaths diverge enough.
     return _get_data_into(result, m, d)
 

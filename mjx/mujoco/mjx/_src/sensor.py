@@ -523,8 +523,7 @@ def sensor_acc(m: Model, d: Data) -> Data:
     # compute contact forces
     contact_force = []
     condim_ids = []
-    for dim in set(d._impl.contact.dim):
-      force, condim_id = support.contact_force_dim(m, d, dim)
+    for force, condim_id in support.contact_force_groups(m, d):
       contact_force.append(force)
       condim_ids.append(condim_id)
     contact_force = jp.concatenate(contact_force)[
