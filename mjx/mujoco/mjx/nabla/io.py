@@ -130,14 +130,15 @@ def library(eng: Engine):
 
 
 @functools.lru_cache(maxsize=None)
-def soft_adjoint(key: str, precontact: bool) -> Any:
+def soft_adjoint(key: str, precontact: bool, saltation: bool = False) -> Any:
   """The engine's nablaengine.soft_adjoint.SoftAdjoint, built on first use."""
   from nablaengine import soft_adjoint as nabla_soft  # pylint: disable=g-import-not-at-top
 
   eng = engine_of(key)
   with library(eng):
     return nabla_soft.SoftAdjoint(
-        eng.model, precontact=precontact, **eng.build, **eng.cull
+        eng.model, precontact=precontact, saltation=saltation, **eng.build,
+        **eng.cull
     )
 
 

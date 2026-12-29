@@ -528,6 +528,7 @@ class Option(PyTreeNode):
   precontact_njmax: int
   contact_stop_grad: bool
   collision_grad_clip_wrt_med: float
+  saltation_eps: float
   scan_loop: bool
   grad_backend: str
   _impl: Union[OptionJAX, mjxw_types.OptionWarp]

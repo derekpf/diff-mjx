@@ -61,6 +61,7 @@ class _GradOptions(NamedTuple):
   precontact: bool
   contact_stop_grad: bool
   collision_grad_clip_wrt_med: float
+  saltation_eps: float
 
 
 def _softening(
@@ -86,6 +87,7 @@ def _softening(
       precontact=opt.precontact_solimp is not None,
       contact_stop_grad=bool(opt.contact_stop_grad),
       collision_grad_clip_wrt_med=float(opt.collision_grad_clip_wrt_med),
+      saltation_eps=float(opt.saltation_eps),
   )
   if not smoothed and not any(static):
     return None, None
@@ -211,13 +213,18 @@ def _dynamics(
       )
     return dq, dv, du, of_com(com, params)
 
-  def softened_backward(soft_grad, tape, com, g_qpos, g_qvel, soft):
-    """The softened step's, and soft's cotangent (None: not soft_grad)."""
-    precontact, stop_grad, clip = options
-    dq, dv, du, _, dsoft, *params = io.soft_adjoint(key, precontact).backward(
+  def softened_backward(soft_grad, tape, com, g_qpos, g_qvel, soft, ctrl=None):
+    """The softened step's, and soft's cotangent (None: not soft_grad).
+
+    ctrl: the step's, for the timing terms.
+    """
+    precontact, stop_grad, clip, saltation_eps = options
+    adjoint = io.soft_adjoint(key, precontact, saltation_eps > 0)
+    dq, dv, du, _, dsoft, *params = adjoint.backward(
         tape, jp.ones(tape.shape[:1], f32), com, g_qpos, g_qvel, soft,
         substeps=substeps, soft_grad=soft_grad, contact_stop_grad=stop_grad,
-        collision_grad_clip_wrt_med=clip,
+        collision_grad_clip_wrt_med=clip, ctrl=ctrl, iterations=iterations,
+        saltation_eps=saltation_eps,
     )
     return (dq, dv, du, of_com(com, params)), dsoft
 
@@ -251,10 +258,11 @@ def _dynamics(
     )
     *out, tape = step_tape(qpos, qvel, warm, ctrl, com)
     soft_bwd = jax.tree_util.Partial(softened[soft_grad])
-    return tuple(out), (tape, com, soft, soft_bwd)
+    timed = options is not None and options.saltation_eps > 0
+    return tuple(out), (tape, com, [ctrl] if timed else [], soft, soft_bwd)
 
   def dynamics_bwd(res, ct):
-    tape, com, soft, soft_bwd = res
+    tape, com, ctrl, soft, soft_bwd = res
     is_zero = lambda x: isinstance(x, jax.custom_derivatives.SymbolicZero)
     # warm's and info's cotangents (ct[2], ct[3]) have nowhere to go: the
     # adjoint takes only qpos', qvel' and the contacts'.
@@ -263,7 +271,7 @@ def _dynamics(
     if options is None:
       grads, dsoft = hard(tape, com, dq, dv, *contacts), None
     else:
-      grads, dsoft = soft_bwd(tape, com, dq, dv, soft)
+      grads, dsoft = soft_bwd(tape, com, dq, dv, soft, *ctrl)
       if contacts:
         extra = contacts_bwd(tape, com, *contacts)
         grads = jax.tree.map(jp.add, grads, extra)
@@ -524,9 +532,11 @@ def step(m: types.Model, d: types.Data, nstep: int = 1) -> types.Data:
   under vmap and scan (qacc's derivative: see the module docstring); the
   dynamics have no derivative in the mocap poses. The gradient options are
   opt.*_softness (but sensor_softness, which changes the sensors),
-  precontact_solimp, contact_stop_grad and collision_grad_clip_wrt_med: they
-  change only the gradient, which linearizes the softened rows at the hard
-  step's qacc (nablaengine.soft_adjoint). The clip's median is over the batch.
+  precontact_solimp, contact_stop_grad, collision_grad_clip_wrt_med and
+  saltation_eps: they change only the gradient, which linearizes the softened
+  rows at the hard step's qacc (nablaengine.soft_adjoint). The clip's median is
+  over the batch. saltation_eps > 0 adds the timing terms of contacts and joint
+  limits that switch on or off (nablaengine.forest_engine.saltation).
   Of the contacts in Data only what sensors read of them has a derivative, the
   hard step's.
 

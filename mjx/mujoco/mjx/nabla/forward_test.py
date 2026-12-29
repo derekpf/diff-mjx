@@ -434,7 +434,7 @@ class NablaTest(absltest.TestCase):
 
   def test_transformations(self):
     """Each world's gradient is the same under every way to batch and compile,
-    exact and softened."""
+    exact, softened and with the contacts' timing terms."""
     worlds = [self._data(_mj_state(self.m, seed=s)) for s in range(4)]
     batch = jax.tree.map(lambda *x: jp.stack(x), *worlds)
     soft = dict(
@@ -445,7 +445,7 @@ class NablaTest(absltest.TestCase):
     def split(x):  # two batches of two
       return jax.tree.map(lambda x: x.reshape(2, 2, *x.shape[1:]), x)
 
-    for opt in ({}, soft):
+    for opt in ({}, soft, {'saltation_eps': 1e-3}):
       mx = self.mx.replace(opt=self.mx.opt.replace(**opt))
 
       def loss(ctrl, dx, wrap=lambda f: f, mx=mx):
@@ -701,6 +701,39 @@ class NablaTest(absltest.TestCase):
     self.assertGreater(np.linalg.norm(clipped[0][3] - alone(1.0)), 0.01 * norm)
     _, none = grads(1e-9, every)
     _assert_close(none[0][3] / norm, alone(1e-9) / norm, 0, 1e-4)
+
+  def test_saltation(self):
+    """A touchdown's timing term is the jump of the step where the gap is 0."""
+    h, speed, radius = 0.004, 1.0, 0.1
+    m, spec = _models(f"""
+      <mujoco>
+        <option timestep="{h}" iterations="50"/>
+        <worldbody>
+          <geom type="plane" size="0 0 1"/>
+          <body><joint type="slide" axis="0 0 1"/>
+            <geom type="sphere" size="{radius}" mass="1"/></body>
+        </worldbody>
+      </mujoco>""")
+    mx = mjx.put_model(m, impl='nabla', spec=spec)
+    dx = mjx.make_data(m, impl='nabla')
+
+    def step(eps):
+      model = mx.replace(opt=mx.opt.replace(saltation_eps=eps))
+
+      def velocity(z):
+        d = dx.replace(qpos=z[None], qvel=jp.array([-speed]))
+        return mjx.step(model, d).qvel[0]
+
+      return jax.jit(jax.vmap(jax.value_and_grad(velocity)))
+
+    # above the floor, just in it, and in it since the last and the one before
+    z = radius + h * speed * jp.array([1e-3, -1e-3, -0.5, -1.5])
+    v, hard = step(0.0)(z)
+    v_timed, timed = step(1e-9)(z)
+    np.testing.assert_array_equal(v, v_timed)
+    term = -(v[1] - v[0]) / (h * speed)
+    self.assertGreater(abs(term), 10 * np.abs(hard).max())
+    _assert_close(timed - hard, jp.array([0, term, term, 0]), 1e-2, 1e-3)
 
   def test_refuses_gradient_options(self):
     dx = self._data(_mj_state(self.m))

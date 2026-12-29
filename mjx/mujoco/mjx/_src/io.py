@@ -315,6 +315,9 @@ def _put_option(
   fields['collision_grad_clip_wrt_med'] = float(
       getattr(o, 'collision_grad_clip_wrt_med', 0.0)
   )
+  # The Nabla backward adds the timing terms of contacts and joint limits that
+  # switch on or off; this gap (m) bounds those of grazing ones, 0 for none.
+  fields['saltation_eps'] = float(getattr(o, 'saltation_eps', 0.0))
   fields['scan_loop'] = bool(getattr(o, 'scan_loop', True))
   # Gradient backend of the constraint solve (see solver.grad_backend).
   fields['grad_backend'] = getattr(o, 'grad_backend', 'ift')
